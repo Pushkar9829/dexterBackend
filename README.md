@@ -81,6 +81,34 @@ npm run typecheck
 npm run lint       # eslint + typecheck
 ```
 
+## End-to-end smoke test (also the post-deploy smoke test)
+
+`scripts/e2e-smoke.ts` drives a **running** API over HTTP with the seeded demo personas and checks the main business flows
+end to end: CBR (Full Funding), Cash Loading (Self Funding, incl. funding separation), Routine EOD (docket + OTC),
+complaints, Legal (LOI approve / reject), site installation (→ Site Master sync), payout (plan + manual batch → adjustment →
+release → bank status with UTR), plus RBAC and security spot checks. Each step asserts the status code and key fields; the run
+ends with a PASS / FAIL / SKIP table and exits **1 when any step fails**.
+
+```powershell
+npm run e2e -- --base http://localhost:4310/api/v1            # all flows
+npx tsx scripts/e2e-smoke.ts --base http://localhost:4310/api/v1 --only cbr,payout
+npm run e2e -- --list                                           # flow names: cbr cl eod complaint legal install payout rbac security
+npm run e2e -- --base https://staging.example.com/api/v1 --tokens tokens.json   # no dev OTP echo: {"sa": "...", "fr": "...", ...}
+```
+
+- Sign-in uses password `Dexter@2026` on device `demo-web-device` and the OTP echoed by the API (`EXPOSE_DEV_OTP=true`);
+  without the echo pass access tokens with `--tokens` (keys `sa admin crm ops finance legal ph fr eng`). Signing in ends
+  that persona's other sessions. `--verbose` prints every request.
+- **Data**: every record it creates is tagged `E2E-SMOKE <run id>` in its remarks / reason / title / name and nothing is
+  deleted (the test payout plan is created with `effectiveFrom 2099-01-01` and deactivated at the end). It does move real
+  data forward: one site's LOI approved and another's rejected, one site's installation approved (site becomes
+  operational), a payout batch for a month that had none is released and credited. Run it on dev / staging.
+- It **refuses to run with `NODE_ENV=production`** (`npm run e2e` reads `.env`) unless `--allow-prod` is given.
+- Re-runnable: it picks free dates / sites / months each run (no live CBR / Cash Loading / EOD for that ATM + date, sites
+  without an LOI or an installation, a month without a payout batch).
+- The OTC generation steps are SKIPPED when the franchisee persona (FR-UP-00305) owns no CRM machine on a Full / Self
+  Funding site — the OTC link is franchise-only, so the EOD is then created as a CRM exceptional web entry instead.
+
 ## Structure
 
 ```

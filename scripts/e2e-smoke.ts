@@ -82,7 +82,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 async function http(method: string, path: string, opts: { token?: string; body?: unknown; form?: FormData } = {}): Promise<Res> {
   const headers: Record<string, string> = { 'X-Device-Id': DEVICE_ID }
   if (opts.token) headers.Authorization = `Bearer ${opts.token}`
-  let payload: BodyInit | undefined
+  let payload: string | FormData | undefined
   if (opts.form) payload = opts.form
   else if (opts.body !== undefined) {
     headers['Content-Type'] = 'application/json'
@@ -102,7 +102,7 @@ async function http(method: string, path: string, opts: { token?: string; body?:
       if (VERBOSE) console.log(`  ${method} ${path} → ${r.status}`)
       return { status: r.status, body, text, method, path }
     } catch (e) {
-      if (attempt >= 10) throw new Error(`${method} ${path}: ${(e as Error).message} (${String((e as any).cause?.code ?? '')})`)
+      if (attempt >= 10) throw new Error(`${method} ${path}: ${(e as Error).message} (${String((e as any).cause?.code ?? '')})`, { cause: e })
       await sleep(2000)
     }
   }

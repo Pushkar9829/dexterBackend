@@ -125,6 +125,10 @@ export async function seedAll(opts: SeedOptions = {}) {
       payoutHistory: [], franchiseHistory: [], createdBy: 'SYSTEM', createdAt: new Date(s.updatedAt), updatedAt: new Date(s.updatedAt),
     }))
     await Site.insertMany(sites, { ordered: false, timestamps: false } as any)
+    // Demo franchisee (Ranjeet Pal, FR-UP-00305) gets one CRM machine so the franchise EOD / OTC path can be demoed
+    // (its other sites are Perto / NCR, which only take an "EOD done" mark).
+    const demoCrm = await Site.findOne({ frId: 'FR-UP-00305', siteType: { $in: ['FFM', 'SF'] } }).sort({ siteId: 1 }).lean()
+    if (demoCrm) await Site.updateOne({ siteId: demoCrm.siteId }, { $set: { machineType: 'CRM' } })
     const port = seedPortability(frs)
     await Transfer.insertMany(port.transfers.map((t) => ({ ...t, requestedOn: new Date(t.requestedOn), adminApproval: t.adminApproval && { ...t.adminApproval, at: new Date(t.adminApproval.at) }, log: t.log.map((l) => ({ ...l, at: new Date(l.at) })) })))
     await Exit.insertMany(port.exits.map((e) => ({ ...e, requestedOn: new Date(e.requestedOn), log: e.log.map((l) => ({ ...l, at: new Date(l.at) })) })))

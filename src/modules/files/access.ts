@@ -36,6 +36,8 @@ const any = (...checks: Check[]): Check => async (w) => {
   return false
 }
 const PAYOUT_VIEW: Role[] = ['Super Admin', 'Admin', 'Sub-Admin', 'Finance Team', 'MIS Team']
+/** Role list check (mirrors routes guarded by requireRole / opsGuard extra roles). */
+const roleIs = (...roles: string[]): Check => async (w) => roles.includes(w.role)
 const payout: Check = async (w) => PAYOUT_VIEW.includes(w.role)
 
 export type FileDomain = { name: string; check: Check }
@@ -61,6 +63,8 @@ const D = {
   cashLoading: { name: 'Cash Loading', check: ops('Cash Loading') },
   alf: { name: 'ALF', check: ops('ALF') },
   txn: { name: 'Transaction Data', check: ops('Transaction Data') },
+  rpRolls: { name: 'RP Rolls', check: any(ops('MIS & Reports'), roleIs('MIS Team', 'Operations Team', 'Sub-Admin')) },
+  privacy: { name: 'Privacy (DPDP)', check: roleIs('Legal Team') }, // privacy officers; Super / Admin pass as security admins
 } satisfies Record<string, FileDomain>
 
 /** Owning entity (lower-case, as tagged on the file) → module right. */
@@ -85,6 +89,8 @@ const BY_ENTITY: Record<string, FileDomain> = {
   cbrrecord: D.cbr,
   cashloadingrecord: D.cashLoading,
   alfrecord: D.alf,
+  rproll: D.rpRolls,
+  privacygrievance: D.privacy, grievance: D.privacy,
 }
 /** Upload purpose (lower-case) → module right, used when no entity is tagged. */
 const BY_PURPOSE: Record<string, FileDomain> = {
@@ -99,6 +105,8 @@ const BY_PURPOSE: Record<string, FileDomain> = {
   wla: D.wla, 'wla-statement': D.wla, 'wla statement': D.wla,
   'eod counter slip': D.eod, 'vault opening for eod': D.eod, 'eod vault opening': D.eod,
   'cbr-slip': D.cbr,
+  'rp-rolls': D.rpRolls, 'rp-roll': D.rpRolls,
+  'privacy-grievance': D.privacy,
   'txn-data': D.txn, 'transaction-data': D.txn, 'atm transaction records': D.txn,
 }
 

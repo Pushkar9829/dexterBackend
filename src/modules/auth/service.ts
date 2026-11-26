@@ -77,6 +77,26 @@ async function assertActive(user: UserDoc, client: Pick<ClientInfo, 'ip' | 'loca
   throw forbidden(`Your account is ${user.status.toLowerCase()}. Contact your Admin.`, 'ACCOUNT_INACTIVE')
 }
 
+/** In-memory failure counter for unknown identities (decoy for the account-enumeration case; 15-min window). */
+const decoyFailures = new Map<string, { n: number; at: number }>()
+function decoyFailure(identity: string): number {
+  const k = identity.trim().toLowerCase().slice(0, 120)
+  const now = Date.now()
+  const cur = decoyFailures.get(k)
+  const n = cur && now - cur.at < 15 * MIN ? cur.n + 1 : 1
+  decoyFailures.set(k, { n, at: now })
+  if (decoyFailures.size > 10_000) for (const [key, v] of decoyFailures) if (now - v.at > 15 * MIN) decoyFailures.delete(key)
+  return n
+}
+
+/** Decoy OTP-login challenges (never sent anywhere), so verify answers like a real one. */
+const decoyChallenges = new Map<string, { n: number; until: number }>()
+function rememberDecoy(id: string, validityMinutes: number) {
+  const now = Date.now()
+  decoyChallenges.set(id, { n: 0, until: now + validityMinutes * MIN })
+  if (decoyChallenges.size > 10_000) for (const [k, v] of decoyChallenges) if (v.until < now) decoyChallenges.delete(k)
+}
+
 // ── Step 1: password ────────────────────────────────────────────────────
 export async function login(input: { identity: string; password: string; captchaId?: string; captchaAnswer?: string }, client: ClientInfo): Promise<StepResult> {
   const p = await getSettings()
@@ -84,7 +104,9 @@ export async function login(input: { identity: string; password: string; captcha
   if (!user) {
     await burnPasswordCheck(input.password)
     await securityEvent({ entity: 'Login', ref: input.identity.slice(0, 80), action: 'Login failed – unknown account', outcome: 'failure', actor: { userId: 'ANONYMOUS', name: 'Anonymous', role: 'System' } })
-    throw unauthorized('Incorrect mobile / email or password', 'INVALID_CREDENTIALS')
+    // Same countdown / CAPTCHA hints as a real account, so responses don't reveal whether the account exists.
+    const n = decoyFailure(input.identity)
+    throw unauthorized('Incorrect mobile / email or password', 'INVALID_CREDENTIALS', { attemptsLeft: Math.max(0, p.maxFailedAttempts - n), captchaRequired: n >= p.captchaAfterAttempts })
   }
   await applyAutoUnlock(user, p)
   if (user.status === 'Locked') {
@@ -365,20 +387,29 @@ const OTP_LOGIN_OFF = 'Sign-in with a one-time code is not enabled for your acco
 export async function startOtpLogin(identity: string, client: ClientInfo): Promise<OtpLoginStart> {
   const p = await getSettings()
   const user = await findByIdentity(identity)
+  // Unknown, locked, blocked / inactive accounts all get the same decoy challenge (no enumeration); the real reason is logged.
+  const decoy = () => {
+    const email = identity.includes('@')
+    const challengeId = randomUUID()
+    rememberDecoy(challengeId, p.otpValidityMinutes)
+    return { step: 'otp_login' as const, challengeId, otp: { channel: email ? ('Email' as const) : ('SMS' as const), sentTo: email ? maskEmail(identity.trim().toLowerCase()) : maskMobile(identity.replace(/\D/g, '').slice(-10)), expiresAt: new Date(Date.now() + p.otpValidityMinutes * MIN), resendsLeft: p.otpResendLimit } }
+  }
   if (!user) {
     await securityEvent({ entity: 'Login', ref: identity.slice(0, 80), action: 'OTP sign-in requested – unknown account', outcome: 'failure', actor: { userId: 'ANONYMOUS', name: 'Anonymous', role: 'System' } })
-    const email = identity.includes('@')
-    return { step: 'otp_login', challengeId: randomUUID(), otp: { channel: email ? 'Email' : 'SMS', sentTo: email ? maskEmail(identity.trim().toLowerCase()) : maskMobile(identity.replace(/\D/g, '').slice(-10)), expiresAt: new Date(Date.now() + p.otpValidityMinutes * MIN), resendsLeft: p.otpResendLimit } }
+    return decoy()
   }
   await applyAutoUnlock(user, p)
   if (user.status === 'Locked') {
-    await loginRecord(user, client, 'Locked', 'Account locked')
-    throw new AppError(423, 'ACCOUNT_LOCKED', 'Your account is locked. Contact your Admin to unlock it.', { reason: user.lockReason })
+    await loginRecord(user, client, 'Locked', 'OTP sign-in requested on a locked account')
+    return decoy()
   }
-  await assertActive(user, client)
+  if (user.status !== 'Active') {
+    await loginRecord(user, client, 'Blocked', `OTP sign-in requested – account ${user.status}`)
+    return decoy()
+  }
   if (!otpLoginAllowed(p, user.role)) {
     await loginRecord(user, client, 'Blocked', 'OTP-only sign-in not allowed for this role')
-    throw forbidden(OTP_LOGIN_OFF, 'OTP_LOGIN_NOT_ALLOWED')
+    return decoy() // the role's policy is not revealed; staff sign in with password + OTP
   }
   const ch = await LoginChallenge.create({
     challengeId: randomUUID(), userId: user.userId, deviceIdentifier: client.deviceIdentifier, device: client.device, platform: client.platform,
@@ -393,7 +424,21 @@ export async function startOtpLogin(identity: string, client: ClientInfo): Promi
 /** Step 2 of OTP-only sign-in. Wrong codes count towards the account lockout (maxFailedAttempts) like wrong passwords. */
 export async function verifyOtpLogin(challengeId: string, code: string) {
   const raw = await LoginChallenge.findOne({ challengeId }, { flags: 1 }).lean()
-  if (!raw || !raw.flags.includes('otp-login')) throw badRequest('Incorrect code', undefined, 'OTP_INVALID')
+  if (!raw || !raw.flags.includes('otp-login')) {
+    // Decoy challenges (unknown / locked / inactive accounts) answer exactly like a real wrong code, incl. the lockout.
+    const d = decoyChallenges.get(challengeId)
+    if (d) {
+      const p = await getSettings()
+      d.n += 1
+      if (d.n >= p.maxFailedAttempts) {
+        decoyChallenges.delete(challengeId)
+        const mins = lockoutMinutesFor(p, 1)
+        throw new AppError(423, 'ACCOUNT_LOCKED', mins > 0 ? `Too many failed attempts. Account locked for ${mins} minutes.` : 'Too many failed attempts. Your account is locked — contact your Admin.', { reason: 'max_failed_attempts' })
+      }
+      throw new AppError(400, 'OTP_INVALID', 'Incorrect code', { attemptsLeft: Math.max(0, p.otpVerifyAttempts - d.n), accountAttemptsLeft: p.maxFailedAttempts - d.n })
+    }
+    throw badRequest('Incorrect code', undefined, 'OTP_INVALID')
+  }
   const { ch, user } = await loadChallenge(challengeId)
   if (ch.mfaDone) return nextStep(ch, user)
   const p = await getSettings()
