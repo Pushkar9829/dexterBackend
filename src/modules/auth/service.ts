@@ -320,6 +320,8 @@ async function finishLogin(ch: Ch, user: UserDoc) {
     sessionId,
     idleTimeoutMinutes: p.sessionIdleMinutes,
     user: publicUser(user),
+    // `user` was loaded before this sign-in, so its lastLoginAt is the previous sign-in (shown as "Last login").
+    previousLoginAt: user.lastLoginAt ?? null,
     rights: await effectiveRights(user.role),
   }
 }
