@@ -1,0 +1,195 @@
+import { Router, type NextFunction, type Request, type Response } from 'express'
+import { z } from 'zod'
+import type { Action } from '../../config/constants.js'
+import { sess, withTransaction } from '../../db/transaction.js'
+import { badRequest, forbidden, notFound } from '../../lib/errors.js'
+import { HOUR } from '../../lib/misc.js'
+import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
+import { validate, zIsoDate } from '../../lib/validate.js'
+import { requireRight } from '../../middleware/rbac.js'
+import { aiProvider } from '../../providers/ai.js'
+import { audit } from '../audit/service.js'
+import type { OpsAction } from '../rbac/defaults.js'
+import { Site } from '../sites/model.js'
+import { assertVisible, frScope, hist, isFranchisee, opsAllowed, resolveSite, sendCsv } from '../opsintel/shared.js'
+import { CATEGORIES, COMPONENTS, Complaint, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, IMPACTS, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
+import { addUpdate, assignComplaint, closeComplaint, createComplaint, createMaintenance, loadComplaint, reopenComplaint, resolveComplaint } from './service.js'
+
+export const complaintsRouter = Router()
+const HIDE = { _id: 0 } as const
+
+/** Staff use the RBAC Complaints module rights; Franchisee users use the Operations matrix (Raise / View Own). */
+function guard(staff: Action, franchise?: OpsAction[]) {
+  const staffGuard = requireRight('Complaints', staff)
+  return async (req: Request, res: Response, next: NextFunction) => {
+    if (isFranchisee(req)) {
+      if (franchise && opsAllowed('Franchisee', 'Complaint', franchise)) return next()
+      throw forbidden('Franchise users can raise and follow their own complaints only.', 'FRANCHISEE_SELF_SERVICE_ONLY')
+    }
+    return staffGuard(req, res, next)
+  }
+}
+const VIEW = guard('View', ['View Own'])
+
+const AT_RISK_HOURS = 12
+const slaState = (c: { status: string; slaDueAt: Date; slaMet?: boolean; slaBreached: boolean }, now = Date.now()) =>
+  c.status === 'Open' ? (c.slaDueAt.getTime() < now ? 'Breached' : c.slaDueAt.getTime() - now < AT_RISK_HOURS * HOUR ? 'At risk' : 'Within SLA') : c.slaMet === false ? 'Missed' : 'Met'
+
+complaintsRouter.get('/meta', VIEW, (_req, res) => {
+  res.json({ priorities: PRIORITIES, slaHours: SLA_HOURS, departments: DEPARTMENTS, escalationMatrix: ESCALATION_MATRIX, categories: CATEGORIES, components: COMPONENTS, reportingAuthorities: REPORTING_AUTHORITIES, subStatuses: SUB_STATUSES, outcomes: OUTCOMES, impacts: IMPACTS, updateKinds: UPDATE_KINDS })
+})
+
+const listQuery = paginationQuery.extend({
+  status: z.enum(['Open', 'Resolved', 'Closed']).optional(), priority: z.enum(PRIORITIES).optional(), category: z.string().optional(), department: z.string().optional(), atmId: z.string().toUpperCase().optional(),
+  frId: z.string().optional(), owner: z.string().optional(), state: z.string().optional(), slaBreached: z.enum(['true', 'false']).optional(), mine: z.enum(['true']).optional(), from: zIsoDate.optional(), to: zIsoDate.optional(),
+})
+function filterOf(req: Request) {
+  const q = req.valid.query
+  const f: Record<string, unknown> = { ...pickFilters(q, ['status', 'priority', 'category', 'department', 'atmId', 'frId', 'owner', 'state']), ...textFilter(q.q, ['complaintId', 'atmId', 'title', 'franchiseName', 'docket']), ...frScope(req) }
+  if (q.slaBreached) f.slaBreached = q.slaBreached === 'true'
+  if (q.mine) f.owner = req.auth!.employeeId ?? '__none__'
+  if (req.auth!.role === 'Engineer') f.owner = req.auth!.employeeId ?? '__none__' // engineers see their own queue
+  if (q.from || q.to) f.receivedAt = { ...(q.from ? { $gte: new Date(`${q.from}T00:00:00+05:30`) } : {}), ...(q.to ? { $lte: new Date(`${q.to}T23:59:59+05:30`) } : {}) }
+  return f
+}
+complaintsRouter.get('/', VIEW, validate({ query: listQuery }), async (req, res) => {
+  const page = await paginate(Complaint, filterOf(req), req.valid.query, { defaultSort: '-receivedAt', projection: { ...HIDE, history: 0 } })
+  res.json({ ...page, items: page.items.map((c) => ({ ...c, slaState: slaState(c) })) })
+})
+complaintsRouter.get('/export.csv', guard('Export'), validate({ query: listQuery }), async (req, res) => {
+  const rows = await Complaint.find(filterOf(req), HIDE).sort('-receivedAt').limit(20_000).lean()
+  sendCsv(res, 'complaints', [
+    { key: 'complaintId', label: 'Complaint' }, { key: 'receivedAt', label: 'Received' }, { key: 'atmId', label: 'ATM ID' }, { key: 'franchiseName', label: 'Franchise' }, { key: 'category', label: 'Category' }, { key: 'subcategory', label: 'Sub-category' },
+    { key: 'priority', label: 'Priority' }, { key: 'slaHours', label: 'SLA (h)' }, { key: 'slaState', label: 'SLA status' }, { key: 'department', label: 'Department' }, { key: 'ownerName', label: 'Assigned to' }, { key: 'status', label: 'Status' }, { key: 'escalationLevel', label: 'Escalation' },
+  ], rows.map((c) => ({ ...c, slaState: slaState(c) })))
+})
+
+/** Management / operations dashboard numbers. */
+complaintsRouter.get('/dashboard', guard('View'), async (_req, res) => {
+  const all = await Complaint.find({}, { status: 1, priority: 1, category: 1, department: 1, slaDueAt: 1, slaMet: 1, slaBreached: 1, escalationLevel: 1, atmId: 1 }).lean()
+  const now = Date.now()
+  const count = (key: 'priority' | 'category' | 'department', list = all) => list.reduce<Record<string, number>>((a, c) => ({ ...a, [c[key]]: (a[c[key]] ?? 0) + 1 }), {})
+  const open = all.filter((c) => c.status === 'Open')
+  const closed = all.filter((c) => c.status === 'Closed')
+  const repeat = Object.entries(all.reduce<Record<string, number>>((a, c) => ({ ...a, [`${c.atmId}|${c.category}`]: (a[`${c.atmId}|${c.category}`] ?? 0) + 1 }), {})).filter(([, n]) => n >= 2).map(([k, n]) => ({ atmId: k.split('|')[0], category: k.split('|')[1], count: n }))
+  res.json({
+    total: all.length, open: open.length, resolved: all.filter((c) => c.status === 'Resolved').length, closed: closed.length,
+    breached: open.filter((c) => c.slaDueAt.getTime() < now).length, atRisk: open.filter((c) => slaState(c, now) === 'At risk').length, escalated: open.filter((c) => c.escalationLevel > 1).length,
+    slaMetPct: closed.length ? Math.round((closed.filter((c) => c.slaMet).length / closed.length) * 100) : null,
+    openByPriority: count('priority', open), openByCategory: count('category', open), openByDepartment: count('department', open), repeatIssues: repeat,
+  })
+})
+
+/** Asset view: Site Master details + complaint / maintenance history for one ATM. */
+complaintsRouter.get('/assets/:atmId', VIEW, async (req, res) => {
+  const site = await resolveSite(String(req.params.atmId))
+  assertVisible(req, site, 'Asset')
+  const [complaints, maintenance, full] = await Promise.all([
+    Complaint.find({ atmId: site.atmId }, { ...HIDE, history: 0, updates: 0 }).sort('-receivedAt').limit(200).lean(),
+    MaintenanceTask.find({ atmId: site.atmId }, HIDE).sort('-createdAt').lean(),
+    Site.findOne({ atmId: site.atmId }, { siteId: 1, atmId: 1, frId: 1, projectId: 1, siteType: 1, machineType: 1, location: 1, address: 1, state: 1, district: 1, pin: 1, operational: 1, engineer: 1, installation: 1 }).lean(),
+  ])
+  const byCategory = complaints.reduce<Record<string, number>>((a, c) => ({ ...a, [c.category]: (a[c.category] ?? 0) + 1 }), {})
+  res.json({
+    asset: { ...full, _id: undefined }, complaints: complaints.map((c) => ({ ...c, slaState: slaState(c) })), maintenance,
+    stats: { total: complaints.length, open: complaints.filter((c) => c.status === 'Open').length, byCategory, repeatCategories: Object.entries(byCategory).filter(([, n]) => n >= 2).map(([k]) => k), downtimeH: complaints.reduce((a, c) => a + (c.resolution?.downtimeH ?? 0), 0) },
+  })
+})
+
+complaintsRouter.get('/maintenance', guard('View'), validate({ query: paginationQuery.extend({ atmId: z.string().toUpperCase().optional(), status: z.enum(['Open', 'Done']).optional() }) }), async (req, res) => {
+  res.json(await paginate(MaintenanceTask, pickFilters(req.valid.query, ['atmId', 'status']), req.valid.query, { defaultSort: 'due', projection: HIDE }))
+})
+complaintsRouter.post('/maintenance', guard('Create'), validate({ body: z.object({ atmOrSite: z.string().min(1), title: z.string().trim().min(3), ownerId: z.string().min(1), due: zIsoDate, source: z.string().optional(), complaintId: z.string().optional() }) }), async (req, res) => {
+  res.status(201).json(await createMaintenance(req.valid.body))
+})
+complaintsRouter.post('/maintenance/:id/done', guard('Edit'), validate({ body: z.object({ note: z.string().max(500).default('') }) }), async (req, res) => {
+  const out = await withTransaction(async () => {
+    const m = await MaintenanceTask.findOne({ maintenanceId: String(req.params.id) }, null, sess())
+    if (!m) throw notFound('Maintenance task')
+    if (m.status === 'Done') return m.toObject()
+    m.status = 'Done'
+    m.doneAt = new Date()
+    m.history.push(hist(`Done${req.valid.body.note ? `: ${req.valid.body.note}` : ''}`))
+    await m.save(sess())
+    await audit({ entity: 'MaintenanceTask', ref: m.maintenanceId, action: 'Maintenance task done', detail: req.valid.body.note })
+    return m.toObject()
+  })
+  res.json(out)
+})
+
+const createBody = z.object({
+  atmOrSite: z.string().trim().min(1), category: z.string().min(1), subcategory: z.string().min(1), priority: z.enum(PRIORITIES), title: z.string().trim().min(3).max(200), details: z.string().trim().max(4000).default(''),
+  reportingAuthority: z.enum(REPORTING_AUTHORITIES as [string, ...string[]]).optional(), component: z.string().optional(), department: z.enum(DEPARTMENTS).optional(), impact: z.enum(IMPACTS).optional(),
+  attachments: z.array(z.string()).max(10).optional(), receivedAt: z.coerce.date().optional(),
+})
+complaintsRouter.post('/', guard('Create', ['Raise']), validate({ body: createBody }), async (req, res) => {
+  res.status(201).json(await createComplaint(req.valid.body, req))
+})
+
+complaintsRouter.get('/:id', VIEW, async (req, res) => {
+  const c = await Complaint.findOne({ complaintId: String(req.params.id) }, HIDE).lean()
+  assertVisible(req, c, 'Complaint')
+  if (req.auth!.role === 'Engineer' && c.owner !== req.auth!.employeeId) throw notFound('Complaint')
+  const repeats = await Complaint.countDocuments({ atmId: c.atmId, category: c.category, complaintId: { $ne: c.complaintId } })
+  res.json({ ...c, slaState: slaState(c), repeatCount: repeats })
+})
+
+/** AI assistance (read-only suggestion; never changes the complaint). */
+complaintsRouter.get('/:id/ai', guard('View'), async (req, res) => {
+  const c = await Complaint.findOne({ complaintId: String(req.params.id) }).lean()
+  // same visibility as GET /:id (franchise scope; an Engineer only sees complaints they own)
+  assertVisible(req, c, 'Complaint')
+  if (req.auth!.role === 'Engineer' && c.owner !== req.auth!.employeeId) throw notFound('Complaint')
+  const repeatCount = await Complaint.countDocuments({ atmId: c.atmId, category: c.category })
+  res.json(await aiProvider().adviseComplaint({ complaintId: c.complaintId, atmId: c.atmId, category: c.category, subcategory: c.subcategory, priority: c.priority, title: c.title, details: c.details, status: c.status, updates: c.updates.slice(-5).map((u) => `${u.kind}: ${u.text}`), repeatCount, slaBreached: c.slaBreached }))
+})
+
+/** Priority / department change (reason mandatory) — SLA deadline recomputed from the SLA start. */
+/** Edit an open complaint (reason mandatory): priority / department / component, category (+ sub-category), title and details. */
+complaintsRouter.patch('/:id', guard('Edit'), validate({ body: z.object({ priority: z.enum(PRIORITIES).optional(), department: z.enum(DEPARTMENTS).optional(), component: z.string().optional(), category: z.string().trim().min(2).max(60).optional(), subcategory: z.string().trim().min(2).max(80).optional(), title: z.string().trim().min(4).max(200).optional(), details: z.string().trim().max(4000).optional(), reason: z.string().trim().min(3) }) }), async (req, res) => {
+  const out = await withTransaction(async () => {
+    const c = await loadComplaint(String(req.params.id))
+    if (c.status !== 'Open') throw forbidden(`Complaint is ${c.status}`, 'LOCKED')
+    const { reason, ...patch } = req.valid.body
+    const category = patch.category ?? c.category
+    const subcategory = patch.subcategory ?? c.subcategory
+    if (patch.category || patch.subcategory) {
+      if (!CATEGORIES[category]) throw badRequest(`Unknown category ${category}`, { categories: Object.keys(CATEGORIES) }, 'INVALID_CATEGORY')
+      if (!CATEGORIES[category]!.includes(subcategory)) throw badRequest(`Unknown sub-category ${subcategory} for ${category}`, { subcategories: CATEGORIES[category] }, 'INVALID_SUBCATEGORY')
+      // a new category routes to its department unless one is given explicitly
+      if (patch.category && patch.category !== c.category && !patch.department && DEPARTMENT_FOR[category]) patch.department = DEPARTMENT_FOR[category]
+    }
+    const keys = (Object.keys(patch) as (keyof typeof patch)[]).filter((k) => patch[k] !== undefined && patch[k] !== (c as any)[k])
+    if (!keys.length) throw badRequest('Nothing changed', undefined, 'NO_CHANGE')
+    const diff = keys.map((k) => ({ field: String(k), from: (c as any)[k], to: patch[k] }))
+    const before = { ...Object.fromEntries(keys.map((k) => [k, (c as any)[k]])), slaDueAt: c.slaDueAt }
+    for (const k of keys) (c as any)[k] = patch[k]
+    if (keys.includes('priority')) {
+      c.slaHours = SLA_HOURS[patch.priority as keyof typeof SLA_HOURS]
+      c.slaDueAt = new Date(c.slaStartAt.getTime() + c.slaHours * HOUR)
+    }
+    c.history.push(hist(`Changed ${keys.join(', ')} — ${reason}`, diff))
+    await c.save(sess())
+    await audit({ entity: 'Complaint', ref: c.complaintId, action: 'Complaint updated', before, after: { ...Object.fromEntries(keys.map((k) => [k, (c as any)[k]])), slaDueAt: c.slaDueAt }, detail: reason })
+    const { _id, ...view } = c.toObject()
+    void _id
+    return view
+  })
+  res.json(out)
+})
+
+complaintsRouter.post('/:id/assign', guard('Assign'), validate({ body: z.object({ employeeId: z.string().min(1), note: z.string().max(300).optional() }) }), async (req, res) => {
+  res.json(await assignComplaint(String(req.params.id), req.valid.body.employeeId, req.valid.body.note))
+})
+complaintsRouter.post('/:id/updates', guard('Edit', ['Raise']), validate({ body: z.object({ kind: z.enum(UPDATE_KINDS).default('Note'), text: z.string().trim().min(2).max(2000), subStatus: z.enum(SUB_STATUSES).optional(), proposedFix: z.string().max(1000).optional(), impact: z.enum(IMPACTS).optional(), fileIds: z.array(z.string()).max(10).optional() }) }), async (req, res) => {
+  res.json(await addUpdate(String(req.params.id), req.valid.body, req))
+})
+complaintsRouter.post('/:id/resolve', guard('Edit'), validate({ body: z.object({ outcome: z.enum(OUTCOMES), note: z.string().trim().min(3).max(2000), replacement: z.string().optional(), downtimeH: z.number().min(0).max(10_000).optional() }) }), async (req, res) => {
+  res.json(await resolveComplaint(String(req.params.id), req.valid.body))
+})
+complaintsRouter.post('/:id/close', guard('Close'), validate({ body: z.object({ hdValidation: z.boolean(), frSignOff: z.boolean().default(false), note: z.string().max(1000).optional() }) }), async (req, res) => {
+  res.json(await closeComplaint(String(req.params.id), req.valid.body))
+})
+complaintsRouter.post('/:id/reopen', guard('Edit', ['Raise']), validate({ body: z.object({ reason: z.string().trim().min(3).max(1000) }) }), async (req, res) => {
+  res.json(await reopenComplaint(String(req.params.id), req.valid.body.reason, req))
+})

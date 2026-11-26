@@ -1,0 +1,129 @@
+import type { Request } from 'express'
+import { nextId } from '../../db/counter.js'
+import { sess, withTransaction } from '../../db/transaction.js'
+import { currentActor } from '../../lib/context.js'
+import { badRequest, conflict, notFound } from '../../lib/errors.js'
+import { audit } from '../audit/service.js'
+import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
+import { ocrForFile } from '../opsintel/ocr.js'
+import { assertOwnSite, attachFile, franchiseName, hist, isFranchisee, maskTail, resolveSite } from '../opsintel/shared.js'
+import { REVIEW_KEYS, WlaStatement, type WlaCheck, type WlaReview } from './model.js'
+
+export const periodRange = (p: string) => {
+  const [y, m] = p.split('-').map(Number)
+  const last = new Date(Date.UTC(y!, m!, 0)).getUTCDate()
+  return { from: `${p}-01`, to: `${p}-${String(last).padStart(2, '0')}` }
+}
+
+export type WlaUploadInput = { site: string; period: string; fileId: string; passwordProtected: boolean; readable: boolean; remarks?: string; replacingId?: string }
+
+/**
+ * Upload (franchise via mobile, or CRM on behalf) → validation checks → OCR suggestion compared with the
+ * values the uploader confirmed → Pending Verification + CRM task. A Returned statement is replaced by a new version.
+ */
+export async function uploadWla(input: WlaUploadInput, req: Request) {
+  return withTransaction(async () => {
+    const site = await resolveSite(input.site)
+    assertOwnSite(req, site)
+    const actor = currentActor()
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(input.period)) throw badRequest('Period must be YYYY-MM', undefined, 'INVALID_PERIOD')
+    const prev = input.replacingId ? await WlaStatement.findOne({ wlaId: input.replacingId }, null, sess()) : null
+    if (input.replacingId) {
+      if (!prev || prev.siteId !== site.siteId) throw notFound('Statement to replace')
+      if (prev.status !== 'Returned') throw conflict('Only a Returned statement can be replaced', 'INVALID_STATE')
+    }
+    const dup = await WlaStatement.findOne({ siteId: site.siteId, period: input.period, status: { $in: ['Pending Verification', 'Accepted', 'Processed'] } }, { wlaId: 1, status: 1 }, sess()).lean()
+    const ocr = await ocrForFile(input.fileId, 'wla', req)
+    const acct = site.account
+    const mismatches: string[] = []
+    if (ocr.fields.period && ocr.fields.period !== input.period) mismatches.push(`OCR read period ${ocr.fields.period}, uploader confirmed ${input.period}`)
+    if (ocr.fields.accountLast4 && acct?.accountNo && !acct.accountNo.endsWith(ocr.fields.accountLast4)) mismatches.push(`OCR read account …${ocr.fields.accountLast4}, mapped WLA account is ${maskTail(acct.accountNo)}`)
+    const now = new Date()
+    const checks: WlaCheck[] = [
+      { key: 'fileType', label: 'File type PDF / JPG / PNG', ok: true },
+      { key: 'readable', label: 'Uploader confirms the file opens and is readable', ok: input.readable },
+      { key: 'period', label: 'Statement period is a completed month', ok: periodRange(input.period).to < now.toISOString().slice(0, 10), note: periodRange(input.period).to >= now.toISOString().slice(0, 10) ? 'Month not yet complete' : undefined },
+      { key: 'account', label: 'Site has an approved WLA account mapping', ok: acct?.approval === 'Approved', note: acct ? `${acct.type} · ${maskTail(acct.accountNo)} (${acct.approval})` : 'No account mapped' },
+      { key: 'duplicate', label: 'No other pending / accepted statement for this site & month', ok: !dup, note: dup ? `${dup.wlaId} (${dup.status})` : undefined },
+      { key: 'ocr', label: 'OCR suggestion matches the confirmed values', ok: !mismatches.length, note: mismatches.join('; ') || undefined },
+    ]
+    const blocking = checks.filter((c) => !c.ok && ['readable', 'period', 'account', 'duplicate'].includes(c.key))
+    if (blocking.length) throw badRequest(`Upload blocked: ${blocking.map((c) => `${c.label}${c.note ? ` (${c.note})` : ''}`).join('; ')}`, { checks }, 'WLA_CHECKS_FAILED')
+    const wlaId = await nextId('WLA', 6)
+    const file = await attachFile(input.fileId, { entity: 'WlaStatement', ref: wlaId, frId: site.frId }, req)
+    const range = periodRange(input.period)
+    const [rec] = await WlaStatement.create(
+      [{
+        wlaId, version: prev ? prev.version + 1 : 1, rootId: prev?.rootId ?? wlaId, replaces: prev?.wlaId, frId: site.frId, franchiseName: await franchiseName(site.frId), siteId: site.siteId, atmId: site.atmId,
+        wlaAccount: acct ? `${acct.type} · ${maskTail(acct.accountNo)}` : '', bank: acct?.bank ?? '', period: input.period, periodFrom: range.from, periodTo: range.to, file,
+        passwordProtected: input.passwordProtected, readable: input.readable, checks,
+        ocr: { provider: ocr.provider, fields: ocr.fields, confidence: ocr.confidence, confirmedBy: actor.name, confirmedAt: now, mismatches },
+        channel: isFranchisee(req) ? 'Mobile App' : 'Web (on behalf)', uploadedBy: actor.userId, uploadedByName: actor.name, uploadedAt: now, status: 'Pending Verification', remarks: input.remarks?.trim() || undefined,
+        history: [hist(prev ? `Uploaded as replacement of ${prev.wlaId}` : 'Uploaded')], access: [],
+      }],
+      sess(),
+    )
+    if (prev) {
+      prev.status = 'Replaced'
+      prev.replacedBy = wlaId
+      prev.history.push(hist(`Replaced by ${wlaId}`))
+      await prev.save(sess())
+    }
+    await audit({ entity: 'WlaStatement', ref: wlaId, action: prev ? 'WLA statement replaced' : 'WLA statement uploaded', after: rec!.toObject() })
+    await emitWorkflow({ module: 'WLA Statement', event: 'Submit', refId: wlaId, frId: site.frId, vars: { Site_ID: site.siteId, ATM_ID: site.atmId, Franchise_Name: rec!.franchiseName, Current_Status: 'Pending Verification' }, nextAction: { title: `Verify WLA statement ${wlaId} (${site.atmId}, ${input.period})`, dueHours: 48 } })
+    return rec!.toObject()
+  })
+}
+
+/** CRM review: Accepted needs every checklist item; Returned / Rejected need a reason. Uploader cannot review. */
+export async function reviewWla(wlaId: string, decision: 'Accepted' | 'Returned' | 'Rejected', review: WlaReview, reason?: string) {
+  return withTransaction(async () => {
+    const r = await WlaStatement.findOne({ wlaId }, null, sess())
+    if (!r) throw notFound('WLA statement')
+    if (r.status !== 'Pending Verification') throw conflict(`Only pending statements can be reviewed (status ${r.status})`, 'INVALID_STATE')
+    assertNotOwnRecord({ createdBy: r.uploadedBy }, 'a WLA statement')
+    if (decision === 'Accepted' && !REVIEW_KEYS.every((k) => review[k])) throw badRequest('Every review check must pass to accept the statement', undefined, 'REVIEW_INCOMPLETE')
+    if (decision !== 'Accepted' && !reason?.trim()) throw badRequest('A reason is mandatory to return or reject', undefined, 'REASON_REQUIRED')
+    const actor = currentActor()
+    r.status = decision
+    r.review = review
+    r.reason = reason?.trim() || undefined
+    r.verifiedBy = actor.userId
+    r.verifiedByName = actor.name
+    r.verifiedAt = new Date()
+    r.history.push(hist(`${decision}${r.reason ? `: ${r.reason}` : ''}`))
+    await r.save(sess())
+    await audit({ entity: 'WlaStatement', ref: wlaId, action: `WLA statement ${decision.toLowerCase()}`, detail: r.reason })
+    const vars = { Site_ID: r.siteId, ATM_ID: r.atmId, Franchise_Name: r.franchiseName, Current_Status: decision }
+    if (decision === 'Accepted') await emitWorkflow({ module: 'WLA Statement', event: 'Verify', refId: wlaId, frId: r.frId, vars, nextAction: { title: `Process accepted WLA statement ${wlaId} (${r.period})`, ownerId: 'EMP-008', dueHours: 72 } })
+    else if (decision === 'Returned') await emitWorkflow({ module: 'WLA Statement', event: 'Return', refId: wlaId, frId: r.frId, vars })
+    else await emitWorkflow({ module: 'WLA Statement', event: 'Reject', refId: wlaId, frId: r.frId, vars })
+    return r.toObject()
+  })
+}
+
+/** Finance processing of an accepted statement — the final step; the record is locked afterwards. */
+export async function processWla(wlaId: string, note: string) {
+  return withTransaction(async () => {
+    const r = await WlaStatement.findOne({ wlaId }, null, sess())
+    if (!r) throw notFound('WLA statement')
+    if (r.status !== 'Accepted') throw conflict(`Only accepted statements can be processed (status ${r.status})`, 'INVALID_STATE')
+    assertNotOwnRecord({ createdBy: r.uploadedBy, submittedBy: r.verifiedBy }, 'a WLA statement')
+    const actor = currentActor()
+    r.status = 'Processed'
+    r.processedBy = actor.userId
+    r.processedByName = actor.name
+    r.processedAt = new Date()
+    r.processNote = note.trim()
+    r.history.push(hist(`Processed by Finance: ${note.trim()}`))
+    await r.save(sess())
+    await audit({ entity: 'WlaStatement', ref: wlaId, action: 'WLA statement processed', detail: note.trim() })
+    await emitWorkflow({ module: 'WLA Statement', event: 'Close', refId: wlaId, frId: r.frId, vars: { Site_ID: r.siteId, ATM_ID: r.atmId, Current_Status: 'Processed' } })
+    return r.toObject()
+  })
+}
+
+export async function logWlaAccess(wlaId: string, action: 'View' | 'Download') {
+  await WlaStatement.updateOne({ wlaId }, { $push: { access: { at: new Date(), by: currentActor().name, action } } })
+  await audit({ entity: 'WlaStatement', ref: wlaId, action: `WLA statement ${action.toLowerCase()}` }).catch(() => undefined)
+}

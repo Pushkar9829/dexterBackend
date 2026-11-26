@@ -1,0 +1,81 @@
+import mongoose, { Schema } from 'mongoose'
+import { HistSchema, VersionSchema, type FundingModel, type Hist, type VersionEntry } from '../opsintel/shared.js'
+
+export const TXN_VERIFICATION = ['Pending Verification', 'Verified', 'Returned for Correction'] as const
+export type TxnVerification = (typeof TXN_VERIFICATION)[number]
+
+/** One ATM-day of transaction data (Operations spec §8). Amount = cash withdrawal amount in paise. */
+export type TxnRecordDoc = {
+  txnId: string
+  siteId: string
+  atmId: string
+  frId: string
+  franchiseName: string
+  funding: FundingModel
+  txnDate: string // YYYY-MM-DD
+  month: string // YYYY-MM
+  txnCount: number
+  withdrawalCount: number
+  depositCount: number
+  nonFinancialCount: number
+  amountPaise: number
+  sourceRef: string
+  importBatch?: string
+  entryMode: 'Manual' | 'Import'
+  verification: TxnVerification
+  verifiedBy?: string
+  verifiedByName?: string
+  verifiedAt?: Date
+  returnReason?: string
+  createdBy: string
+  createdByName: string
+  lastEditedBy?: string
+  version: number
+  versions: VersionEntry[]
+  history: Hist[]
+  createdAt: Date
+  updatedAt: Date
+}
+
+const TxnSchema = new Schema<TxnRecordDoc>(
+  {
+    txnId: { type: String, required: true, unique: true },
+    siteId: { type: String, required: true, index: true },
+    atmId: { type: String, required: true },
+    frId: { type: String, required: true, index: true },
+    franchiseName: String,
+    funding: String,
+    txnDate: { type: String, required: true },
+    month: { type: String, required: true, index: true },
+    txnCount: { type: Number, required: true, min: 0 },
+    withdrawalCount: { type: Number, default: 0, min: 0 },
+    depositCount: { type: Number, default: 0, min: 0 },
+    nonFinancialCount: { type: Number, default: 0, min: 0 },
+    amountPaise: { type: Number, required: true, min: 0, validate: Number.isInteger },
+    sourceRef: String,
+    importBatch: { type: String, index: true },
+    entryMode: { type: String, enum: ['Manual', 'Import'] },
+    verification: { type: String, enum: TXN_VERIFICATION, default: 'Pending Verification', index: true },
+    verifiedBy: String,
+    verifiedByName: String,
+    verifiedAt: Date,
+    returnReason: String,
+    createdBy: String,
+    createdByName: String,
+    lastEditedBy: String,
+    version: { type: Number, default: 1 },
+    versions: [VersionSchema],
+    history: [HistSchema],
+  },
+  { versionKey: false, timestamps: true },
+)
+TxnSchema.index({ atmId: 1, txnDate: 1 }, { unique: true })
+TxnSchema.index({ txnDate: -1 })
+export const TxnRecord = mongoose.model<TxnRecordDoc>('TxnRecord', TxnSchema, 'txn_records')
+
+export type ImportBatchDoc = { batchId: string; fileName: string; at: Date; by: string; byName: string; total: number; accepted: number; rejected: number; rowErrors: { line: number; messages: string[] }[] }
+const BatchSchema = new Schema<ImportBatchDoc>(
+  { batchId: { type: String, required: true, unique: true }, fileName: String, at: Date, by: String, byName: String, total: Number, accepted: Number, rejected: Number, rowErrors: [{ _id: false, line: Number, messages: [String] }] },
+  { versionKey: false },
+)
+export const TxnImportBatch = mongoose.model<ImportBatchDoc>('TxnImportBatch', BatchSchema, 'txn_import_batches')

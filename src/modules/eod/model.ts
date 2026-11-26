@@ -1,0 +1,202 @@
+// EOD Management (Operations spec §5) — Common EOD Master for CRM machines (Routine / Cash Audit), the CBR /
+// Cash Loading history ledgers it writes to, and the Monthly EOD reconciliation meta.
+import mongoose, { Schema } from 'mongoose'
+import { AckSchemaDef, type Ack } from '../cbr/shared.js'
+
+export const EOD_TYPES = ['Routine', 'Cash Audit'] as const
+export type EodType = (typeof EOD_TYPES)[number]
+export type EodFunding = 'Full Funding' | 'Self Funding'
+export type Ledger = 'CBR History' | 'Cash Loading History'
+export const ledgerOf = (f: EodFunding): Ledger => (f === 'Full Funding' ? 'CBR History' : 'Cash Loading History')
+
+/** §5.1.3 — mandatory for CRM + Full Funding sites. */
+export const EOD_CATEGORIES = ['Routine Clearance', 'Cash Jam', 'Dispute', 'Reconciliation', 'Balance Difference', 'Other'] as const
+/** §5.4 — when a Cash Audit EOD is done. */
+export const AUDIT_REASONS = [
+  'Cash jam during cash loading', 'Customer cash stuck during deposit', 'Customer cash stuck during withdrawal', 'Cash tear / damage',
+  'Cash balance difference', 'Random audit', 'Other operational requirement / dispute',
+] as const
+
+export const EOD_STAGES = ['Exception Review', 'Pending Verification', 'Returned for Correction', 'Docket Generated', 'OTC Generated', 'Vault Opened', 'Cash Acknowledged', 'Approved', 'Rejected'] as const
+export type EodStage = (typeof EOD_STAGES)[number]
+export const EOD_STATUSES = ['In Progress', 'Pending Verification', 'Returned for Correction', 'Verified', 'Pending Approval', 'Locked', 'Rejected'] as const
+export type EodStatus = (typeof EOD_STATUSES)[number]
+
+export type AuditEvent = {
+  eventId: string
+  seq: number
+  at: Date
+  boltOpenedAt: string
+  boltClosedAt?: string
+  authorizedBy: string
+  countedBy: string
+  expectedCashPaise: number
+  actualCashPaise: number
+  differencePaise: number
+  diffType: 'Overage' | 'Shortage' | 'Nil'
+  fileIds: string[]
+  remarks?: string
+  recordedBy: string
+  recordedByName: string
+  recordedAt: Date
+  verifiedBy?: string
+  verifiedByName?: string
+  verifiedAt?: Date
+  approvedBy?: string
+  approvedAt?: Date
+}
+export type Otc = { code: string; generatedAt: Date; generatedBy: string; generatedByUserId: string; designation: string; mobile: string; purpose: string; linkToken: string }
+
+export type EodRecordDoc = {
+  eodId: string
+  type: EodType
+  siteId: string
+  atmId: string
+  frId: string
+  franchiseName: string
+  siteType: string
+  funding: EodFunding
+  machineType: 'CRM'
+  eodDate: string
+  category?: string
+  auditReason?: string
+  auditReasonOther?: string
+  channel: 'Mobile App' | 'Web (CRM exceptional)'
+  exceptionalReason?: string
+  counterSlip: { fileId: string; name: string; size: number; slipNo: string; slipDate: string; amountPaise: number }
+  declaredCashPaise: number
+  rule: { passed: boolean; message: string; checkedAt: Date; reviewedBy?: string; reviewedByName?: string; reviewedAt?: Date; decision?: 'Cleared' | 'Returned'; remark?: string }
+  docket?: { no: string; at: Date; by: string; byName: string; emailId?: string }
+  otcLinkToken?: string
+  otcLinkIssuedAt?: Date
+  otc?: Otc
+  events: AuditEvent[]
+  cash?: { mode: 'Cash Replacement' | 'Cash Loading'; amountPaise: number; remarks?: string; ack: Ack; at: Date; by: string; byName: string }
+  historyRef?: { ledger: Ledger; entryId: string; at: Date }
+  stage: EodStage
+  status: EodStatus
+  trail: {
+    createdBy: string; createdByName: string; createdAt: Date; submittedBy?: string; submittedByName?: string; submittedAt?: Date; acknowledgement?: Ack
+    verifiedBy?: string; verifiedByName?: string; verifiedAt?: Date; approvedBy?: string; approvedByName?: string; approvedAt?: Date; returnedBy?: string; returnedByName?: string; returnReason?: string
+  }
+  modifications: { at: Date; by: string; field: string; oldValue: string; newValue: string; reason: string }[]
+  log: { at: Date; by: string; text: string }[]
+  taskRefs: string[]
+  createdAt: Date
+  updatedAt: Date
+}
+
+const AckSub = new Schema(AckSchemaDef, { _id: false })
+const EodSchema = new Schema<EodRecordDoc>(
+  {
+    eodId: { type: String, required: true, unique: true },
+    type: { type: String, enum: EOD_TYPES, required: true },
+    siteId: { type: String, index: true },
+    atmId: { type: String, index: true },
+    frId: { type: String, index: true },
+    franchiseName: String,
+    siteType: String,
+    funding: { type: String, enum: ['Full Funding', 'Self Funding'] },
+    machineType: { type: String, default: 'CRM' },
+    eodDate: { type: String, index: true },
+    category: String,
+    auditReason: String,
+    auditReasonOther: String,
+    channel: { type: String, enum: ['Mobile App', 'Web (CRM exceptional)'] },
+    exceptionalReason: String,
+    counterSlip: { fileId: String, name: String, size: Number, slipNo: String, slipDate: String, amountPaise: Number },
+    declaredCashPaise: Number,
+    rule: { passed: Boolean, message: String, checkedAt: Date, reviewedBy: String, reviewedByName: String, reviewedAt: Date, decision: String, remark: String },
+    docket: new Schema({ no: String, at: Date, by: String, byName: String, emailId: String }, { _id: false }),
+    otcLinkToken: { type: String, index: true, sparse: true },
+    otcLinkIssuedAt: Date,
+    otc: new Schema({ code: { type: String }, generatedAt: Date, generatedBy: String, generatedByUserId: String, designation: String, mobile: String, purpose: String, linkToken: String }, { _id: false }),
+    events: [
+      {
+        _id: false, eventId: String, seq: Number, at: Date, boltOpenedAt: String, boltClosedAt: String, authorizedBy: String, countedBy: String,
+        expectedCashPaise: Number, actualCashPaise: Number, differencePaise: Number, diffType: String, fileIds: [String], remarks: String,
+        recordedBy: String, recordedByName: String, recordedAt: Date, verifiedBy: String, verifiedByName: String, verifiedAt: Date, approvedBy: String, approvedAt: Date,
+      },
+    ],
+    cash: new Schema({ mode: String, amountPaise: Number, remarks: String, ack: AckSub, at: Date, by: String, byName: String }, { _id: false }),
+    historyRef: new Schema({ ledger: String, entryId: String, at: Date }, { _id: false }),
+    stage: { type: String, enum: EOD_STAGES, index: true },
+    status: { type: String, enum: EOD_STATUSES },
+    trail: new Schema(
+      {
+        createdBy: String, createdByName: String, createdAt: Date, submittedBy: String, submittedByName: String, submittedAt: Date, acknowledgement: AckSub,
+        verifiedBy: String, verifiedByName: String, verifiedAt: Date, approvedBy: String, approvedByName: String, approvedAt: Date, returnedBy: String, returnedByName: String, returnReason: String,
+      },
+      { _id: false },
+    ),
+    modifications: [{ _id: false, at: Date, by: String, field: String, oldValue: String, newValue: String, reason: String }],
+    log: [{ _id: false, at: Date, by: String, text: String }],
+    taskRefs: [String],
+  },
+  { versionKey: false, timestamps: true, minimize: false },
+)
+EodSchema.index({ siteId: 1, eodDate: 1, type: 1 })
+EodSchema.index({ 'otc.code': 1 }, { unique: true, partialFilterExpression: { 'otc.code': { $type: 'string' } } })
+export const EodRecord = mongoose.model<EodRecordDoc>('EodRecord', EodSchema, 'eod_records')
+
+// ── CBR / Cash Loading history ledgers written by EOD (§19.1: the two ledgers never mix) ──
+export type HistoryDoc = {
+  entryId: string
+  ledger: Ledger
+  siteId: string
+  atmId: string
+  frId: string
+  machineType: string
+  date: string
+  source: 'CRM Routine EOD' | 'CRM Cash Audit EOD' | 'NCR / Perto EOD mark'
+  refId: string
+  docketNo?: string
+  otc?: string
+  amountPaise?: number
+  text: string
+  at: Date
+  by: string
+  byName: string
+}
+const HistorySchema = new Schema<HistoryDoc>(
+  {
+    entryId: { type: String, required: true, unique: true }, ledger: { type: String, index: true }, siteId: String, atmId: { type: String, index: true }, frId: { type: String, index: true },
+    machineType: String, date: { type: String, index: true }, source: String, refId: { type: String, index: true }, docketNo: String, otc: String, amountPaise: Number, text: String, at: Date, by: String, byName: String,
+  },
+  { versionKey: false },
+)
+HistorySchema.index({ refId: 1, source: 1 }, { unique: true, partialFilterExpression: { source: 'NCR / Perto EOD mark' } })
+export const EodHistory = mongoose.model<HistoryDoc>('EodHistory', HistorySchema, 'eod_history')
+
+// ── Monthly EOD (§5.5): only reviews / corrections / sign-offs are persisted; rows are derived on the fly ──
+export type MoneyKey = 'opening' | 'loaded' | 'dispensed' | 'closing'
+export type MonthlyMetaDoc = {
+  monthlyId: string
+  month: string
+  siteId: string
+  atmId: string
+  frId: string
+  corrections: { date: string; field: MoneyKey; oldPaise: number; valuePaise: number; reason: string; by: string; byName: string; at: Date }[]
+  accepted: { date: string; reason: string; by: string; byName: string; at: Date }[]
+  reviews: { at: Date; by: string; byName: string; text: string; kind: 'Review' | 'Reconcile' }[]
+  reconciledBy?: string
+  reconciledByName?: string
+  reconciledAt?: Date
+  verifiedBy?: string
+  verifiedByName?: string
+  verifiedAt?: Date
+  approvedBy?: string
+  approvedByName?: string
+  approvedAt?: Date
+}
+const MonthlySchema = new Schema<MonthlyMetaDoc>(
+  {
+    monthlyId: { type: String, required: true, unique: true }, month: { type: String, index: true }, siteId: String, atmId: String, frId: { type: String, index: true },
+    corrections: [{ _id: false, date: String, field: String, oldPaise: Number, valuePaise: Number, reason: String, by: String, byName: String, at: Date }],
+    accepted: [{ _id: false, date: String, reason: String, by: String, byName: String, at: Date }],
+    reviews: [{ _id: false, at: Date, by: String, byName: String, text: String, kind: String }],
+    reconciledBy: String, reconciledByName: String, reconciledAt: Date, verifiedBy: String, verifiedByName: String, verifiedAt: Date, approvedBy: String, approvedByName: String, approvedAt: Date,
+  },
+  { versionKey: false, timestamps: true },
+)
+export const MonthlyEod = mongoose.model<MonthlyMetaDoc>('MonthlyEod', MonthlySchema, 'eod_monthly')

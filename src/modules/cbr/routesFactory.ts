@@ -1,0 +1,156 @@
+// Router factory shared by the CBR and Cash Loading masters (staff register + franchise self-service).
+import { Router } from 'express'
+import { z } from 'zod'
+import { paginationQuery } from '../../lib/pagination.js'
+import { validate } from '../../lib/validate.js'
+import { blockFranchisee } from '../../middleware/rbac.js'
+import { assertOps, hasOps, requireOps } from '../opsperm/middleware.js'
+import { CASH_STATUSES, DENOS } from './schema.js'
+import { CORRECTABLE, type CashEngine } from './engine.js'
+import { ACK_TEXT, ACK_VERSION, checkSiteFor, zAck, zDate, zPaise } from './shared.js'
+
+const zDeno = z.object({ denomination: z.number().int().refine((d) => (DENOS as readonly number[]).includes(d), 'Denomination must be one of 100 / 200 / 500 / 1000 / 2000'), count: z.number().int().nonnegative() })
+const baseInput = {
+  formName: z.string().trim().max(60).optional(),
+  date: zDate,
+  lastDate: zDate.optional(),
+  amountPaise: zPaise.optional(),
+  denominations: z.array(zDeno).max(DENOS.length).optional(),
+  dailyIndentPaise: zPaise.optional(),
+  cashWithdrawalPaise: zPaise.optional(),
+  openingBalancePaise: zPaise.optional(),
+  remarks: z.string().trim().max(1000).optional(),
+  fileIds: z.array(z.string().min(1).max(40)).max(20).optional(),
+}
+const createBody = z.object({ atmId: z.string().trim().min(1).max(40), ...baseInput, onBehalfOfFranchise: z.boolean().optional() }).strict()
+const updateBody = z.object({ atmId: z.string().trim().min(1).max(40).optional(), ...baseInput, date: zDate.optional() }).strict()
+const listQuery = paginationQuery.extend({
+  status: z.enum(CASH_STATUSES).optional(),
+  frId: z.string().max(40).optional(),
+  atmId: z.string().max(40).optional(),
+  siteId: z.string().max(40).optional(),
+  from: zDate.optional(),
+  to: zDate.optional(),
+  locked: z.enum(['true', 'false']).transform((v) => v === 'true').optional(),
+})
+const reason = z.object({ reason: z.string().trim().min(3).max(500) })
+const remark = z.object({ remark: z.string().trim().max(500).optional() })
+const idParam = z.object({ id: z.string().min(3).max(40) })
+const docBody = z.object({ fileId: z.string().min(1).max(40), reason: z.string().trim().max(500).optional() })
+const docReplace = z.object({ fileId: z.string().min(1).max(40), reason: z.string().trim().max(500).optional() })
+const docDelete = z.object({ reason: z.string().trim().max(500).optional() })
+
+/** Staff register (CRM / Admin / Finance / Operations per §17). */
+export function makeCashStaffRouter(eng: CashEngine) {
+  const mod = eng.kind
+  const r = Router()
+  r.use(blockFranchisee)
+
+  r.get('/meta', requireOps(mod, 'View'), (_req, res) => {
+    res.json({ kind: mod, ...eng.meta, statuses: CASH_STATUSES, denominations: DENOS, correctable: CORRECTABLE.filter((c) => !c.kinds || c.kinds.includes(mod)), ack: { version: ACK_VERSION, text: ACK_TEXT } })
+  })
+  r.get('/check-site', requireOps(mod, 'View'), validate({ query: z.object({ atmId: z.string().trim().min(1).max(40) }) }), async (req, res) => {
+    const { snap } = await checkSiteFor(mod, req.valid.query.atmId)
+    res.json({ ok: true, site: snap })
+  })
+  r.get('/records', requireOps(mod, 'View'), validate({ query: listQuery }), async (req, res) => {
+    res.json(await eng.list(req.valid.query, {}))
+  })
+  r.get('/summary', requireOps(mod, 'View'), validate({ query: listQuery.partial() }), async (req, res) => {
+    res.json(await eng.summary(req.valid.query, {}))
+  })
+  r.get('/daily', requireOps(mod, 'View'), validate({ query: listQuery.partial() }), async (req, res) => {
+    res.json(await eng.daily(req.valid.query, {}))
+  })
+  r.get('/consolidated', requireOps(mod, 'View'), validate({ query: listQuery.partial() }), async (req, res) => {
+    res.json(await eng.consolidated(req.valid.query, {}))
+  })
+  r.get('/records/:id', requireOps(mod, 'View'), validate({ params: idParam }), async (req, res) => {
+    res.json(await eng.get(req.valid.params.id, {}))
+  })
+  r.get('/records/:id/versions', requireOps(mod, 'View'), validate({ params: idParam }), async (req, res) => {
+    const rec = await eng.get(req.valid.params.id, {})
+    res.json({ recordId: rec.recordId, version: rec.version, locked: rec.locked, versions: rec.versions, modifications: rec.modifications, docHistory: rec.docHistory })
+  })
+  r.post('/records', requireOps(mod, 'Create'), validate({ body: createBody }), async (req, res) => {
+    const { onBehalfOfFranchise, ...input } = req.valid.body
+    res.status(201).json(await eng.createDraft(input, { channel: onBehalfOfFranchise ? 'Web – on behalf of Franchise' : 'Web – Authorized Entry' }))
+  })
+  r.patch('/records/:id', requireOps(mod, 'Create'), validate({ params: idParam, body: updateBody }), async (req, res) => {
+    res.json(await eng.updateDraft(req.valid.params.id, req.valid.body))
+  })
+  r.post('/records/:id/submit', requireOps(mod, 'Submit', 'Create'), validate({ params: idParam, body: zAck }), async (req, res) => {
+    res.json(await eng.submit(req.valid.params.id, { lang: req.valid.body.lang }))
+  })
+  r.post('/records/:id/verify', requireOps(mod, 'Verify'), validate({ params: idParam, body: remark }), async (req, res) => {
+    res.json(await eng.verify(req.valid.params.id, req.valid.body.remark))
+  })
+  r.post('/records/:id/return', requireOps(mod, 'Verify', 'Approve'), validate({ params: idParam, body: reason }), async (req, res) => {
+    res.json(await eng.returnForCorrection(req.valid.params.id, req.valid.body.reason))
+  })
+  r.post('/records/:id/approve', requireOps(mod, 'Approve'), validate({ params: idParam, body: remark }), async (req, res) => {
+    res.json(await eng.approve(req.valid.params.id, req.valid.body.remark))
+  })
+  r.post('/records/:id/reject', requireOps(mod, 'Approve', 'Verify'), validate({ params: idParam, body: reason }), async (req, res) => {
+    // a CRM checker may reject only at verification stage; Admin at either stage
+    const rec = await eng.get(req.valid.params.id, {})
+    if (rec.status === 'Pending Approval') await assertOps(req, mod, 'Approve')
+    res.json(await eng.reject(req.valid.params.id, req.valid.body.reason))
+  })
+  r.post(
+    '/records/:id/correct',
+    requireOps(mod, 'Control'),
+    validate({ params: idParam, body: z.object({ field: z.enum(CORRECTABLE.map((c) => c.key) as [string, ...string[]]), value: z.union([z.string().max(1000), z.number()]), reason: z.string().trim().min(3).max(500) }) }),
+    async (req, res) => {
+      const b = req.valid.body
+      res.json(await eng.correct(req.valid.params.id, b.field, b.value, b.reason))
+    },
+  )
+  r.post('/records/:id/documents', requireOps(mod, 'Create', 'Control'), validate({ params: idParam, body: docBody }), async (req, res) => {
+    res.status(201).json(await eng.docAction(req.valid.params.id, 'Uploaded', { fileId: req.valid.body.fileId }, req.valid.body.reason, { mayControl: await hasOps(req, mod, 'Control') }))
+  })
+  r.put('/records/:id/documents/:fileId', requireOps(mod, 'Create', 'Control'), validate({ params: idParam.extend({ fileId: z.string().max(40) }), body: docReplace }), async (req, res) => {
+    res.json(await eng.docAction(req.valid.params.id, 'Replaced', { oldFileId: req.valid.params.fileId, fileId: req.valid.body.fileId }, req.valid.body.reason, { mayControl: await hasOps(req, mod, 'Control') }))
+  })
+  r.delete('/records/:id/documents/:fileId', requireOps(mod, 'Create', 'Control'), validate({ params: idParam.extend({ fileId: z.string().max(40) }), body: docDelete }), async (req, res) => {
+    res.json(await eng.docAction(req.valid.params.id, 'Deleted', { oldFileId: req.valid.params.fileId }, req.valid.body.reason, { mayControl: await hasOps(req, mod, 'Control') }))
+  })
+  return r
+}
+
+/** Franchise self-service (mounted under /my/...): create / edit / submit own records and view own. */
+export function makeCashSelfRouter(eng: CashEngine) {
+  const mod = eng.kind
+  const r = Router()
+  const own = (req: Parameters<Parameters<typeof r.get>[1]>[0]) => ({ frId: req.auth!.franchiseId ?? '__none__' })
+  r.get('/records', requireOps(mod, 'View Own'), validate({ query: listQuery }), async (req, res) => {
+    res.json(await eng.list(req.valid.query, own(req)))
+  })
+  r.get('/summary', requireOps(mod, 'View Own'), async (req, res) => {
+    res.json(await eng.summary({}, own(req)))
+  })
+  r.get('/records/:id', requireOps(mod, 'View Own'), validate({ params: idParam }), async (req, res) => {
+    res.json(await eng.get(req.valid.params.id, own(req)))
+  })
+  r.get('/check-site', requireOps(mod, 'Create'), validate({ query: z.object({ atmId: z.string().trim().min(1).max(40) }) }), async (req, res) => {
+    const { snap } = await checkSiteFor(mod, req.valid.query.atmId)
+    if (snap.frId !== req.auth!.franchiseId) return res.status(403).json({ error: { code: 'NOT_OWN_FRANCHISE', message: 'This ATM belongs to another franchise.' } })
+    res.json({ ok: true, site: snap })
+  })
+  r.post('/records', requireOps(mod, 'Create'), validate({ body: createBody.omit({ onBehalfOfFranchise: true }) }), async (req, res) => {
+    res.status(201).json(await eng.createDraft(req.valid.body, { channel: 'Franchise App', franchiseId: req.auth!.franchiseId ?? '__none__' }))
+  })
+  r.patch('/records/:id', requireOps(mod, 'Create'), validate({ params: idParam, body: updateBody }), async (req, res) => {
+    res.json(await eng.updateDraft(req.valid.params.id, req.valid.body, { franchiseId: req.auth!.franchiseId ?? '__none__' }))
+  })
+  r.post('/records/:id/submit', requireOps(mod, 'Submit'), validate({ params: idParam, body: zAck }), async (req, res) => {
+    res.json(await eng.submit(req.valid.params.id, { lang: req.valid.body.lang }, { franchiseId: req.auth!.franchiseId ?? '__none__' }))
+  })
+  r.post('/records/:id/documents', requireOps(mod, 'Create'), validate({ params: idParam, body: docBody }), async (req, res) => {
+    res.status(201).json(await eng.docAction(req.valid.params.id, 'Uploaded', { fileId: req.valid.body.fileId }, undefined, { franchiseId: req.auth!.franchiseId ?? '__none__', mayControl: false }))
+  })
+  r.delete('/records/:id/documents/:fileId', requireOps(mod, 'Create'), validate({ params: idParam.extend({ fileId: z.string().max(40) }) }), async (req, res) => {
+    res.json(await eng.docAction(req.valid.params.id, 'Deleted', { oldFileId: req.valid.params.fileId }, undefined, { franchiseId: req.auth!.franchiseId ?? '__none__', mayControl: false }))
+  })
+  return r
+}

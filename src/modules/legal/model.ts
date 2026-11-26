@@ -1,0 +1,282 @@
+import mongoose, { Schema } from 'mongoose'
+import type { LegalDocKey } from '../sites/model.js'
+
+// Legal workspace (frontend data/legal.ts, legalCheques.ts, legalPvc.ts, legalOtherDocs.ts).
+
+export const LEGAL_STATUSES = ['Action Required', 'Under Review', 'Approved', 'Resubmission Required'] as const
+export type LegalStatus = (typeof LEGAL_STATUSES)[number]
+/** LOI → Affidavit → Agreement → KYC → PVC is the per-site sequence; Bank Mandate is optional and outside it. */
+export const DOC_KINDS = ['LOI', 'AFF', 'AGR', 'KYC', 'PVC', 'BNK'] as const
+export type DocKind = (typeof DOC_KINDS)[number]
+export const DOC_SEQUENCE: DocKind[] = ['LOI', 'AFF', 'AGR', 'KYC', 'PVC']
+export const SITE_LEGAL_KEY: Partial<Record<DocKind, LegalDocKey>> = { LOI: 'LOI', AFF: 'Affidavit', AGR: 'Agreement', KYC: 'KYC', PVC: 'PVC' }
+export const DOC_META: Record<DocKind, { title: string; short: string; pages: number; required: boolean; stem: string }> = {
+  LOI: { title: 'Letter of Intent (LOI)', short: 'LOI', pages: 2, required: true, stem: 'LOI' },
+  AFF: { title: 'Affidavit', short: 'Affidavit', pages: 3, required: true, stem: 'Affidavit' },
+  AGR: { title: 'Franchise Agreement', short: 'Agreement', pages: 8, required: true, stem: 'Agreement' },
+  KYC: { title: 'KYC Documents', short: 'KYC', pages: 3, required: true, stem: 'KYC' },
+  PVC: { title: 'Police Verification Certificate', short: 'PVC', pages: 1, required: true, stem: 'PVC' },
+  BNK: { title: 'Bank Mandate', short: 'Bank Mandate', pages: 2, required: false, stem: 'BankMandate' },
+}
+export const AUDIT_SOURCES = ['Mobile app', 'Workspace'] as const
+export type AuditSource = (typeof AUDIT_SOURCES)[number]
+
+export type DocVersion = { version: string; fileId?: string; file: string; pages: number; createdAt: Date; createdBy: string; sharedAt?: Date; superseded?: { on: Date; reason: string } }
+export type SignedUpload = {
+  uploadId: string
+  version: string
+  fileId?: string
+  file: string
+  sizeKb: number
+  uploadedAt: Date
+  by: string
+  byUserId: string
+  source: AuditSource
+  decision?: 'Approved' | 'Rejected'
+  reason?: string
+  reviewer?: string
+  reviewerUserId?: string
+  reviewedAt?: Date
+}
+export const COURIER_STATUSES = ['Dispatched', 'In Transit', 'Delivered', 'Returned'] as const
+export type CourierEntry = { courierId: string; direction: 'To Franchise' | 'From Franchise' | 'To Bank'; courier: string; awb: string; dispatchedAt: Date; status: (typeof COURIER_STATUSES)[number]; deliveredAt?: Date; receivedBy?: string; remark?: string; by: string }
+
+export type LegalDocDoc = {
+  docId: string
+  siteId: string
+  atmId: string
+  frId: string
+  siteLoi?: string
+  kind: DocKind
+  status: LegalStatus
+  version: string
+  dueDate: string
+  instructions: string
+  feedback?: string
+  versions: DocVersion[]
+  uploads: SignedUpload[]
+  couriers: CourierEntry[]
+  esign?: { requestId: string; status: string; requestedAt: Date; requestedBy: string; signedAt?: Date }
+  locked: boolean
+  approvedAt?: Date
+  approvedBy?: string
+  createdBy: string
+  createdAt: Date
+  updatedAt: Date
+}
+
+const VersionSchema = new Schema({ version: String, fileId: String, file: String, pages: Number, createdAt: Date, createdBy: String, sharedAt: Date, superseded: new Schema({ on: Date, reason: String }, { _id: false }) }, { _id: false })
+const UploadSchema = new Schema({ uploadId: String, version: String, fileId: String, file: String, sizeKb: Number, uploadedAt: Date, by: String, byUserId: String, source: { type: String, enum: AUDIT_SOURCES }, decision: { type: String, enum: ['Approved', 'Rejected'] }, reason: String, reviewer: String, reviewerUserId: String, reviewedAt: Date }, { _id: false })
+const CourierSchema = new Schema({ courierId: String, direction: { type: String, enum: ['To Franchise', 'From Franchise', 'To Bank'] }, courier: String, awb: String, dispatchedAt: Date, status: { type: String, enum: COURIER_STATUSES }, deliveredAt: Date, receivedBy: String, remark: String, by: String }, { _id: false })
+
+const LegalDocSchema = new Schema<LegalDocDoc>(
+  {
+    docId: { type: String, required: true, unique: true },
+    siteId: { type: String, required: true, index: true },
+    atmId: { type: String, index: true },
+    frId: { type: String, required: true, index: true },
+    siteLoi: String,
+    kind: { type: String, enum: DOC_KINDS, required: true },
+    status: { type: String, enum: LEGAL_STATUSES, required: true, index: true },
+    version: { type: String, default: 'v1.0' },
+    dueDate: String,
+    instructions: { type: String, default: '' },
+    feedback: String,
+    versions: [VersionSchema],
+    uploads: [UploadSchema],
+    couriers: [CourierSchema],
+    esign: new Schema({ requestId: String, status: String, requestedAt: Date, requestedBy: String, signedAt: Date }, { _id: false }),
+    locked: { type: Boolean, default: false },
+    approvedAt: Date,
+    approvedBy: String,
+    createdBy: String,
+  },
+  { versionKey: false, timestamps: true },
+)
+LegalDocSchema.index({ siteId: 1, kind: 1 }, { unique: true })
+export const LegalDocument = mongoose.model<LegalDocDoc>('LegalDocument', LegalDocSchema, 'legal_documents')
+
+/** Immutable legal audit trail (frontend AuditEvent; ref = docId / cheque / pvc / other-doc id). */
+export type LegalEventDoc = { eventId: string; ref: string; siteId?: string; at: Date; actor: string; actorUserId: string; role: string; event: string; outcome: string; context: string; version?: string; source: AuditSource; note?: string }
+const LegalEventSchema = new Schema<LegalEventDoc>(
+  {
+    eventId: { type: String, required: true, unique: true },
+    ref: { type: String, required: true, index: true },
+    siteId: { type: String, index: true },
+    at: { type: Date, default: () => new Date(), index: true },
+    actor: String,
+    actorUserId: String,
+    role: String,
+    event: String,
+    outcome: String,
+    context: String,
+    version: String,
+    source: { type: String, enum: AUDIT_SOURCES, default: 'Workspace' },
+    note: String,
+  },
+  { versionKey: false },
+)
+export const LegalEvent = mongoose.model<LegalEventDoc>('LegalEvent', LegalEventSchema, 'legal_events')
+
+// ── Cheques register (FM checks) ──
+export const CHEQUE_TYPES = ['Employee', 'SMF', 'MF', 'FR', 'Party Vendor'] as const
+export const CHEQUE_ACK = ['Acknowledged', 'Pending', 'Received', 'Rejected'] as const
+export const CHEQUE_ALLOTTED = ['Hitachi', 'Dexter', 'Bank', 'Both'] as const
+export type FileRef = { fileId?: string; name: string; sizeKb: number; type: string }
+export type ChequeDoc = {
+  chequeId: string
+  siteId: string
+  atmId: string
+  frId: string
+  franchiseeName: string
+  mobileNumber: string
+  model: string
+  type: (typeof CHEQUE_TYPES)[number]
+  frBankName: string
+  frPod: string
+  frPodDate: string
+  hitachiChequeNumber: string
+  dexterChequeNumber: string
+  podToBank: string
+  bankPodDate: string
+  acknowledgement: (typeof CHEQUE_ACK)[number]
+  dispatchedBy: string
+  receivedBy: string
+  documentType: 'Cheque Scan PDF' | 'Email Acknowledgment'
+  documents: FileRef[]
+  handoverStaff: string
+  remark: string
+  chequeEntries: { sn: number; bankName: string; accountNumber: string; chequeNumber: string; allottedTo: (typeof CHEQUE_ALLOTTED)[number] }[]
+  deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string
+  createdBy: string
+  updatedBy?: string
+  createdAt: Date
+  updatedAt: Date
+}
+const FileRefSchema = new Schema({ fileId: String, name: String, sizeKb: Number, type: { type: String } }, { _id: false })
+const ChequeSchema = new Schema<ChequeDoc>(
+  {
+    chequeId: { type: String, required: true, unique: true },
+    siteId: { type: String, required: true, index: true },
+    atmId: { type: String, index: true },
+    frId: { type: String, index: true },
+    franchiseeName: String,
+    mobileNumber: String,
+    model: String,
+    type: { type: String, enum: CHEQUE_TYPES },
+    frBankName: String,
+    frPod: String,
+    frPodDate: String,
+    hitachiChequeNumber: String,
+    dexterChequeNumber: String,
+    podToBank: String,
+    bankPodDate: String,
+    acknowledgement: { type: String, enum: CHEQUE_ACK, default: 'Pending' },
+    dispatchedBy: String,
+    receivedBy: String,
+    documentType: { type: String, enum: ['Cheque Scan PDF', 'Email Acknowledgment'] },
+    documents: [FileRefSchema],
+    handoverStaff: String,
+    remark: String,
+    chequeEntries: [{ _id: false, sn: Number, bankName: String, accountNumber: String, chequeNumber: String, allottedTo: { type: String, enum: CHEQUE_ALLOTTED } }],
+    deleted: { type: Boolean, default: false, index: true },
+    deletedAt: Date,
+    deletedBy: String,
+    deleteReason: String,
+    createdBy: String,
+    updatedBy: String,
+  },
+  { versionKey: false, timestamps: true },
+)
+export const LegalCheque = mongoose.model<ChequeDoc>('LegalCheque', ChequeSchema, 'legal_cheques')
+
+// ── PVC register ──
+export const PVC_STATUSES = ['Active', 'Pending', 'Not Generated', 'Signature Pending'] as const
+export type PvcDoc = { pvcId: string; siteId: string; siteLoi: string; atmId: string; frId: string; franchiseName: string; mobileNumber: string; model: string; email: string; pvcDate: string; expiryDate: string; status: (typeof PVC_STATUSES)[number]; fileId?: string; fileName?: string; fileSizeKb?: number; remark: string; deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string; createdBy: string; updatedBy?: string; createdAt: Date; updatedAt: Date }
+const PvcSchema = new Schema<PvcDoc>(
+  {
+    pvcId: { type: String, required: true, unique: true },
+    siteId: { type: String, required: true, index: true },
+    siteLoi: String,
+    atmId: String,
+    frId: { type: String, index: true },
+    franchiseName: String,
+    mobileNumber: String,
+    model: String,
+    email: String,
+    pvcDate: String,
+    expiryDate: { type: String, index: true },
+    status: { type: String, enum: PVC_STATUSES, default: 'Pending' },
+    fileId: String,
+    fileName: String,
+    fileSizeKb: Number,
+    remark: String,
+    deleted: { type: Boolean, default: false },
+    deletedAt: Date,
+    deletedBy: String,
+    deleteReason: String,
+    createdBy: String,
+    updatedBy: String,
+  },
+  { versionKey: false, timestamps: true },
+)
+export const LegalPvc = mongoose.model<PvcDoc>('LegalPvc', PvcSchema, 'legal_pvc')
+
+// ── Other legal documents ──
+export const OTHER_CATEGORIES = ['Bank Mandate', 'Power of Attorney', 'NOC Clearance', 'Indemnity Bond', 'Rent Agreement', 'Board Resolution', 'Property Deed', 'Other'] as const
+export const OTHER_STATUSES = ['Verified', 'Pending Review', 'Action Required', 'Expired'] as const
+export type OtherDocDoc = {
+  otherId: string
+  siteId: string
+  atmId: string
+  frId: string
+  franchiseeName: string
+  mobileNumber: string
+  model: string
+  category: (typeof OTHER_CATEGORIES)[number]
+  docTitle: string
+  docRefNumber: string
+  issuingAuthority: string
+  issueDate: string
+  expiryDate: string
+  status: (typeof OTHER_STATUSES)[number]
+  verifiedBy?: string
+  verificationDate?: string
+  documents: FileRef[]
+  remark: string
+  deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string
+  createdBy: string
+  updatedBy?: string
+  createdAt: Date
+  updatedAt: Date
+}
+const OtherSchema = new Schema<OtherDocDoc>(
+  {
+    otherId: { type: String, required: true, unique: true },
+    siteId: { type: String, required: true, index: true },
+    atmId: String,
+    frId: { type: String, index: true },
+    franchiseeName: String,
+    mobileNumber: String,
+    model: String,
+    category: { type: String, enum: OTHER_CATEGORIES },
+    docTitle: String,
+    docRefNumber: String,
+    issuingAuthority: String,
+    issueDate: String,
+    expiryDate: String,
+    status: { type: String, enum: OTHER_STATUSES, default: 'Pending Review' },
+    verifiedBy: String,
+    verificationDate: String,
+    documents: [FileRefSchema],
+    remark: String,
+    deleted: { type: Boolean, default: false },
+    deletedAt: Date,
+    deletedBy: String,
+    deleteReason: String,
+    createdBy: String,
+    updatedBy: String,
+  },
+  { versionKey: false, timestamps: true },
+)
+export const LegalOtherDoc = mongoose.model<OtherDocDoc>('LegalOtherDoc', OtherSchema, 'legal_other_docs')

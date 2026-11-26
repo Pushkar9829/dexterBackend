@@ -1,0 +1,36 @@
+import { z } from 'zod'
+import { sess } from '../../db/transaction.js'
+import { badRequest } from '../../lib/errors.js'
+import { Employee } from '../employees/model.js'
+import { bindFiles } from '../files/access.js'
+import { StoredFile } from '../files/model.js'
+
+export const PAN_RE = /^[A-Z]{5}\d{4}[A-Z]$/
+export const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/
+export const ACC_RE = /^\d{9,18}$/
+export const UTR_RE = /^[A-Z0-9]{8,22}$/
+export const zPan = z.string().trim().toUpperCase().regex(PAN_RE, 'PAN format AAAAA9999A')
+export const zIfsc = z.string().trim().toUpperCase().regex(IFSC_RE, 'IFSC format AAAA0XXXXXX')
+export const zAcc = z.string().trim().regex(ACC_RE, 'Account number: 9-18 digits')
+export const zUtr = z.string().trim().toUpperCase().regex(UTR_RE, 'UTR: 8-22 letters / digits')
+export const zMobile = z.string().trim().regex(/^[6-9]\d{9}$/, 'Mobile: 10 digits')
+export const zText = (max = 200) => z.string().trim().max(max)
+export const zFy = z.string().regex(/^\d{4}-\d{2}$|^\d{2}-\d{2}$/, 'Financial year like 2026-27')
+export const zFileIds = z.array(z.string()).max(20).default([])
+
+/** Company GSTIN used as the buyer on franchise invoices (configure for production). */
+export const DEXTER_GSTIN = process.env.DEXTER_GSTIN ?? '09AAACD4321H1ZQ'
+
+export async function requireFiles(ids: (string | undefined)[]) {
+  const list = ids.filter(Boolean) as string[]
+  if (!list.length) return
+  const found = await StoredFile.find({ fileId: { $in: list } }, { fileId: 1 }, sess()).lean()
+  const missing = list.filter((id) => !found.some((f) => f.fileId === id))
+  if (missing.length) throw badRequest(`Unknown file id(s): ${missing.join(', ')} — upload via /files first`, { missing }, 'UNKNOWN_FILE')
+  await bindFiles(list, 'FinanceRecord') // Finance users may open the record's attachments
+}
+export async function requireEmployee(empId: string) {
+  const e = await Employee.findOne({ employeeId: empId }, { _id: 0, employeeId: 1, name: 1, designation: 1, department: 1, mobile: 1, email: 1, status: 1 }, sess()).lean()
+  if (!e) throw badRequest(`Employee ${empId} not found`, { empId }, 'UNKNOWN_EMPLOYEE')
+  return e
+}

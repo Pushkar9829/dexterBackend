@@ -1,0 +1,139 @@
+// Account management: account opening tracker, A/C change requests (settlement + payout account) and payout account
+// mapping. Approved change requests / payout mappings update the Site Master through the Site service (history kept there).
+import { z } from 'zod'
+import { badRequest } from '../../../lib/errors.js'
+import { requireFranchise, zDate } from '../../payout/common.js'
+import { setAccount, setPayout } from '../../sites/service.js'
+import { financeModule } from '../engine.js'
+import { requireFiles, zAcc, zIfsc, zMobile, zPan, zText } from '../shared.js'
+
+// ── account opening ──────────────────────────────────────────────────────
+const openingBody = z.object({
+  franchiseeName: zText(120).optional(),
+  mobileNo: zMobile,
+  bankName: zText(80).min(2),
+  accountType: z.enum(['Nodal', 'Escrow', 'Current', 'Virtual Pool']),
+  applicationDate: zDate,
+  kycStatus: z.enum(['Verified', 'Pending KYC', 'Rejected']),
+  stage: z.enum(['Documents Pending', 'Bank Processing', 'Account Created', 'Rejected']),
+  accountNumber: zAcc.optional(),
+  ifscCode: zIfsc.optional(),
+  cifNumber: zText(30).optional(),
+  authorizedSignatory: zText(120),
+  accountStatus: z.enum(['Active', 'In Process', 'On Hold']).default('In Process'),
+  documentFileIds: z.array(z.string()).max(20).default([]),
+})
+export const accountOpenings = financeModule({
+  key: 'account-openings',
+  label: 'Account opening',
+  prefix: 'AO',
+  site: 'required',
+  body: openingBody,
+  searchFields: ['franchiseeName', 'bankName', 'accountNumber', 'cifNumber'],
+  filterFields: ['stage', 'kycStatus', 'accountStatus', 'accountType'],
+  hooks: {
+    async prepare(d, { site }) {
+      if (d.stage === 'Account Created' && (!d.accountNumber || !d.ifscCode)) throw badRequest('Account number and IFSC are required once the account is created', undefined, 'ACCOUNT_REQUIRED')
+      await requireFiles(d.documentFileIds)
+      const fr = site ? await requireFranchise(site.frId) : null
+      return { ...d, franchiseeName: fr?.name ?? d.franchiseeName }
+    },
+    beforeApprove(rec) {
+      if (rec.data.stage !== 'Account Created' || rec.data.kycStatus !== 'Verified') throw badRequest('Approve only after the account is created and KYC is verified', undefined, 'NOT_READY')
+    },
+    approvedData: (d) => ({ ...d, accountStatus: 'Active' as const }),
+  },
+})
+
+// ── A/C change requests ──────────────────────────────────────────────────
+const particulars = z.object({ nameAsPerBank: zText(160), bankName: zText(80), accountNumber: zAcc, ifscCode: zIfsc, nameOnPan: zText(160).optional(), panNo: zPan.optional(), aadhaarLinkedMobile: zMobile.optional(), emailId: z.string().email().optional(), reasonForChange: zText(300).optional() })
+const changeBody = z.object({
+  franchiseeName: zText(120).optional(),
+  mobileNo: zMobile,
+  emailId: z.string().email().optional(),
+  requestDate: zDate,
+  hasSettlementChange: z.boolean().default(true),
+  settlementExisting: particulars.partial().optional(),
+  settlementNew: particulars.optional(),
+  hasPayoutChange: z.boolean().default(false),
+  payoutExisting: particulars.partial().optional(),
+  payoutNew: particulars.optional(),
+  documentFileIds: z.array(z.string()).max(20).default([]),
+  note: zText(500).optional(),
+  siteSync: z.object({ settlement: z.string().optional(), payout: z.string().optional() }).optional(),
+})
+export const acChangeRequests = financeModule({
+  key: 'ac-change-requests',
+  label: 'A/C change request',
+  prefix: 'ACR',
+  site: 'required',
+  body: changeBody,
+  computed: ['siteSync'],
+  searchFields: ['franchiseeName', 'mobileNo'],
+  hooks: {
+    async prepare(d, { site }) {
+      if (d.hasSettlementChange && !d.settlementNew) throw badRequest('New settlement account particulars are required', undefined, 'SETTLEMENT_REQUIRED')
+      if (d.hasPayoutChange && !d.payoutNew) throw badRequest('New payout account particulars are required', undefined, 'PAYOUT_REQUIRED')
+      if (!d.hasSettlementChange && !d.hasPayoutChange) throw badRequest('Nothing to change — select the settlement and / or payout account')
+      if (d.hasSettlementChange && d.settlementNew && d.settlementExisting?.accountNumber === d.settlementNew.accountNumber) throw badRequest('The new settlement account equals the existing one', undefined, 'SAME_ACCOUNT')
+      if (!d.documentFileIds.length) throw badRequest('Attach the supporting documents (cancelled cheque / request letter)', undefined, 'DOCUMENTS_REQUIRED')
+      await requireFiles(d.documentFileIds)
+      const fr = site ? await requireFranchise(site.frId) : null
+      // existing particulars come from the Site Master, not the client
+      return {
+        ...d,
+        franchiseeName: fr?.name ?? d.franchiseeName,
+        settlementExisting: site?.account ? { nameAsPerBank: site.account.holder, bankName: site.account.bank, accountNumber: site.account.accountNo, ifscCode: site.account.ifsc } : d.settlementExisting,
+        payoutExisting: site?.payout ? { bankName: site.payout.bank, accountNumber: site.payout.accountNo, ifscCode: site.payout.ifsc } : d.payoutExisting,
+      }
+    },
+    /** Settlement change → Site Master account mapping (goes to its own Pending approval there); payout change → payout mapping. */
+    async onApprove(rec) {
+      const d = rec.data
+      const out: Record<string, string> = {}
+      if (d.hasSettlementChange && d.settlementNew && rec.siteId) {
+        await setAccount(rec.siteId, { type: 'Settlement', bank: d.settlementNew.bankName, holder: d.settlementNew.nameAsPerBank, accountNo: d.settlementNew.accountNumber, ifsc: d.settlementNew.ifscCode, branch: '' })
+        out.settlementSync = 'Site account mapping updated (pending Master Data approval)'
+      }
+      if (d.hasPayoutChange && d.payoutNew && rec.siteId) {
+        await setPayout(rec.siteId, { bank: d.payoutNew.bankName, accountNo: d.payoutNew.accountNumber, ifsc: d.payoutNew.ifscCode }, { approvedVia: `A/C change request ${rec.recordId}`, maker: rec.createdBy })
+        out.payoutSync = 'Site payout mapping updated'
+      }
+      return out
+    },
+  },
+})
+
+// ── payout account mapping (Finance › Payout records) ────────────────────
+const payoutBody = z.object({
+  loiCode: zText(40).min(2),
+  panName: zText(160).min(2),
+  panNo: zPan,
+  accName: zText(160).min(2),
+  accNo: zAcc,
+  bankName: zText(80).min(2),
+  ifsc: zIfsc,
+  emailSubject: zText(200).optional(),
+  payoutStatus: z.enum(['Active', 'Pending verification', 'Inactive']).default('Pending verification'),
+  documentFileId: z.string().optional(),
+})
+export const payoutAccounts = financeModule({
+  key: 'payout-accounts',
+  label: 'Payout account mapping',
+  prefix: 'PAY',
+  site: 'required',
+  body: payoutBody,
+  searchFields: ['loiCode', 'panName', 'accName', 'accNo'],
+  filterFields: ['payoutStatus'],
+  hooks: {
+    async prepare(d) {
+      await requireFiles([d.documentFileId])
+      return d
+    },
+    approvedData: (d) => ({ ...d, payoutStatus: 'Active' as const }),
+    async onApprove(rec) {
+      if (rec.siteId) await setPayout(rec.siteId, { bank: rec.data.bankName, accountNo: rec.data.accNo, ifsc: rec.data.ifsc }, { approvedVia: `Payout account mapping ${rec.recordId}`, maker: rec.createdBy })
+      return { siteSync: 'Site payout mapping updated' }
+    },
+  },
+})

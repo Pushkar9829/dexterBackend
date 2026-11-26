@@ -1,0 +1,211 @@
+import { Router, type Request } from 'express'
+import { z } from 'zod'
+import { forbidden, notFound } from '../../lib/errors.js'
+import { paginate, paginationQuery, textFilter } from '../../lib/pagination.js'
+import { validate } from '../../lib/validate.js'
+import { blockFranchisee } from '../../middleware/rbac.js'
+import { can } from '../rbac/service.js'
+import { ACK_TEXT, ACK_VERSION, todayIst, zAck, zDate, zMonth, zPaise, zPosPaise } from '../cbr/shared.js'
+import { assertOps, requireOps } from '../opsperm/middleware.js'
+import { AUDIT_REASONS, EOD_CATEGORIES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, type EodType } from './model.js'
+import * as m from './monthly.js'
+import * as svc from './service.js'
+
+const idParam = z.object({ id: z.string().min(3).max(40) })
+const reason = z.object({ reason: z.string().trim().min(3).max(500) })
+const remark = z.object({ remark: z.string().trim().max(500).optional() })
+const requestBody = z.object({
+  type: z.enum(EOD_TYPES), atmId: z.string().trim().min(1).max(40), eodDate: zDate, category: z.enum(EOD_CATEGORIES).optional(), auditReason: z.enum(AUDIT_REASONS).optional(),
+  auditReasonOther: z.string().trim().max(500).optional(), slipFileId: z.string().min(1).max(40), slipNo: z.string().trim().min(1).max(60), slipDate: zDate,
+  slipAmountPaise: zPosPaise, declaredCashPaise: zPosPaise, ack: zAck,
+}).strict()
+const eventBody = z.object({
+  date: zDate, boltOpenedAt: z.string().regex(/^\d{2}:\d{2}$/, 'Vault / bolt opening time is mandatory (HH:mm)'), boltClosedAt: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+  authorizedBy: z.string().trim().min(1).max(120), countedBy: z.string().trim().min(1).max(120), expectedCashPaise: zPaise, actualCashPaise: zPaise,
+  fileIds: z.array(z.string().min(1).max(40)).min(1, 'Attach at least one photo / document').max(10), remarks: z.string().trim().max(500).optional(),
+}).strict()
+const ackBody = z.object({ amountPaise: zPosPaise, remarks: z.string().trim().max(500).optional(), ack: zAck })
+const otcBody = z.object({ name: z.string().trim().min(1).max(120), designation: z.string().trim().min(1).max(80), mobile: z.string().trim().regex(/^\d{10}$/, '10-digit mobile'), purpose: z.string().trim().min(1).max(200) })
+const resubmitBody = z.object({ slipFileId: z.string().min(1).max(40), slipNo: z.string().trim().min(1).max(60), slipAmountPaise: zPosPaise, ack: zAck })
+const ncrBody = z.object({ atmId: z.string().trim().min(1).max(40), date: zDate, remarks: z.string().trim().max(500).optional() })
+const listQuery = paginationQuery.extend({ type: z.enum(EOD_TYPES).optional(), stage: z.enum(EOD_STAGES).optional(), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
+const histQuery = paginationQuery.extend({ ledger: z.enum(['CBR History', 'Cash Loading History']).optional(), atmId: z.string().max(40).optional(), frId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
+const monthQuery = paginationQuery.extend({ month: zMonth.default(() => todayIst().slice(0, 7)), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional() })
+const monthParams = z.object({ site: z.string().min(1).max(40), month: zMonth })
+
+const mod = svc.opsModuleOf
+const ownId = (req: Request) => req.auth!.franchiseId ?? '__none__'
+
+/** Visible types for the caller (View / View Own on Routine EOD and / or Cash Audit EOD). */
+async function visibleTypes(req: Request, action: 'View' | 'View Own'): Promise<EodType[]> {
+  const out: EodType[] = []
+  for (const t of EOD_TYPES)
+    try {
+      await assertOps(req, mod(t), action)
+      out.push(t)
+    } catch {
+      /* not visible */
+    }
+  if (!out.length) throw forbidden('Your Operations role cannot view EOD records.', 'OPS_FORBIDDEN')
+  return out
+}
+async function typeOf(id: string, frId?: string) {
+  const r = await EodRecord.findOne({ eodId: id, ...(frId ? { frId } : {}) }, { type: 1 }).lean()
+  if (!r) throw notFound('EOD record')
+  return r.type
+}
+function recordFilter(q: z.infer<typeof listQuery>, types: EodType[]) {
+  const f: Record<string, unknown> = { type: q.type && types.includes(q.type) ? q.type : { $in: types }, ...textFilter(q.q, ['eodId', 'atmId', 'siteId', 'franchiseName']) }
+  if (q.stage) f.stage = q.stage
+  if (q.frId) f.frId = q.frId
+  if (q.atmId) f.atmId = q.atmId.toUpperCase()
+  if (q.from || q.to) f.eodDate = { ...(q.from ? { $gte: q.from } : {}), ...(q.to ? { $lte: q.to } : {}) }
+  return f
+}
+function histFilter(q: z.infer<typeof histQuery>) {
+  const f: Record<string, unknown> = {}
+  if (q.ledger) f.ledger = q.ledger
+  if (q.frId) f.frId = q.frId
+  if (q.atmId) f.atmId = q.atmId.toUpperCase()
+  if (q.from || q.to) f.date = { ...(q.from ? { $gte: q.from } : {}), ...(q.to ? { $lte: q.to } : {}) }
+  return f
+}
+const withMeta = (r: any) => ({ ...r, completeness: svc.completeness(r) })
+
+// ── staff ───────────────────────────────────────────────────────────────
+export const eodRouter = Router()
+eodRouter.use(blockFranchisee)
+
+eodRouter.get('/meta', (_req, res) => {
+  res.json({ types: EOD_TYPES, stages: EOD_STAGES, categories: EOD_CATEGORIES, auditReasons: AUDIT_REASONS, counterSlipRule: svc.COUNTER_SLIP_RULE, ack: { version: ACK_VERSION, text: ACK_TEXT }, monthly: { formula: m.FORMULA_PENDING_NOTE, businessClose: m.BUSINESS_CLOSE_NOTE } })
+})
+eodRouter.get('/records', validate({ query: listQuery }), async (req, res) => {
+  const q = req.valid.query
+  res.json(await paginate(EodRecord, recordFilter(q, await visibleTypes(req, 'View')), q, { defaultSort: '-eodDate' }))
+})
+eodRouter.get('/summary', validate({ query: listQuery.partial() }), async (req, res) => {
+  const types = await visibleTypes(req, 'View')
+  const f = recordFilter({ page: 1, limit: 1, ...req.valid.query }, types)
+  const rows = await EodRecord.aggregate<{ _id: { type: string; stage: string }; n: number }>([{ $match: f }, { $group: { _id: { type: '$type', stage: '$stage' }, n: { $sum: 1 } } }])
+  const byStage = Object.fromEntries(EOD_STAGES.map((s) => [s, 0])) as Record<string, number>
+  const byType = Object.fromEntries(EOD_TYPES.map((t) => [t, 0])) as Record<string, number>
+  for (const r of rows) {
+    byStage[r._id.stage] = (byStage[r._id.stage] ?? 0) + r.n
+    byType[r._id.type] = (byType[r._id.type] ?? 0) + r.n
+  }
+  res.json({ total: rows.reduce((s, r) => s + r.n, 0), byStage, byType, ruleExceptions: byStage['Exception Review'], awaitingApproval: byStage['Cash Acknowledged'] })
+})
+eodRouter.get('/history', validate({ query: histQuery }), async (req, res) => {
+  await visibleTypes(req, 'View')
+  const q = req.valid.query
+  res.json(await paginate(EodHistory, histFilter(q), q, { defaultSort: '-at' }))
+})
+eodRouter.get('/records/:id', validate({ params: idParam }), async (req, res) => {
+  await assertOps(req, mod(await typeOf(req.valid.params.id)), 'View')
+  res.json(withMeta(await EodRecord.findOne({ eodId: req.valid.params.id }).lean()))
+})
+eodRouter.get('/records/:id/otc', validate({ params: idParam }), async (req, res) => {
+  await assertOps(req, mod(await typeOf(req.valid.params.id)), 'View')
+  res.json(await svc.viewOtc({ eodId: req.valid.params.id }))
+})
+/** CRM exceptional creation on the web (§5.1.1) — needs the exceptional reason. */
+eodRouter.post('/records', validate({ body: requestBody.extend({ exceptionalReason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
+  const b = req.valid.body
+  await assertOps(req, mod(b.type), 'Verify', 'Create')
+  if (!(await can(req.auth!.role, 'Create'))) throw forbidden('Your role cannot create records.', 'FORBIDDEN')
+  res.status(201).json(await svc.createEodRequest({ ...b, ackLang: b.ack.lang }, 'Web (CRM exceptional)'))
+})
+const staffAct = (path: string, actions: ('Verify' | 'Approve')[], body: z.ZodTypeAny, fn: (id: string, b: any, req: Request) => Promise<unknown>) =>
+  eodRouter.post(`/records/:id/${path}`, validate({ params: idParam, body }), async (req, res) => {
+    await assertOps(req, mod(await typeOf(req.valid.params.id)), ...actions)
+    res.json(withMeta(await fn(req.valid.params.id, req.valid.body, req)))
+  })
+staffAct('review-exception', ['Verify'], z.object({ decision: z.enum(['Cleared', 'Returned']), remark: z.string().trim().min(3).max(500) }), (id, b) => svc.reviewException(id, b.decision, b.remark))
+staffAct('verify', ['Verify'], remark, (id, b) => svc.verifyEod(id, b.remark))
+staffAct('return', ['Verify', 'Approve'], reason, (id, b) => svc.returnEod(id, b.reason))
+staffAct('reject', ['Verify', 'Approve'], reason, (id, b) => svc.rejectEod(id, b.reason))
+staffAct('events', ['Verify'], eventBody, (id, b) => svc.addEvent(id, b))
+staffAct('acknowledge', ['Verify'], ackBody, (id, b) => svc.acknowledgeCash(id, { amountPaise: b.amountPaise, remarks: b.remarks, ackLang: b.ack.lang }))
+staffAct('approve', ['Approve'], remark, (id, b) => svc.approveEod(id, b.remark))
+eodRouter.post('/records/:id/events/:eventId/verify', validate({ params: idParam.extend({ eventId: z.string().max(60) }) }), async (req, res) => {
+  await assertOps(req, mod(await typeOf(req.valid.params.id)), 'Verify')
+  res.json(withMeta(await svc.verifyEvent(req.valid.params.id, req.valid.params.eventId)))
+})
+eodRouter.post('/ncr-mark', requireOps('Routine EOD', 'Verify'), validate({ body: ncrBody }), async (req, res) => {
+  res.status(201).json(await svc.markDispenserEod(req.valid.body.atmId, req.valid.body.date, req.valid.body.remarks))
+})
+
+// Monthly EOD (§5.5)
+eodRouter.get('/monthly', requireOps('Monthly EOD', 'View'), validate({ query: monthQuery }), async (req, res) => {
+  res.json(await m.listMonthly(req.valid.query))
+})
+eodRouter.get('/monthly/:site/:month', requireOps('Monthly EOD', 'View'), validate({ params: monthParams }), async (req, res) => {
+  res.json(await m.getMonthly(req.valid.params.site, req.valid.params.month))
+})
+eodRouter.post('/monthly/:site/:month/review', requireOps('Monthly EOD', 'Verify', 'Reconcile'), validate({ params: monthParams, body: z.object({ text: z.string().trim().min(3).max(1000) }) }), async (req, res) => {
+  res.json(await m.reviewMonthly(req.valid.params.site, req.valid.params.month, req.valid.body.text, 'Review'))
+})
+eodRouter.post('/monthly/:site/:month/reconcile', requireOps('Monthly EOD', 'Reconcile'), validate({ params: monthParams, body: z.object({ text: z.string().trim().min(3).max(1000) }) }), async (req, res) => {
+  res.json(await m.reviewMonthly(req.valid.params.site, req.valid.params.month, req.valid.body.text, 'Reconcile'))
+})
+eodRouter.post(
+  '/monthly/:site/:month/correct',
+  requireOps('Monthly EOD', 'Verify', 'Reconcile'),
+  validate({ params: monthParams, body: z.object({ date: zDate, field: z.enum(['opening', 'loaded', 'dispensed', 'closing']), valuePaise: zPaise, reason: z.string().trim().min(3).max(500) }) }),
+  async (req, res) => {
+    const b = req.valid.body
+    res.json(await m.correctDay(req.valid.params.site, req.valid.params.month, b.date, b.field, b.valuePaise, b.reason))
+  },
+)
+eodRouter.post('/monthly/:site/:month/accept', requireOps('Monthly EOD', 'Verify', 'Reconcile'), validate({ params: monthParams, body: z.object({ date: zDate, reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
+  res.json(await m.acceptDifference(req.valid.params.site, req.valid.params.month, req.valid.body.date, req.valid.body.reason))
+})
+eodRouter.post('/monthly/:site/:month/verify', requireOps('Monthly EOD', 'Verify'), validate({ params: monthParams }), async (req, res) => {
+  res.json(await m.verifyMonthly(req.valid.params.site, req.valid.params.month))
+})
+eodRouter.post('/monthly/:site/:month/approve', requireOps('Monthly EOD', 'Approve'), validate({ params: monthParams }), async (req, res) => {
+  res.json(await m.approveMonthly(req.valid.params.site, req.valid.params.month))
+})
+
+// ── franchise self-service (/my/eod) ───────────────────────────────────
+export const eodSelfRouter = Router()
+eodSelfRouter.get('/records', validate({ query: listQuery }), async (req, res) => {
+  const q = req.valid.query
+  res.json(await paginate(EodRecord, { ...recordFilter({ ...q, frId: undefined }, await visibleTypes(req, 'View Own')), frId: ownId(req) }, q, { defaultSort: '-eodDate' }))
+})
+eodSelfRouter.get('/records/:id', validate({ params: idParam }), async (req, res) => {
+  await assertOps(req, mod(await typeOf(req.valid.params.id, ownId(req))), 'View Own')
+  res.json(withMeta(await EodRecord.findOne({ eodId: req.valid.params.id, frId: ownId(req) }).lean()))
+})
+eodSelfRouter.post('/records', validate({ body: requestBody }), async (req, res) => {
+  const b = req.valid.body
+  await assertOps(req, mod(b.type), 'Submit')
+  res.status(201).json(await svc.createEodRequest({ ...b, ackLang: b.ack.lang }, 'Mobile App', { franchiseId: ownId(req) }))
+})
+const selfAct = (path: string, body: z.ZodTypeAny, fn: (id: string, b: any, frId: string) => Promise<unknown>) =>
+  eodSelfRouter.post(`/records/:id/${path}`, validate({ params: idParam, body }), async (req, res) => {
+    await assertOps(req, mod(await typeOf(req.valid.params.id, ownId(req))), 'Submit')
+    res.json(withMeta(await fn(req.valid.params.id, req.valid.body, ownId(req))))
+  })
+selfAct('resubmit', resubmitBody, (id, b, frId) => svc.resubmitEod(id, { ...b, ackLang: b.ack.lang }, { franchiseId: frId }))
+selfAct('events', eventBody, (id, b, frId) => svc.addEvent(id, b, { franchiseId: frId }))
+selfAct('acknowledge', ackBody, (id, b, frId) => svc.acknowledgeCash(id, { amountPaise: b.amountPaise, remarks: b.remarks, ackLang: b.ack.lang }, { franchiseId: frId }))
+eodSelfRouter.get('/otc/:token', validate({ params: z.object({ token: z.string().min(8).max(80) }) }), async (req, res) => {
+  res.json(await svc.viewOtc({ otcLinkToken: req.valid.params.token }, ownId(req)))
+})
+eodSelfRouter.post('/otc/:token', requireOps('Routine EOD', 'Submit'), validate({ params: z.object({ token: z.string().min(8).max(80) }), body: otcBody }), async (req, res) => {
+  res.status(201).json(await svc.generateOtc(req.valid.params.token, req.valid.body, { franchiseId: ownId(req) }))
+})
+eodSelfRouter.post('/ncr-mark', requireOps('Routine EOD', 'Submit'), validate({ body: ncrBody }), async (req, res) => {
+  res.status(201).json(await svc.markDispenserEod(req.valid.body.atmId, req.valid.body.date, req.valid.body.remarks, { franchiseId: ownId(req) }))
+})
+eodSelfRouter.get('/history', requireOps('Routine EOD', 'View Own'), validate({ query: histQuery }), async (req, res) => {
+  const q = req.valid.query
+  res.json(await paginate(EodHistory, { ...histFilter(q), frId: ownId(req) }, q, { defaultSort: '-at' }))
+})
+eodSelfRouter.get('/monthly', requireOps('Monthly EOD', 'View Own'), validate({ query: monthQuery }), async (req, res) => {
+  res.json(await m.listMonthly({ ...req.valid.query, frId: ownId(req) }))
+})
+eodSelfRouter.get('/monthly/:site/:month', requireOps('Monthly EOD', 'View Own'), validate({ params: monthParams }), async (req, res) => {
+  res.json(await m.getMonthly(req.valid.params.site, req.valid.params.month, ownId(req)))
+})

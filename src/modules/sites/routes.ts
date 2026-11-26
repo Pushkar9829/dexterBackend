@@ -1,0 +1,174 @@
+import { Router, type Request } from 'express'
+import { z } from 'zod'
+import type { MasterAccess } from '../../config/constants.js'
+import { notFound } from '../../lib/errors.js'
+import { escapeRegex, paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
+import { validate } from '../../lib/validate.js'
+import { requireAction, requireMasterAccess } from '../../middleware/rbac.js'
+import { LEGAL_DOCS, LEGAL_FINAL, LEGAL_UPLOAD, LEGAL_VERIFICATION, STEP_STATUSES, Site } from './model.js'
+import { listProjection, projectSite } from './projection.js'
+import * as svc from './service.js'
+
+/**
+ * Site Master (Master Data, spec §7–§12). Hidden from Operations / MIS / Field / Engineer / Franchisee / Sub-Admin
+ * (MASTER_ACCESS 'none'). Finance sees the account part, Legal the legal part, Project Team the project part.
+ * Write routes also need the role's global action right (Create / Edit / Approve).
+ */
+export const sitesRouter = Router()
+type Part = Exclude<MasterAccess, 'none'>
+const part = (req: Request) => (req as any).masterAccess as Part
+const ALL_PARTS = ['project', 'finance', 'legal'] as const
+
+const siteId = z.string().trim().regex(/^[A-Za-z0-9-]{4,40}$/, 'Site ID: letters, digits and - (4-40)')
+const atmId = z.string().trim().regex(/^[A-Za-z0-9]{4,20}$/, 'ATM ID: letters and digits (4-20)')
+const createBody = z.object({
+  siteId,
+  atmId,
+  frId: z.string().trim().min(3).max(40),
+  projectId: z.string().trim().max(40).optional(),
+  projectType: z.string().trim().min(1).max(40),
+  plan: z.string().trim().min(1).max(40),
+  siteType: z.enum(['FFM', 'SF', 'CRA', 'BM']),
+  machineType: z.string().trim().min(1).max(40),
+  location: z.string().trim().min(2).max(200),
+  address: z.string().trim().min(2).max(300),
+  state: z.string().trim().min(2).max(60),
+  district: z.string().trim().min(2).max(60),
+  pin: z.string().regex(/^\d{6}$/),
+  investment: z.number().int().min(0).optional(),
+})
+const baseUpdate = createBody.omit({ siteId: true, frId: true }).partial().extend({ operational: z.boolean().optional(), monthlyTxns: z.number().int().min(0).optional() }).strict()
+
+const listQuery = paginationQuery.extend({
+  frId: z.string().optional(),
+  state: z.string().optional(),
+  siteType: z.string().optional(),
+  installation: z.enum(STEP_STATUSES).optional(),
+  operational: z.enum(['true', 'false']).optional(),
+})
+
+sitesRouter.get('/', requireMasterAccess(...ALL_PARTS), validate({ query: listQuery }), async (req, res) => {
+  const q = req.valid.query
+  const filter = { ...pickFilters(q, ['frId', 'state', 'siteType', 'installation']), ...(q.operational ? { operational: q.operational === 'true' } : {}), ...textFilter(q.q, ['siteId', 'atmId', 'projectId', 'location', 'frId']) }
+  const page = await paginate(Site, filter, q, { defaultSort: 'siteId', projection: listProjection(part(req)) })
+  res.json({ ...page, access: part(req), items: page.items.map((s) => projectSite(s, part(req))) })
+})
+/** Master Data overview / analytics — Admin and Project Head only ('full'). */
+sitesRouter.get('/overview', requireMasterAccess(), async (_req, res) => {
+  res.json(await svc.overview())
+})
+sitesRouter.get('/pending-activities', requireMasterAccess(...ALL_PARTS), validate({ query: z.object({ dept: z.enum(['Project', 'Legal', 'Finance', 'Operations', 'Technical']).optional(), frId: z.string().optional() }) }), async (req, res) => {
+  res.json({ items: await svc.pendingActivities(req.valid.query, part(req)) })
+})
+/** Auto-fetch by ATM ID (§9.3): any module picking an ATM ID gets the site's basic info. */
+// Site directory for every staff role (Operations / MIS / field / engineers need ATM → site resolution).
+// Only non-confidential identity fields — no investment, accounts, legal or mapping data (Master Data stays restricted).
+const DIRECTORY_FIELDS = { _id: 0, siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1, state: 1, district: 1, location: 1, operational: 1 } as const
+sitesRouter.get('/directory', requireAction('View'), validate({ query: z.object({ q: z.string().optional(), frId: z.string().optional(), siteType: z.string().optional() }) }), async (req, res) => {
+  const q = req.query as { q?: string; frId?: string; siteType?: string }
+  const filter: Record<string, unknown> = {}
+  if (q.frId) filter.frId = q.frId
+  if (q.siteType) filter.siteType = q.siteType
+  if (q.q) {
+    const rx = new RegExp(escapeRegex(q.q), 'i')
+    filter.$or = [{ siteId: rx }, { atmId: rx }, { location: rx }]
+  }
+  res.json({ items: await Site.find(filter, DIRECTORY_FIELDS).sort({ siteId: 1 }).limit(5000).lean() })
+})
+
+sitesRouter.get('/by-atm/:atmId', requireMasterAccess(...ALL_PARTS), async (req, res) => {
+  const s = await Site.findOne({ atmId: String(req.params.atmId).toUpperCase() }).lean()
+  if (!s) throw notFound('Site')
+  res.json(projectSite(s, part(req)))
+})
+sitesRouter.get('/:siteId', requireMasterAccess(...ALL_PARTS), async (req, res) => {
+  const s = await Site.findOne({ siteId: String(req.params.siteId) }).lean()
+  if (!s) throw notFound('Site')
+  res.json({ access: part(req), site: projectSite(s, part(req)) })
+})
+
+sitesRouter.post('/', requireMasterAccess('project'), requireAction('Create'), validate({ body: createBody }), async (req, res) => {
+  res.status(201).json(projectSite(await svc.createSite(req.valid.body), part(req)))
+})
+sitesRouter.patch('/:siteId', requireMasterAccess('project'), requireAction('Edit'), validate({ body: baseUpdate }), async (req, res) => {
+  res.json(projectSite(await svc.updateSiteBase(String(req.params.siteId), req.valid.body), part(req)))
+})
+
+// ── Finance part ──
+const accountBody = z.object({
+  type: z.string().trim().min(2).max(20),
+  bank: z.string().trim().min(2).max(80),
+  holder: z.string().trim().min(2).max(150),
+  accountNo: z.string().regex(/^\d{9,18}$/, 'Account number: 9-18 digits'),
+  ifsc: z.string().regex(/^[A-Z]{4}0[A-Z0-9]{6}$/, 'Invalid IFSC'),
+  branch: z.string().trim().min(2).max(100),
+})
+sitesRouter.put('/:siteId/account', requireMasterAccess('finance'), requireAction('Edit'), validate({ body: accountBody }), async (req, res) => {
+  res.json(projectSite(await svc.setAccount(String(req.params.siteId), req.valid.body), part(req)))
+})
+sitesRouter.post('/:siteId/account/decision', requireMasterAccess('finance'), requireAction('Approve'), validate({ body: z.object({ decision: z.enum(['Approved', 'Rejected']), remark: z.string().max(300).optional() }) }), async (req, res) => {
+  res.json(projectSite(await svc.decideAccount(String(req.params.siteId), req.valid.body.decision, req.valid.body.remark), part(req)))
+})
+sitesRouter.post('/:siteId/account/settlement', requireMasterAccess('finance'), requireAction('Edit'), validate({ body: z.object({ status: z.enum(['Active', 'Pending', 'Stopped']), reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+  res.json(projectSite(await svc.requestSettlementChange(String(req.params.siteId), req.valid.body.status, req.valid.body.reason), part(req)))
+})
+sitesRouter.post('/:siteId/account/settlement/decision', requireMasterAccess('finance'), requireAction('Approve'), validate({ body: z.object({ decision: z.enum(['Approved', 'Rejected']), remark: z.string().max(300).optional() }) }), async (req, res) => {
+  res.json(projectSite(await svc.decideSettlementChange(String(req.params.siteId), req.valid.body.decision, req.valid.body.remark), part(req)))
+})
+sitesRouter.put('/:siteId/payout', requireMasterAccess('finance'), requireAction('Edit'), validate({ body: accountBody.pick({ bank: true, accountNo: true, ifsc: true }) }), async (req, res) => {
+  res.status(202).json(projectSite(await svc.setPayout(String(req.params.siteId), req.valid.body), part(req)))
+})
+sitesRouter.post('/:siteId/payout/decision', requireMasterAccess('finance'), requireAction('Approve'), validate({ body: z.object({ decision: z.enum(['Approved', 'Rejected']), remark: z.string().max(300).optional() }) }), async (req, res) => {
+  res.json(projectSite(await svc.decidePayout(String(req.params.siteId), req.valid.body.decision, req.valid.body.remark), part(req)))
+})
+
+// ── Project part ──
+sitesRouter.put(
+  '/:siteId/engineer',
+  requireMasterAccess('project'),
+  requireAction('Assign'),
+  validate({ body: z.object({ engineerId: z.string().min(2).max(40), name: z.string().min(2).max(100), mobile: z.string().regex(/^[6-9]\d{9}$/), type: z.string().min(2).max(30) }) }),
+  async (req, res) => {
+    res.json(projectSite(await svc.setEngineer(String(req.params.siteId), req.valid.body), part(req)))
+  },
+)
+sitesRouter.put(
+  '/:siteId/manager',
+  requireMasterAccess('project'),
+  requireAction('Assign'),
+  validate({ body: z.object({ managerId: z.string().min(2).max(40), name: z.string().min(2).max(100), empCode: z.string().max(40).default(''), mobile: z.string().regex(/^[6-9]\d{9}$/), email: z.string().email(), department: z.string().max(60).default(''), reportingManager: z.string().max(100).default('') }) }),
+  async (req, res) => {
+    res.json(projectSite(await svc.setManager(String(req.params.siteId), req.valid.body), part(req)))
+  },
+)
+sitesRouter.put(
+  '/:siteId/tis',
+  requireMasterAccess('project'),
+  requireAction('Edit'),
+  validate({ body: z.object({ createdBy: z.string().min(1).max(60), otherName: z.string().max(100).optional(), responsible: z.string().min(2).max(100), createdOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), photos: z.number().int().min(0).max(100), verification: z.enum(['Pending', 'Verified', 'Rejected']), verifiedBy: z.string().max(100).optional(), remarks: z.string().max(500).optional() }) }),
+  async (req, res) => {
+    res.json(projectSite(await svc.setTis(String(req.params.siteId), req.valid.body), part(req)))
+  },
+)
+
+// ── Steps (every part, own department only) ──
+sitesRouter.patch(
+  '/:siteId/steps/:key',
+  requireMasterAccess(...ALL_PARTS),
+  requireAction('Edit'),
+  validate({ body: z.object({ status: z.enum(STEP_STATUSES).optional(), assignedTo: z.string().max(100).optional(), remark: z.string().max(500).optional() }).strict() }),
+  async (req, res) => {
+    res.json(projectSite(await svc.updateStep(String(req.params.siteId), String(req.params.key), part(req), req.valid.body), part(req)))
+  },
+)
+
+// ── Legal part ──
+sitesRouter.patch(
+  '/:siteId/legal/:doc',
+  requireMasterAccess('legal'),
+  requireAction('Edit'),
+  validate({ params: z.object({ siteId: z.string(), doc: z.enum(LEGAL_DOCS) }), body: z.object({ upload: z.enum(LEGAL_UPLOAD).optional(), verification: z.enum(LEGAL_VERIFICATION).optional(), final: z.enum(LEGAL_FINAL).optional(), fileId: z.string().max(40).optional(), remark: z.string().max(500).optional() }).strict() }),
+  async (req, res) => {
+    res.json(projectSite(await svc.updateLegal(req.valid.params.siteId, req.valid.params.doc, req.valid.body), part(req)))
+  },
+)

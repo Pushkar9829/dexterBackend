@@ -1,0 +1,160 @@
+import mongoose, { Schema } from 'mongoose'
+
+export const DAK_MODES = ['Courier', 'Speed Post', 'Registered Post', 'Ordinary Post', 'Hand Delivery'] as const
+export const COURIER_COMPANIES = ['BlueDart', 'DTDC', 'Trackon', 'Professional Couriers', 'Delhivery', 'India Post', 'By Hand'] as const
+export const ENVELOPE_TYPES = ['Sealed envelope', 'Tamper-evident bag', 'Window envelope', 'Parcel / box', 'Folder / file', 'Open document']
+export const DOCUMENT_TYPES = ['Agreement / Stamp paper', 'Legal notice', 'Bank letter', 'NPCI / Network notice', 'Security cheque', 'KYC documents', 'Invoice / Bill', 'EOD / CBR physical copy', 'Government / Tax letter', 'Other']
+export const DAK_DEPARTMENTS = ['Operations', 'Legal', 'Finance', 'Projects', 'Administration', 'HR', 'Management'] as const
+export const DAK_TAGS = ['Legal', 'Cheque', 'Agreement', 'KYC', 'Bank', 'NPCI', 'Franchise', 'Site', 'Urgent', 'Confidential', 'Original', 'Copy']
+export const RACKS = ['Rack A / Shelf 1', 'Rack A / Shelf 2', 'Rack B / Shelf 1', 'Rack B / Shelf 3', 'Rack C / Box 4', 'Fireproof Safe 1', 'Fireproof Safe 2', 'Legal Cabinet L-2']
+export const INWARD_STATUSES = ['Received', 'Inwarded', 'Assigned', 'Stored', 'Dispatched'] as const
+export type InwardStatus = (typeof INWARD_STATUSES)[number]
+export const DELIVERY_STATUSES = ['Dispatched', 'In Transit', 'Delivered', 'Returned'] as const
+export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number]
+export const PAID_BY_KINDS = ['Employee', 'Department', 'Company'] as const
+
+export type DakFile = { fileId: string; name: string; kind: string; at: Date; by: string }
+export type CustodyEvent = { at: Date; by: string; action: string; from?: string; to?: string; location?: string; note?: string }
+const FileSchema = new Schema({ fileId: String, name: String, kind: String, at: Date, by: String }, { _id: false })
+const CustodySchema = new Schema({ at: Date, by: String, action: String, from: String, to: String, location: String, note: String }, { _id: false })
+
+// ── Address Master (§10.1) ──────────────────────────────────────────────
+export type AddressDoc = { addressId: string; name: string; organization: string; line1: string; city: string; state: string; pin: string; phone: string; tags: string[]; active: boolean; history: { at: Date; by: string; snapshot: string; reason?: string }[] }
+const AddressSchema = new Schema<AddressDoc>(
+  {
+    addressId: { type: String, required: true, unique: true },
+    name: { type: String, required: true },
+    organization: { type: String, required: true },
+    line1: String,
+    city: String,
+    state: String,
+    pin: String,
+    phone: String,
+    tags: [String],
+    active: { type: Boolean, default: true },
+    history: [{ _id: false, at: Date, by: String, snapshot: String, reason: String }],
+  },
+  { versionKey: false, timestamps: true },
+)
+export const DakAddress = mongoose.model<AddressDoc>('DakAddress', AddressSchema, 'dak_addresses')
+export const addressSnapshot = (a: Pick<AddressDoc, 'name' | 'organization' | 'line1' | 'city' | 'state' | 'pin' | 'phone'>) => `${a.name}, ${a.organization}, ${a.line1}, ${a.city}, ${a.state} - ${a.pin} (${a.phone})`
+
+// ── Inward dak (§9) ─────────────────────────────────────────────────────
+export type InwardDakDoc = {
+  dakId: string
+  receivedAt: Date
+  mode: (typeof DAK_MODES)[number]
+  courierCompany: string
+  docketNo: string
+  sender: { name: string; organization: string; address: string; phone: string }
+  envelope: { number: string; type: string; identification: string }
+  documentType: string
+  description: string
+  scans: DakFile[]
+  receivedBy: string
+  department: string
+  owner: string
+  rack: string
+  register: string
+  mapping: { legalRef: string; siteId: string; atmId: string; frId: string }
+  tags: string[]
+  status: InwardStatus
+  custodian: string
+  outwardRef?: string
+  createdBy: string
+  history: CustodyEvent[]
+}
+const InwardSchema = new Schema<InwardDakDoc>(
+  {
+    dakId: { type: String, required: true, unique: true },
+    receivedAt: { type: Date, required: true },
+    mode: { type: String, enum: DAK_MODES },
+    courierCompany: String,
+    docketNo: { type: String, index: true },
+    sender: { name: String, organization: String, address: String, phone: String },
+    envelope: { number: String, type: { type: String }, identification: String },
+    documentType: String,
+    description: String,
+    scans: [FileSchema],
+    receivedBy: String,
+    department: String,
+    owner: String,
+    rack: String,
+    register: String,
+    mapping: { legalRef: String, siteId: String, atmId: String, frId: String },
+    tags: [String],
+    status: { type: String, enum: INWARD_STATUSES, index: true },
+    custodian: String,
+    outwardRef: String,
+    createdBy: String,
+    history: [CustodySchema],
+  },
+  { versionKey: false, timestamps: true },
+)
+export const InwardDak = mongoose.model<InwardDakDoc>('InwardDak', InwardSchema, 'dak_inward')
+
+// ── Outward dak (§10) ───────────────────────────────────────────────────
+export type OutwardDakDoc = {
+  dakId: string
+  dispatchDate: string
+  recipientName: string
+  addressId: string
+  addressSnapshot: string
+  document: { name: string; type: string; reference: string }
+  copy?: DakFile
+  courierCompany: string
+  awb: string
+  chargesPaise: number
+  paidBy: { kind: (typeof PAID_BY_KINDS)[number]; name: string }
+  paymentProof?: DakFile
+  department: string
+  costCentre: string
+  mapping?: { siteId?: string; atmId?: string; frId?: string }
+  deliveryStatus: DeliveryStatus
+  deliveredAt?: Date
+  returnReason?: string
+  pod?: DakFile
+  expense?: { ref?: string; status: 'Created' | 'Pending HRMS' | 'Not applicable'; amountPaise: number; at: Date }
+  inwardRef?: string
+  dispatchedBy: string
+  dispatchedByName: string
+  approval: 'Pending' | 'Approved'
+  approvedBy?: string
+  approvedByName?: string
+  approvedAt?: Date
+  history: CustodyEvent[]
+}
+const OutwardSchema = new Schema<OutwardDakDoc>(
+  {
+    dakId: { type: String, required: true, unique: true },
+    dispatchDate: { type: String, required: true, index: true },
+    recipientName: String,
+    addressId: String,
+    addressSnapshot: String,
+    document: { name: String, type: { type: String }, reference: String },
+    copy: FileSchema,
+    courierCompany: String,
+    awb: { type: String, index: true },
+    chargesPaise: { type: Number, min: 0, default: 0 },
+    paidBy: { kind: { type: String, enum: PAID_BY_KINDS }, name: String },
+    paymentProof: FileSchema,
+    department: String,
+    costCentre: String,
+    mapping: { siteId: String, atmId: String, frId: String },
+    deliveryStatus: { type: String, enum: DELIVERY_STATUSES, index: true },
+    deliveredAt: Date,
+    returnReason: String,
+    pod: FileSchema,
+    expense: { ref: String, status: { type: String }, amountPaise: Number, at: Date },
+    inwardRef: String,
+    dispatchedBy: String,
+    dispatchedByName: String,
+    approval: { type: String, enum: ['Pending', 'Approved'], default: 'Pending' },
+    approvedBy: String,
+    approvedByName: String,
+    approvedAt: Date,
+    history: [CustodySchema],
+  },
+  { versionKey: false, timestamps: true },
+)
+export const OutwardDak = mongoose.model<OutwardDakDoc>('OutwardDak', OutwardSchema, 'dak_outward')

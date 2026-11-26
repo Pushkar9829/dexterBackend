@@ -1,0 +1,382 @@
+// Routine / Cash Audit EOD workflow (Operations §5.1–5.4) — server port of frontend data/eodStore.ts.
+// Request (counter slip + ack) → ₹40,000 rule (fail → Operations exception review) → verification → docket + email
+// + OTC link → OTC (generated once, view-only after) → vault / bolt opening event(s) → event verification →
+// cash acknowledgement (writes the CBR / Cash Loading history ledger) → Admin approval (locked).
+import { randomBytes, randomInt } from 'node:crypto'
+import { nextId, nextSeq } from '../../db/counter.js'
+import { sess, withTransaction } from '../../db/transaction.js'
+import { currentActor } from '../../lib/context.js'
+import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { audit } from '../audit/service.js'
+import { assertNotOwnRecord, emitWorkflow, getConfig, type RecordVars } from '../workflow/service.js'
+import { docRefs, findSite, franchiseNameOf, fundingOf, makeAck, todayIst, type AckLang } from '../cbr/shared.js'
+import { EodHistory, EodRecord, ledgerOf, type EodFunding, type EodRecordDoc, type EodType } from './model.js'
+
+/**
+ * §5.3 points 3–4 — "the counter slip must show ₹40,000". Interpretation pending confirmation with Operations, so the
+ * rule is one config object (same as the frontend): counter-slip amount must be AT LEAST ₹40,000.
+ */
+export const COUNTER_SLIP_RULE = { amountPaise: 40_000_00, mode: 'minimum' as 'minimum' | 'exact', pendingNote: 'Exact interpretation of the ₹40,000 rule is pending confirmation (spec §5.3.3).' }
+const inr = (paise: number) => `₹${(paise / 100).toLocaleString('en-IN')}`
+export function checkCounterSlip(amountPaise: number) {
+  const a = Number(amountPaise) || 0
+  const passed = COUNTER_SLIP_RULE.mode === 'exact' ? a === COUNTER_SLIP_RULE.amountPaise : a >= COUNTER_SLIP_RULE.amountPaise
+  const rule = COUNTER_SLIP_RULE.mode === 'exact' ? 'exactly ₹40,000' : 'at least ₹40,000'
+  return {
+    passed,
+    message: passed
+      ? `Counter slip shows ${inr(a)} — meets the rule (${rule}).`
+      : `Counter slip shows ${inr(a)}; the rule needs ${rule}. The request will go to the Operations exception review instead of normal verification.`,
+  }
+}
+
+export const eodFundingOf = (siteType?: string): EodFunding | null => {
+  const f = fundingOf(siteType)
+  return f === 'Full Funding' || f === 'Self Funding' ? f : null
+}
+export const categoryRequired = (s: { machineType?: string; siteType?: string }) => s.machineType === 'CRM' && fundingOf(s.siteType) === 'Full Funding'
+export const opsModuleOf = (t: EodType) => (t === 'Routine' ? 'Routine EOD' : 'Cash Audit EOD') as 'Routine EOD' | 'Cash Audit EOD'
+
+const vars = (r: Pick<EodRecordDoc, 'eodId' | 'siteId' | 'atmId' | 'franchiseName'>, extra: RecordVars = {}): RecordVars => ({ Record_ID: r.eodId, Site_ID: r.siteId, ATM_ID: r.atmId, Franchise_Name: r.franchiseName, ...extra })
+
+async function load(id: string, franchiseId?: string) {
+  const r = await EodRecord.findOne({ eodId: id, ...(franchiseId ? { frId: franchiseId } : {}) }, null, sess())
+  if (!r) throw notFound('EOD record')
+  return r
+}
+const line = (r: { log: EodRecordDoc['log'] }, text: string, by = currentActor().name) => r.log.push({ at: new Date(), by, text })
+
+export type EodRequestInput = {
+  type: EodType
+  atmId: string
+  eodDate: string
+  category?: string
+  auditReason?: string
+  auditReasonOther?: string
+  slipFileId: string
+  slipNo: string
+  slipDate: string
+  slipAmountPaise: number
+  declaredCashPaise: number
+  ackLang: AckLang
+  exceptionalReason?: string
+}
+
+/** UAT 8 — create a Routine / Cash Audit EOD request (franchise app, or CRM exceptional on the web). */
+export async function createEodRequest(i: EodRequestInput, channel: EodRecordDoc['channel'], opts: { franchiseId?: string } = {}) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const site = await findSite(i.atmId)
+    if (opts.franchiseId && site.frId !== opts.franchiseId) throw forbidden('This ATM belongs to another franchise.', 'NOT_OWN_FRANCHISE')
+    const errors: Record<string, string> = {}
+    if (site.machineType !== 'CRM') errors.atmId = `${site.machineType} machines have no CRM EOD request — use "Mark EOD done (NCR / Perto)"`
+    const funding = eodFundingOf(site.siteType)
+    if (!funding) errors.atmId = `Funding model "${fundingOf(site.siteType)}" has no CBR / Cash Loading source — EOD not applicable`
+    if (i.eodDate > todayIst()) errors.eodDate = 'EOD date cannot be in the future'
+    if (categoryRequired(site) && !i.category) errors.category = 'EOD category is mandatory for CRM + Full Funding sites'
+    if (i.type === 'Cash Audit' && !i.auditReason) errors.auditReason = 'Select why the cash audit is being done'
+    if (i.type === 'Cash Audit' && i.auditReason?.startsWith('Other') && !i.auditReasonOther?.trim()) errors.auditReasonOther = 'Describe the requirement / dispute'
+    if (channel === 'Web (CRM exceptional)' && !i.exceptionalReason?.trim()) errors.exceptionalReason = 'CRM-created EOD needs the exceptional reason'
+    if (!errors.atmId && (await EodRecord.exists({ siteId: site.siteId, eodDate: i.eodDate, type: i.type, stage: { $ne: 'Rejected' } }).session(sess().session ?? null)))
+      errors.eodDate = `A ${i.type} EOD already exists for this ATM on this date`
+    if (Object.keys(errors).length) throw badRequest('EOD request is incomplete', errors, 'EOD_VALIDATION')
+    const [slip] = await docRefs([i.slipFileId], actor, 'EodRecord')
+    const rule = checkCounterSlip(i.slipAmountPaise)
+    const eodId = await nextId(i.type === 'Routine' ? 'EOD-RT' : 'EOD-CA', 4)
+    const ack = makeAck(i.ackLang, actor, false)
+    const franchiseName = await franchiseNameOf(site.frId)
+    const [rec] = await EodRecord.create(
+      [{
+        eodId, type: i.type, siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName, siteType: site.siteType, funding: funding!, machineType: 'CRM', eodDate: i.eodDate,
+        category: i.category || undefined, auditReason: i.type === 'Cash Audit' ? i.auditReason : undefined, auditReasonOther: i.auditReasonOther?.trim() || undefined,
+        channel, exceptionalReason: i.exceptionalReason?.trim() || undefined,
+        counterSlip: { fileId: slip!.fileId, name: slip!.name, size: slip!.size, slipNo: i.slipNo.trim(), slipDate: i.slipDate, amountPaise: i.slipAmountPaise },
+        declaredCashPaise: i.declaredCashPaise, rule: { ...rule, checkedAt: new Date() }, events: [],
+        stage: rule.passed ? 'Pending Verification' : 'Exception Review', status: rule.passed ? 'Pending Verification' : 'In Progress',
+        trail: { createdBy: actor.userId, createdByName: actor.name, createdAt: new Date(), submittedBy: actor.userId, submittedByName: actor.name, submittedAt: new Date(), acknowledgement: ack },
+        modifications: [], taskRefs: [],
+        log: [{ at: new Date(), by: actor.name, text: `${i.type} EOD request submitted (${channel})${channel !== 'Mobile App' ? ` — ${i.exceptionalReason}` : ''}` }, ...(rule.passed ? [] : [{ at: new Date(), by: 'System', text: 'Counter-slip rule failed → Operations exception review' }])],
+      }],
+      sess(),
+    )
+    const ev = await emitWorkflow({
+      module: 'EOD', event: 'Submit', refId: eodId, frId: site.frId, vars: vars(rec!, { Current_Status: rec!.stage }),
+      nextAction: { title: rule.passed ? `Verify ${i.type} EOD counter slip – ${site.atmId}` : `Review counter-slip exception – ${site.atmId}`, dueHours: 4, priority: rule.passed ? 'High' : 'Critical' },
+    })
+    if (ev.task) {
+      rec!.taskRefs.push(ev.task.taskId)
+      await rec!.save(sess())
+    }
+    await audit({ entity: 'EOD', ref: eodId, action: `${i.type} EOD requested`, after: rec!.toObject() })
+    return rec!.toObject()
+  })
+}
+
+/** Franchise re-submits a returned request with a new counter slip. */
+export async function resubmitEod(id: string, input: { slipFileId: string; slipNo: string; slipAmountPaise: number; ackLang: AckLang }, opts: { franchiseId?: string } = {}) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await load(id, opts.franchiseId)
+    if (r.stage !== 'Returned for Correction') throw conflict('Only returned requests can be re-submitted', 'INVALID_STATE')
+    const [slip] = await docRefs([input.slipFileId], actor, 'EodRecord')
+    const rule = checkCounterSlip(input.slipAmountPaise)
+    const old = r.counterSlip.amountPaise
+    r.counterSlip = { ...r.toObject().counterSlip, fileId: slip!.fileId, name: slip!.name, size: slip!.size, slipNo: input.slipNo.trim(), amountPaise: input.slipAmountPaise }
+    r.rule = { ...rule, checkedAt: new Date() }
+    r.stage = rule.passed ? 'Pending Verification' : 'Exception Review'
+    r.status = rule.passed ? 'Pending Verification' : 'In Progress'
+    Object.assign(r.trail, { submittedAt: new Date(), submittedBy: actor.userId, submittedByName: actor.name, acknowledgement: makeAck(input.ackLang, actor, false) })
+    r.modifications.push({ at: new Date(), by: actor.name, field: 'Counter slip amount', oldValue: String(old), newValue: String(input.slipAmountPaise), reason: 'Re-submitted after return' })
+    line(r, 'Re-submitted with a corrected counter slip')
+    const ev = await emitWorkflow({ module: 'EOD', event: 'Submit', refId: id, frId: r.frId, vars: vars(r), nextAction: { title: `${rule.passed ? 'Verify' : 'Review exception on'} re-submitted EOD – ${r.atmId}`, dueHours: 4, priority: 'High' } })
+    if (ev.task) r.taskRefs.push(ev.task.taskId)
+    await r.save(sess())
+    await audit({ entity: 'EOD', ref: id, action: 'EOD re-submitted', detail: `slip ${input.slipNo}` })
+    return r.toObject()
+  })
+}
+
+/** UAT 9 — Operations decides on a failed ₹40,000 rule. */
+export async function reviewException(id: string, decision: 'Cleared' | 'Returned', remark: string) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await load(id)
+    if (r.stage !== 'Exception Review') throw conflict('Record is not in exception review', 'INVALID_STATE')
+    assertNotOwnRecord(r.trail, 'an EOD request')
+    Object.assign(r.rule, { decision, remark, reviewedBy: actor.userId, reviewedByName: actor.name, reviewedAt: new Date() })
+    r.stage = decision === 'Cleared' ? 'Pending Verification' : 'Returned for Correction'
+    r.status = decision === 'Cleared' ? 'Pending Verification' : 'Returned for Correction'
+    if (decision === 'Returned') Object.assign(r.trail, { returnedBy: actor.userId, returnedByName: actor.name, returnReason: remark })
+    line(r, `Exception ${decision === 'Cleared' ? 'cleared — proceed to verification' : 'returned to franchise'}: ${remark}`)
+    const ev = await emitWorkflow({ module: 'EOD', event: decision === 'Cleared' ? 'Pending' : 'Return', refId: id, frId: r.frId, vars: vars(r), nextAction: decision === 'Cleared' ? { title: `Verify EOD counter slip – ${r.atmId}`, dueHours: 4, priority: 'High' } : undefined })
+    if (ev.task) r.taskRefs.push(ev.task.taskId)
+    await r.save(sess())
+    await audit({ entity: 'EOD', ref: id, action: `Counter-slip exception ${decision.toLowerCase()}`, detail: remark })
+    return r.toObject()
+  })
+}
+
+const linkToken = () => randomBytes(18).toString('base64url')
+
+/** Operations verification (maker-checker) → docket number + email (EOD_DOCKET template) + OTC link. */
+export async function verifyEod(id: string, remark?: string) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await load(id)
+    if (r.stage !== 'Pending Verification') throw conflict('Only requests pending verification can be verified', 'INVALID_STATE')
+    assertNotOwnRecord(r.trail, 'an EOD request')
+    const no = `DKT/${r.eodDate.replace(/-/g, '')}/${await nextSeq('DKT', 1100)}`
+    const ev = await emitWorkflow({
+      module: 'EOD', event: 'Verify', refId: id, frId: r.frId,
+      vars: vars(r, { Current_Status: `Docket ${no} generated`, Pending_Action: `Generate OTC via link (docket ${no})` }),
+      nextAction: { title: `Generate OTC & record vault opening – ${r.atmId} (docket ${no})`, dueHours: 6, priority: 'High' },
+    })
+    r.docket = { no, at: new Date(), by: actor.userId, byName: actor.name, emailId: ev.emailId }
+    r.otcLinkToken = linkToken()
+    r.otcLinkIssuedAt = new Date()
+    r.stage = 'Docket Generated'
+    r.status = 'Verified'
+    Object.assign(r.trail, { verifiedBy: actor.userId, verifiedByName: actor.name, verifiedAt: new Date() })
+    if (ev.task) r.taskRefs.push(ev.task.taskId)
+    line(r, `Verified${remark ? ` (${remark})` : ''}. Docket ${no} generated, emailed to mapped hierarchy; OTC link issued`)
+    await r.save(sess())
+    await audit({ entity: 'EOD', ref: id, action: 'EOD verified — docket generated', detail: no })
+    return r.toObject()
+  })
+}
+
+export async function returnEod(id: string, reason: string) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await load(id)
+    if (!['Pending Verification', 'Exception Review'].includes(r.stage)) throw conflict('Only requests awaiting verification can be returned', 'INVALID_STATE')
+    assertNotOwnRecord(r.trail, 'an EOD request')
+    r.stage = 'Returned for Correction'
+    r.status = 'Returned for Correction'
+    Object.assign(r.trail, { returnedBy: actor.userId, returnedByName: actor.name, returnReason: reason })
+    line(r, `Returned for correction: ${reason}`)
+    await emitWorkflow({ module: 'EOD', event: 'Return', refId: id, frId: r.frId, vars: vars(r, { Current_Status: 'Returned for Correction' }) })
+    await r.save(sess())
+    await audit({ entity: 'EOD', ref: id, action: 'EOD returned for correction', detail: reason })
+    return r.toObject()
+  })
+}
+
+export async function rejectEod(id: string, reason: string) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await load(id)
+    if (['Approved', 'Rejected', 'Cash Acknowledged'].includes(r.stage)) throw conflict('This record can no longer be rejected', 'INVALID_STATE')
+    assertNotOwnRecord(r.trail, 'an EOD request')
+    r.stage = 'Rejected'
+    r.status = 'Rejected'
+    Object.assign(r.trail, { returnedBy: actor.userId, returnedByName: actor.name, returnReason: reason })
+    line(r, `Rejected: ${reason}`)
+    await emitWorkflow({ module: 'EOD', event: 'Reject', refId: id, frId: r.frId, vars: vars(r, { Current_Status: 'Rejected' }) })
+    await r.save(sess())
+    await audit({ entity: 'EOD', ref: id, action: 'EOD rejected', detail: reason })
+    return r.toObject()
+  })
+}
+
+// ── OTC (UAT 10): generated ONCE via the link, linked to the EOD, view-only afterwards ──
+export async function generateOtc(token: string, input: { name: string; designation: string; mobile: string; purpose: string }, opts: { franchiseId?: string } = {}) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await EodRecord.findOne({ otcLinkToken: token }, null, sess())
+    if (!r || (opts.franchiseId && r.frId !== opts.franchiseId)) throw notFound('OTC link')
+    if (r.otc) throw conflict(`OTC already generated for ${r.eodId} — it is view-only`, 'OTC_ALREADY_GENERATED', { eodId: r.eodId })
+    if (r.stage !== 'Docket Generated') throw conflict('OTC can be generated only after the docket is issued', 'INVALID_STATE')
+    let code = ''
+    for (let i = 0; i < 10; i++) {
+      code = `OTC-${randomInt(100000, 1000000)}`
+      if (!(await EodRecord.exists({ 'otc.code': code }).session(sess().session ?? null))) break
+    }
+    r.otc = { code, generatedAt: new Date(), generatedBy: input.name.trim(), generatedByUserId: actor.userId, designation: input.designation.trim(), mobile: input.mobile.trim(), purpose: input.purpose.trim(), linkToken: token }
+    r.stage = 'OTC Generated'
+    r.status = 'In Progress'
+    line(r, `OTC ${code} generated via link by ${r.otc.generatedBy} (${r.otc.designation}) — linked to ${r.eodId}, docket ${r.docket?.no}`, r.otc.generatedBy)
+    const ev = await emitWorkflow({ module: 'EOD', event: 'Pending', refId: r.eodId, frId: r.frId, vars: vars(r, { Current_Status: 'OTC Generated' }), nextAction: { title: `Record vault opening / cash audit – ${r.atmId} (OTC ${code})`, dueHours: 4, priority: 'High' } })
+    if (ev.task) r.taskRefs.push(ev.task.taskId)
+    await r.save(sess())
+    await audit({ entity: 'EOD', ref: r.eodId, action: 'OTC generated', detail: `${code} (docket ${r.docket?.no})` })
+    return { eodId: r.eodId, docketNo: r.docket?.no, otc: r.toObject().otc }
+  })
+}
+
+/** View-only OTC (by link token or by EOD id). */
+export async function viewOtc(filter: { otcLinkToken?: string; eodId?: string }, franchiseId?: string) {
+  const r = await EodRecord.findOne({ ...filter, ...(franchiseId ? { frId: franchiseId } : {}) }, { eodId: 1, atmId: 1, siteId: 1, eodDate: 1, docket: 1, otc: 1, stage: 1, otcLinkIssuedAt: 1 }).lean()
+  if (!r) throw notFound('OTC link')
+  return { eodId: r.eodId, atmId: r.atmId, siteId: r.siteId, eodDate: r.eodDate, docketNo: r.docket?.no, stage: r.stage, linkIssuedAt: r.otcLinkIssuedAt, generated: !!r.otc, otc: r.otc ?? null, viewOnly: !!r.otc }
+}
+
+// ── vault opening / cash audit events (UAT 11) ──
+export type EventInput = { date: string; boltOpenedAt: string; boltClosedAt?: string; authorizedBy: string; countedBy: string; expectedCashPaise: number; actualCashPaise: number; fileIds: string[]; remarks?: string }
+export async function addEvent(id: string, i: EventInput, opts: { franchiseId?: string } = {}) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await load(id, opts.franchiseId)
+    if (!r.otc) throw conflict('Generate the OTC first — vault opening needs an OTC on record', 'OTC_REQUIRED')
+    if (!['OTC Generated', 'Vault Opened'].includes(r.stage)) throw conflict('Events can be added only after OTC and before cash acknowledgement', 'INVALID_STATE')
+    if (r.type === 'Routine' && r.events.length >= 1) throw conflict('Routine EOD has one vault opening — use a Cash Audit EOD for repeated openings', 'ROUTINE_SINGLE_OPENING')
+    if (i.boltClosedAt && i.boltClosedAt < i.boltOpenedAt) throw badRequest('Closing time is before opening time', undefined, 'INVALID_TIME')
+    const docs = await docRefs(i.fileIds, actor, 'EodRecord')
+    const diff = i.actualCashPaise - i.expectedCashPaise
+    const seq = r.events.length + 1
+    r.events.push({
+      eventId: `${id}-EV${seq}`, seq, at: new Date(`${i.date}T${i.boltOpenedAt}:00+05:30`), boltOpenedAt: i.boltOpenedAt, boltClosedAt: i.boltClosedAt || undefined,
+      authorizedBy: i.authorizedBy.trim(), countedBy: i.countedBy.trim(), expectedCashPaise: i.expectedCashPaise, actualCashPaise: i.actualCashPaise, differencePaise: diff,
+      diffType: diff > 0 ? 'Overage' : diff < 0 ? 'Shortage' : 'Nil', fileIds: docs.map((d) => d.fileId), remarks: i.remarks?.trim() || undefined,
+      recordedBy: actor.userId, recordedByName: actor.name, recordedAt: new Date(),
+    })
+    r.stage = 'Vault Opened'
+    r.status = 'In Progress'
+    line(r, `Vault / bolt opening #${seq} at ${i.boltOpenedAt} recorded (${diff > 0 ? 'Overage' : diff < 0 ? 'Shortage' : 'Nil'}${diff ? ` ${inr(Math.abs(diff))}` : ''})`)
+    await r.save(sess())
+    await audit({ entity: 'EOD', ref: id, action: 'Vault opening recorded', detail: `#${seq} ${i.boltOpenedAt}` })
+    return r.toObject()
+  })
+}
+
+export async function verifyEvent(id: string, eventId: string) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await load(id)
+    const ev = r.events.find((e) => e.eventId === eventId)
+    if (!ev) throw notFound('Event')
+    if (ev.verifiedBy) throw conflict('Already verified', 'ALREADY_VERIFIED')
+    if (ev.recordedBy === actor.userId) throw forbidden('Maker-checker: you recorded this event', 'MAKER_CHECKER')
+    Object.assign(ev, { verifiedBy: actor.userId, verifiedByName: actor.name, verifiedAt: new Date() })
+    r.markModified('events')
+    line(r, `Event #${ev.seq} verified`)
+    await r.save(sess())
+    await audit({ entity: 'EOD', ref: id, action: 'Vault opening verified', detail: eventId })
+    return r.toObject()
+  })
+}
+
+/** UAT 8 / §5.1.4 — what is still missing before the cash acknowledgement / close. */
+export function completeness(r: Pick<EodRecordDoc, 'otc' | 'events' | 'type'>) {
+  const miss: string[] = []
+  if (!r.otc) miss.push('OTC')
+  if (!r.events.length) miss.push('Vault opening time')
+  if (r.events.some((e) => !e.boltOpenedAt)) miss.push('Opening time on every event')
+  if (r.events.some((e) => !e.verifiedBy)) miss.push(r.type === 'Cash Audit' ? 'Verification of every audit event' : 'Vault opening verification')
+  return miss
+}
+
+/** Cash replacement / loading acknowledgement → CBR / Cash Loading history ledger (never mixed). */
+export async function acknowledgeCash(id: string, input: { amountPaise: number; remarks?: string; ackLang: AckLang }, opts: { franchiseId?: string } = {}) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await load(id, opts.franchiseId)
+    if (r.stage !== 'Vault Opened') throw conflict('Record the vault opening first', 'INVALID_STATE')
+    const miss = completeness(r)
+    if (miss.length) throw badRequest(`Incomplete record — missing: ${miss.join(', ')}`, { missing: miss }, 'EOD_INCOMPLETE')
+    const mode = r.funding === 'Full Funding' ? 'Cash Replacement' : 'Cash Loading'
+    const ledger = ledgerOf(r.funding)
+    const ack = makeAck(input.ackLang, actor, false)
+    const entryId = await nextId('HIS', 6)
+    const [h] = await EodHistory.create(
+      [{
+        entryId, ledger, siteId: r.siteId, atmId: r.atmId, frId: r.frId, machineType: 'CRM', date: r.eodDate, source: r.type === 'Routine' ? 'CRM Routine EOD' : 'CRM Cash Audit EOD',
+        refId: r.eodId, docketNo: r.docket?.no, otc: r.otc?.code, amountPaise: input.amountPaise, text: `${mode} ${inr(input.amountPaise)} acknowledged${input.remarks?.trim() ? ` — ${input.remarks.trim()}` : ''}`,
+        at: new Date(), by: actor.userId, byName: actor.name,
+      }],
+      sess(),
+    )
+    r.cash = { mode, amountPaise: input.amountPaise, remarks: input.remarks?.trim() || undefined, ack, at: new Date(), by: actor.userId, byName: actor.name }
+    r.historyRef = { ledger, entryId, at: h!.at }
+    r.stage = 'Cash Acknowledged'
+    r.status = 'Pending Approval'
+    line(r, `${mode} acknowledged → ${ledger} updated (${entryId})`)
+    const cfg = await getConfig()
+    const ev = await emitWorkflow({ module: 'EOD', event: 'Pending', refId: id, frId: r.frId, vars: vars(r, { Current_Status: 'Pending Approval' }), nextAction: { title: `Approve ${r.type} EOD ${r.eodId}`, ownerId: cfg.approverEmployeeId, dueHours: 24 } })
+    if (ev.task) r.taskRefs.push(ev.task.taskId)
+    await r.save(sess())
+    await audit({ entity: 'EOD', ref: id, action: `${mode} acknowledged`, detail: `${ledger} ${entryId}`, after: h!.toObject() })
+    return r.toObject()
+  })
+}
+
+export async function approveEod(id: string, remark?: string) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await load(id)
+    if (r.stage !== 'Cash Acknowledged') throw conflict('Only acknowledged records can be approved', 'INVALID_STATE')
+    assertNotOwnRecord(r.trail, 'an EOD request')
+    if (r.trail.verifiedBy === actor.userId) throw forbidden('Maker-checker: the verifier cannot approve', 'MAKER_CHECKER')
+    r.stage = 'Approved'
+    r.status = 'Locked'
+    for (const e of r.events) Object.assign(e, { approvedBy: actor.name, approvedAt: new Date() })
+    r.markModified('events')
+    Object.assign(r.trail, { approvedBy: actor.userId, approvedByName: actor.name, approvedAt: new Date() })
+    line(r, `Approved and locked${remark ? ` (${remark})` : ''}`)
+    await emitWorkflow({ module: 'EOD', event: 'Approve', refId: id, frId: r.frId, vars: vars(r, { Current_Status: 'Approved' }) })
+    await r.save(sess())
+    await audit({ entity: 'EOD', ref: id, action: 'EOD approved & locked', detail: remark })
+    return r.toObject()
+  })
+}
+
+// ── NCR / Perto: "EOD done" mark only (§5.2) ──
+export async function markDispenserEod(atmId: string, date: string, remarks = '', opts: { franchiseId?: string } = {}) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const s = await findSite(atmId)
+    if (opts.franchiseId && s.frId !== opts.franchiseId) throw forbidden('This ATM belongs to another franchise.', 'NOT_OWN_FRANCHISE')
+    if (s.machineType !== 'NCR' && s.machineType !== 'Perto') throw badRequest('Only NCR / Perto machines use the simple EOD mark — CRM sites raise an EOD request', undefined, 'NOT_DISPENSER')
+    const f = eodFundingOf(s.siteType)
+    if (!f) throw badRequest(`Funding model "${fundingOf(s.siteType)}" is not CBR / Cash Loading`, undefined, 'FUNDING_NOT_APPLICABLE')
+    if (date > todayIst()) throw badRequest('Date cannot be in the future', undefined, 'FUTURE_DATE')
+    const ref = `${s.atmId}|${date}`
+    if (await EodHistory.exists({ refId: ref, source: 'NCR / Perto EOD mark' }).session(sess().session ?? null)) throw conflict('EOD is already marked for this ATM and date', 'ALREADY_MARKED')
+    const [h] = await EodHistory.create(
+      [{ entryId: await nextId('HIS', 6), ledger: ledgerOf(f), siteId: s.siteId, atmId: s.atmId, frId: s.frId, machineType: s.machineType, date, source: 'NCR / Perto EOD mark', refId: ref, text: `EOD done on machine (${s.machineType}) — no docket required${remarks.trim() ? ` · ${remarks.trim()}` : ''}`, at: new Date(), by: actor.userId, byName: actor.name }],
+      sess(),
+    )
+    await audit({ entity: 'EOD', ref, action: 'NCR / Perto EOD marked', detail: h!.ledger })
+    return h!.toObject()
+  })
+}

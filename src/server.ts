@@ -1,0 +1,30 @@
+import { createApp } from './app.js'
+import { env } from './config/env.js'
+import { connectDb, disconnectDb, isReplicaSet } from './db/connection.js'
+import { startJobs, stopJobs } from './jobs/index.js'
+import { logger } from './lib/logger.js'
+
+async function main() {
+  await connectDb()
+  if (!(await isReplicaSet())) logger.warn('MongoDB is not a replica set — transactions will fail. Start mongod with --replSet (see README).')
+  const app = createApp()
+  const server = app.listen(env.PORT, () => logger.info({ port: env.PORT, prefix: env.API_PREFIX }, 'Dexter ERP API listening'))
+  startJobs()
+
+  const shutdown = async (signal: string) => {
+    logger.info({ signal }, 'shutting down')
+    await stopJobs()
+    server.close(async () => {
+      await disconnectDb()
+      process.exit(0)
+    })
+    setTimeout(() => process.exit(1), 10_000).unref()
+  }
+  process.on('SIGINT', () => void shutdown('SIGINT'))
+  process.on('SIGTERM', () => void shutdown('SIGTERM'))
+}
+
+main().catch((err) => {
+  logger.fatal({ err }, 'failed to start')
+  process.exit(1)
+})

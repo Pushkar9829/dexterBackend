@@ -1,0 +1,117 @@
+import { Router } from 'express'
+import { z } from 'zod'
+import { notFound } from '../../lib/errors.js'
+import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
+import { validate } from '../../lib/validate.js'
+import { requireRight } from '../../middleware/rbac.js'
+import { requireAnyRight, sendCsv } from '../projects/common.js'
+import { APP_STATUSES, APPLICANT_TYPES, EMP_STATUSES, KYC_CASE_STATUSES, KYC_DOCS, KycCase, OnboardingApplication, OnboardingEmployee, type OnbEmployeeDoc } from './model.js'
+import * as svc from './service.js'
+
+/** Onboarding: applications, KYC verification, employee onboarding. Rights: right(Onboarding, …). */
+export const onboardingRouter = Router()
+const p = (v: unknown) => String(v)
+const reviewer = requireAnyRight(['Onboarding', 'Edit'], ['Onboarding', 'Approve'])
+const form = z.record(z.string().max(60), z.unknown()).refine((o) => JSON.stringify(o).length <= 100_000, 'Form too large')
+
+// ── Applications ──
+onboardingRouter.get('/applications', requireRight('Onboarding', 'View'), validate({ query: paginationQuery.extend({ status: z.enum(APP_STATUSES).optional(), type: z.enum(APPLICANT_TYPES).optional(), state: z.string().optional() }) }), async (req, res) => {
+  const q = req.valid.query
+  const page = await paginate(OnboardingApplication, { ...pickFilters(q, ['status', 'type', 'state']), ...textFilter(q.q, ['appId', 'applicantName', 'applicantEmail', 'city']) }, q, { defaultSort: '-updatedAt' })
+  const counts = Object.fromEntries(await Promise.all(APP_STATUSES.map(async (s) => [s, await OnboardingApplication.countDocuments({ status: s })])))
+  res.json({ ...page, counts })
+})
+onboardingRouter.get('/applications/export.csv', requireRight('Onboarding', 'Export'), async (_req, res) => {
+  const rows = await OnboardingApplication.find().sort('appId').lean()
+  sendCsv(res, 'onboarding-applications', ['Application ID', 'Applicant', 'Email', 'Type', 'Status', 'State', 'City', 'Submitted', 'KYC case'], rows.map((a) => [a.appId, a.applicantName, a.applicantEmail, a.type, a.status, a.state, a.city, a.submittedAt, a.kycCaseId]))
+})
+onboardingRouter.get('/applications/:id', requireRight('Onboarding', 'View'), async (req, res) => {
+  const a = await OnboardingApplication.findOne({ appId: p(req.params.id) }).lean()
+  if (!a) throw notFound('Application')
+  res.json({ ...a, form: { ...a.form, accountNumber: svc.maskAccount(a.form.accountNumber) } })
+})
+const appBody = z.object({ applicantName: z.string().trim().max(150).optional(), applicantEmail: z.string().email().optional(), type: z.enum(APPLICANT_TYPES).optional(), form, submit: z.boolean().default(false), source: z.string().max(40).optional() })
+onboardingRouter.post('/applications', requireRight('Onboarding', 'Create'), validate({ body: appBody }), async (req, res) => {
+  res.status(201).json(await svc.saveApplication(null, req.valid.body))
+})
+onboardingRouter.put('/applications/:id', requireRight('Onboarding', 'Edit'), validate({ body: appBody }), async (req, res) => {
+  res.json(await svc.saveApplication(p(req.params.id), req.valid.body))
+})
+/** Soft delete of a DRAFT application (reason mandatory, audited). */
+onboardingRouter.delete('/applications/:id', requireAnyRight(['Onboarding', 'Delete'], ['Onboarding', 'Edit']), validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+  res.json(await svc.deleteApplication(p(req.params.id), req.valid.body.reason))
+})
+onboardingRouter.post('/applications/:id/status', requireRight('Onboarding', 'Edit'), validate({ body: z.object({ status: z.enum(['Under review', 'KYC pending']), note: z.string().max(500).optional() }) }), async (req, res) => {
+  res.json(await svc.setApplicationStatus(p(req.params.id), req.valid.body.status, req.valid.body.note))
+})
+onboardingRouter.post('/applications/:id/decision', requireRight('Onboarding', 'Approve'), validate({ body: z.object({ decision: z.enum(['Approved', 'Rejected']), reason: z.string().max(500).optional() }) }), async (req, res) => {
+  res.json(await svc.setApplicationStatus(p(req.params.id), req.valid.body.decision, req.valid.body.reason))
+})
+
+onboardingRouter.post('/applications/:id/provision', requireRight('Onboarding', 'Approve'), async (req, res) => {
+  res.json(await svc.provisionApplication(p(req.params.id)))
+})
+
+// ── KYC ──
+onboardingRouter.get('/kyc', requireRight('Onboarding', 'View'), validate({ query: paginationQuery.extend({ status: z.enum(KYC_CASE_STATUSES).optional(), franchiseId: z.string().optional() }) }), async (req, res) => {
+  const q = req.valid.query
+  res.json(await paginate(KycCase, { ...pickFilters(q, ['status', 'franchiseId']), ...textFilter(q.q, ['caseId', 'applicant', 'loi', 'region', 'franchiseId']) }, q, { defaultSort: '-submittedAt' }))
+})
+onboardingRouter.get('/kyc/:id', requireRight('Onboarding', 'View'), async (req, res) => {
+  const k = await KycCase.findOne({ caseId: p(req.params.id) }).lean()
+  if (!k) throw notFound('KYC case')
+  res.json(k)
+})
+const kycFields = z.object({ pan: z.string().regex(/^[A-Za-z]{5}\d{4}[A-Za-z]$/, 'Invalid PAN'), entityType: z.string().max(40), nameOnPan: z.string().trim().min(2).max(150), fatherName: z.string().max(150).optional(), dob: z.string().max(10), aadhaarLast4: z.string().regex(/^\d{4}$/, 'Last 4 digits of Aadhaar only'), address: z.string().max(300) })
+onboardingRouter.post('/kyc', requireRight('Onboarding', 'Create'), validate({ body: z.object({ franchiseId: z.string().min(3).max(40), applicant: z.string().max(150).optional(), loi: z.string().max(40).optional(), fields: kycFields }) }), async (req, res) => {
+  res.status(201).json(await svc.openKycCase(req.valid.body))
+})
+onboardingRouter.post('/kyc/:id/documents', requireRight('Onboarding', 'Edit'), validate({ body: z.object({ type: z.enum(KYC_DOCS), fileId: z.string().max(40).optional(), name: z.string().trim().min(1).max(200) }) }), async (req, res) => {
+  res.json(await svc.addKycDocVersion(p(req.params.id), req.valid.body.type, req.valid.body))
+})
+onboardingRouter.patch('/kyc/:id', reviewer, validate({ body: z.object({ note: z.string().max(1000).optional(), checklist: z.object({ panActive: z.boolean(), aadhaarConsent: z.boolean(), addressLegible: z.boolean(), rentValid: z.boolean() }).partial().optional(), checkedDocs: z.array(z.enum(KYC_DOCS)).optional() }).strict() }), async (req, res) => {
+  res.json(await svc.updateKycReview(p(req.params.id), req.valid.body))
+})
+onboardingRouter.post('/kyc/:id/verify', reviewer, async (req, res) => {
+  res.json(await svc.runKycCheck(p(req.params.id)))
+})
+onboardingRouter.post('/kyc/:id/decision', requireRight('Onboarding', 'Approve'), validate({ body: z.object({ approve: z.boolean(), reason: z.string().max(500).optional() }) }), async (req, res) => {
+  res.json(await svc.decideKyc(p(req.params.id), req.valid.body.approve, req.valid.body.reason))
+})
+
+// ── Employee onboarding ──
+const empBody = z.object({
+  onboardAs: z.enum(['Permanent', 'Contractual']).optional(),
+  fullName: z.string().trim().min(2).max(150),
+  mobile: z.string().regex(/^[6-9]\d{9}$/).optional(),
+  email: z.string().email().optional(),
+  dateOfJoining: z.string().max(10).optional(),
+  department: z.string().max(80).optional(),
+  designation: z.string().max(80).optional(),
+  reportingManager: z.string().max(100).optional(),
+  project: z.string().max(100).optional(),
+  profile: z.record(z.string().max(60), z.unknown()).refine((o) => JSON.stringify(o).length <= 100_000, 'Profile too large').optional(),
+})
+onboardingRouter.get('/employees', requireRight('Onboarding', 'View'), validate({ query: paginationQuery.extend({ status: z.enum(EMP_STATUSES).optional(), department: z.string().optional() }) }), async (req, res) => {
+  const q = req.valid.query
+  const page = await paginate(OnboardingEmployee, { ...pickFilters(q, ['status', 'department']), ...textFilter(q.q, ['onboardingId', 'employeeCode', 'tpCode', 'fullName', 'email', 'mobile']) }, q, { defaultSort: '-createdAt' })
+  res.json({ ...page, items: page.items.map((e) => svc.maskEmployee(e as OnbEmployeeDoc)) })
+})
+onboardingRouter.get('/employees/:id', requireRight('Onboarding', 'View'), async (req, res) => {
+  const e = await OnboardingEmployee.findOne({ $or: [{ onboardingId: p(req.params.id) }, { employeeCode: p(req.params.id) }, { tpCode: p(req.params.id) }] }).lean()
+  if (!e) throw notFound('Employee onboarding record')
+  res.json(svc.maskEmployee(e))
+})
+onboardingRouter.post('/employees', requireRight('Onboarding', 'Create'), validate({ body: empBody }), async (req, res) => {
+  res.status(201).json(await svc.saveOnbEmployee(null, req.valid.body))
+})
+onboardingRouter.patch('/employees/:id', requireRight('Onboarding', 'Edit'), validate({ body: empBody.partial().strict() }), async (req, res) => {
+  res.json(await svc.saveOnbEmployee(p(req.params.id), req.valid.body))
+})
+/** Soft delete of a not-yet-activated (Pending, no employee id) onboarding record (reason mandatory, audited). */
+onboardingRouter.delete('/employees/:id', requireAnyRight(['Onboarding', 'Delete'], ['Onboarding', 'Edit']), validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+  res.json(await svc.deleteOnbEmployee(p(req.params.id), req.valid.body.reason))
+})
+onboardingRouter.post('/employees/:id/status', requireRight('Onboarding', 'Approve'), validate({ body: z.object({ status: z.enum(EMP_STATUSES), reason: z.string().max(300).optional() }) }), async (req, res) => {
+  res.json(await svc.setOnbEmployeeStatus(p(req.params.id), req.valid.body.status, req.valid.body.reason))
+})

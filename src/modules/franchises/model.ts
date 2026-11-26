@@ -1,0 +1,83 @@
+import mongoose, { Schema } from 'mongoose'
+
+export const TIERS = ['Super Master', 'Master', 'Franchise'] as const
+export type Tier = (typeof TIERS)[number]
+export const TIER_CODE: Record<Tier, string> = { 'Super Master': 'SMF', Master: 'MF', Franchise: 'FR' }
+export const ENTITY_TYPES = ['Individual', 'Partnership', 'Private Limited', 'Firm'] as const
+export type EntityType = (typeof ENTITY_TYPES)[number]
+export const PARENT_KINDS = ['SMF', 'MF', 'Company', 'Team Leader'] as const
+export type ParentKind = (typeof PARENT_KINDS)[number]
+export type ParentRef = { kind: ParentKind; id: string; name: string }
+export const COMPANY: ParentRef = { kind: 'Company', id: 'DEXTER', name: 'Dexter India (Direct Company)' }
+export const NETWORK_STATUSES = ['Draft', 'Pending Approval', 'Active', 'Inactive', 'Hold', 'Suspended', 'Exited'] as const
+export type NetworkStatus = (typeof NETWORK_STATUSES)[number]
+export const KYC_STATUSES = ['Pending', 'In review', 'Verified'] as const
+
+export type MappingHistory = { id: string; from?: ParentRef; to: ParentRef; at: Date; by: string; approvedBy?: string; reason: string; transferId?: string }
+
+/** Franchise registry + network node (frontend data/franchises.ts Franchise + data/network.ts NetworkNode). */
+export type FranchiseDoc = {
+  frId: string
+  name: string
+  tier: Tier
+  code: string
+  partnerCode: string
+  state: string
+  city: string
+  atms: number
+  kyc: (typeof KYC_STATUSES)[number]
+  status: NetworkStatus
+  owner: string
+  entity: EntityType
+  parent: ParentRef
+  agreementNo?: string
+  agreementDate?: string
+  agreementValidTill?: string
+  nocPending: boolean
+  reportingManager?: string
+  assignedTeam?: string
+  contactEmail?: string
+  contactMobile?: string
+  mappingHistory: MappingHistory[]
+  entityHistory: { at: Date; from: EntityType; to: EntityType; by: string }[]
+  statusHistory: { at: Date; from: NetworkStatus; to: NetworkStatus; by: string; reason?: string }[]
+  createdBy?: string
+  createdAt: Date
+  updatedAt: Date
+}
+
+const ParentSchema = new Schema<ParentRef>({ kind: { type: String, enum: PARENT_KINDS, required: true }, id: { type: String, required: true }, name: String }, { _id: false })
+
+const FranchiseSchema = new Schema<FranchiseDoc>(
+  {
+    frId: { type: String, required: true, unique: true },
+    name: { type: String, required: true, trim: true },
+    tier: { type: String, enum: TIERS, required: true, index: true },
+    code: { type: String, required: true },
+    partnerCode: String,
+    state: { type: String, required: true, index: true },
+    city: { type: String, required: true },
+    atms: { type: Number, default: 0 },
+    kyc: { type: String, enum: KYC_STATUSES, default: 'Pending' },
+    status: { type: String, enum: NETWORK_STATUSES, default: 'Pending Approval', index: true },
+    owner: String,
+    entity: { type: String, enum: ENTITY_TYPES, default: 'Individual' },
+    parent: { type: ParentSchema, required: true },
+    agreementNo: String,
+    agreementDate: String,
+    agreementValidTill: String,
+    nocPending: { type: Boolean, default: false },
+    reportingManager: String,
+    assignedTeam: String,
+    contactEmail: String,
+    contactMobile: String,
+    mappingHistory: [{ _id: false, id: String, from: ParentSchema, to: ParentSchema, at: Date, by: String, approvedBy: String, reason: String, transferId: String }],
+    entityHistory: [{ _id: false, at: Date, from: String, to: String, by: String }],
+    statusHistory: [{ _id: false, at: Date, from: String, to: String, by: String, reason: String }],
+    createdBy: String,
+  },
+  { versionKey: false, timestamps: true },
+)
+FranchiseSchema.index({ 'parent.id': 1 })
+FranchiseSchema.index({ name: 'text' })
+export const Franchise = mongoose.model<FranchiseDoc>('Franchise', FranchiseSchema)

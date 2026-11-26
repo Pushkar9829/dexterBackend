@@ -1,0 +1,162 @@
+import mongoose, { Schema } from 'mongoose'
+import { HistSchema, type Hist } from '../opsintel/shared.js'
+
+// Copied from frontend data/complaints.ts
+export const PRIORITIES = ['Critical', 'High', 'Medium', 'Low'] as const
+export type Priority = (typeof PRIORITIES)[number]
+export const SLA_HOURS: Record<Priority, number> = { Critical: 24, High: 48, Medium: 72, Low: 120 }
+export const RESPONSE_MIN: Record<Priority, number> = { Critical: 30, High: 60, Medium: 120, Low: 240 }
+export const DEPARTMENTS = ['HD Team', 'Field Service', 'Network Operations', 'Cash Management', 'Vendor Management'] as const
+export type Department = (typeof DEPARTMENTS)[number]
+export const ESCALATION_MATRIX: Record<Department, [string, string, string]> = {
+  'HD Team': ['HD Team', 'RM', 'Operations Head'],
+  'Field Service': ['Field Service desk', 'Service Manager', 'Operations Head'],
+  'Network Operations': ['NOC Team', 'NOC Lead', 'Operations Head'],
+  'Cash Management': ['Cash Ops Team', 'RM', 'Operations Head'],
+  'Vendor Management': ['Vendor Desk', 'Procurement Manager', 'Operations Head'],
+}
+export const REPORTING_AUTHORITIES = ['Franchise representative (FR)', 'Field Officer', 'Site engineer', 'Bank / sponsor', 'Customer', 'Internal monitoring (NOC)']
+export const channelFor = (authority: string) =>
+  authority.startsWith('Franchise') || authority === 'Field Officer' ? 'FR / Field Officer Mobile App' : authority === 'Site engineer' ? 'Engineer app' : authority.startsWith('Bank') ? 'Email' : authority === 'Customer' ? 'Call centre' : 'Remote monitoring'
+export const CATEGORIES: Record<string, string[]> = {
+  'Power & UPS': ['Battery failure', 'UPS alarm', 'Mains power outage'],
+  Network: ['Network offline', 'Network unstable', 'Router fault'],
+  'Cash dispenser': ['Dispenser jam', 'Cash sensor error', 'Note reject'],
+  'Card reader': ['Card reader fault', 'Card capture'],
+  'Receipt printer': ['Printer fault', 'Paper jam'],
+  'Cooling & environment': ['Cooling fan alarm', 'AC failure'],
+  'Software & EJ': ['Application hang', 'EJ upload failure'],
+}
+export const COMPONENTS = ['UPS battery · Exide 12V 42Ah', 'UPS unit · APC 2kVA', 'Router · Airtel 4G router', 'Dispenser module · NCR S2', 'Cash sensor · NCR S2', 'Card reader · NCR-CR22', 'Receipt printer · TP-07', 'Cooling fan · 120mm', 'Air conditioner · 1.5T split', 'Application software · EJ module']
+export const DEFAULT_COMPONENT: Record<string, string> = {
+  'Battery failure': COMPONENTS[0]!, 'UPS alarm': COMPONENTS[1]!, 'Mains power outage': COMPONENTS[1]!, 'Network offline': COMPONENTS[2]!, 'Network unstable': COMPONENTS[2]!, 'Router fault': COMPONENTS[2]!,
+  'Dispenser jam': COMPONENTS[3]!, 'Cash sensor error': COMPONENTS[4]!, 'Note reject': COMPONENTS[3]!, 'Card reader fault': COMPONENTS[5]!, 'Card capture': COMPONENTS[5]!, 'Printer fault': COMPONENTS[6]!,
+  'Paper jam': COMPONENTS[6]!, 'Cooling fan alarm': COMPONENTS[7]!, 'AC failure': COMPONENTS[8]!, 'Application hang': COMPONENTS[9]!, 'EJ upload failure': COMPONENTS[9]!,
+}
+export const DEPARTMENT_FOR: Record<string, Department> = { 'Power & UPS': 'HD Team', Network: 'Network Operations', 'Cash dispenser': 'Field Service', 'Card reader': 'Field Service', 'Receipt printer': 'HD Team', 'Cooling & environment': 'Field Service', 'Software & EJ': 'HD Team' }
+export const SUB_STATUSES = ['New', 'Assigned', 'In progress', 'Pending', 'Awaiting spare', 'Awaiting vendor', 'Awaiting repair', 'Resolved'] as const
+export const OUTCOMES = ['Resolved', 'Partially resolved', 'Not resolved'] as const
+export const IMPACTS = ['Down', 'Degraded', 'None'] as const
+export const UPDATE_KINDS = ['Engineer', 'Field', 'Note', 'Visit', 'Spare', 'Vendor'] as const
+
+export type ComplaintUpdate = { at: Date; by: string; byRole: string; kind: (typeof UPDATE_KINDS)[number]; text: string; subStatus?: string; fileIds: string[] }
+export type ComplaintDoc = {
+  complaintId: string
+  receivedAt: Date
+  reportingAuthority: string
+  channel: string
+  raisedVia: 'Staff' | 'Franchise'
+  raisedBy: string
+  raisedByName: string
+  atmId: string
+  siteId: string
+  frId: string
+  franchiseName: string
+  state: string
+  component: string
+  category: string
+  subcategory: string
+  priority: Priority
+  slaHours: number
+  slaStartAt: Date
+  slaDueAt: Date
+  responseDueAt: Date
+  respondedAt?: Date
+  title: string
+  details: string
+  attachments: string[]
+  department: Department
+  docket: string
+  owner?: string
+  ownerName?: string
+  assignedAt?: Date
+  status: 'Open' | 'Resolved' | 'Closed'
+  subStatus: string
+  impact: (typeof IMPACTS)[number]
+  updates: ComplaintUpdate[]
+  proposedFix: string
+  resolution?: { outcome: (typeof OUTCOMES)[number]; note: string; at: Date; by: string; replacement?: string; downtimeH?: number }
+  frSignOff: boolean
+  hdValidation: boolean
+  closedAt?: Date
+  closedBy?: string
+  slaMet?: boolean
+  slaBreached: boolean
+  escalationLevel: number
+  escalations: { level: number; at: Date; note: string; to: string }[]
+  reopens: { at: Date; by: string; reason: string }[]
+  history: Hist[]
+}
+const ComplaintSchema = new Schema<ComplaintDoc>(
+  {
+    complaintId: { type: String, required: true, unique: true },
+    receivedAt: { type: Date, required: true, index: true },
+    reportingAuthority: String,
+    channel: String,
+    raisedVia: { type: String, enum: ['Staff', 'Franchise'] },
+    raisedBy: String,
+    raisedByName: String,
+    atmId: { type: String, required: true, index: true },
+    siteId: { type: String, required: true },
+    frId: { type: String, required: true, index: true },
+    franchiseName: String,
+    state: String,
+    component: String,
+    category: { type: String, required: true, index: true },
+    subcategory: String,
+    priority: { type: String, enum: PRIORITIES, index: true },
+    slaHours: Number,
+    slaStartAt: Date,
+    slaDueAt: { type: Date, index: true },
+    responseDueAt: Date,
+    respondedAt: Date,
+    title: { type: String, required: true },
+    details: String,
+    attachments: [String],
+    department: { type: String, enum: DEPARTMENTS },
+    docket: String,
+    owner: { type: String, index: true },
+    ownerName: String,
+    assignedAt: Date,
+    status: { type: String, enum: ['Open', 'Resolved', 'Closed'], default: 'Open', index: true },
+    subStatus: String,
+    impact: { type: String, enum: IMPACTS, default: 'None' },
+    updates: [{ _id: false, at: Date, by: String, byRole: String, kind: { type: String }, text: String, subStatus: String, fileIds: [String] }],
+    proposedFix: { type: String, default: '' },
+    resolution: new Schema({ outcome: String, note: String, at: Date, by: String, replacement: String, downtimeH: Number }, { _id: false }),
+    frSignOff: { type: Boolean, default: false },
+    hdValidation: { type: Boolean, default: false },
+    closedAt: Date,
+    closedBy: String,
+    slaMet: Boolean,
+    slaBreached: { type: Boolean, default: false, index: true },
+    escalationLevel: { type: Number, default: 1 },
+    escalations: [{ _id: false, level: Number, at: Date, note: String, to: String }],
+    reopens: [{ _id: false, at: Date, by: String, reason: String }],
+    history: [HistSchema],
+  },
+  { versionKey: false, timestamps: true },
+)
+export const Complaint = mongoose.model<ComplaintDoc>('Complaint', ComplaintSchema, 'complaints')
+
+export type MaintenanceDoc = { maintenanceId: string; atmId: string; siteId: string; frId: string; title: string; owner: string; ownerName: string; due: string; source: string; complaintId?: string; status: 'Open' | 'Done'; doneAt?: Date; createdBy: string; history: Hist[] }
+const MaintenanceSchema = new Schema<MaintenanceDoc>(
+  {
+    maintenanceId: { type: String, required: true, unique: true },
+    atmId: { type: String, index: true },
+    siteId: String,
+    frId: { type: String, index: true },
+    title: String,
+    owner: String,
+    ownerName: String,
+    due: String,
+    source: String,
+    complaintId: String,
+    status: { type: String, enum: ['Open', 'Done'], default: 'Open' },
+    doneAt: Date,
+    createdBy: String,
+    history: [HistSchema],
+  },
+  { versionKey: false, timestamps: true },
+)
+export const MaintenanceTask = mongoose.model<MaintenanceDoc>('MaintenanceTask', MaintenanceSchema, 'complaint_maintenance')
