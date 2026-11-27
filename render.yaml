@@ -1,0 +1,46 @@
+# Render Blueprint — Dexter ERP API (DEMO deployment).
+# Demo mode: NODE_ENV=development + EXPOSE_DEV_OTP=true shows sign-in codes on screen (no email/SMS keys yet).
+# NOT for real use — for production follow docs/DEPLOYMENT.md (NODE_ENV=production, real email/SMS, https origins).
+services:
+  - type: web
+    name: dexter-erp-api
+    runtime: node
+    plan: free
+    region: singapore
+    branch: dexter-erp
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: node dist/src/server.js
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: NODE_ENV
+        value: development
+      - key: EXPOSE_DEV_OTP
+        value: "true"
+      - key: TRUST_PROXY
+        value: "true"
+      - key: API_PREFIX
+        value: /api/v1
+      - key: MONGO_URI
+        sync: false # Atlas connection string (database dexter_demo) — set in the Render dashboard
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: OTP_PEPPER
+        generateValue: true
+      - key: CORS_ORIGINS
+        sync: false # the Vercel URL of the frontend, e.g. https://dexter-erp-demo.vercel.app
+      - key: PORTAL_URL
+        sync: false # same Vercel URL
+      - key: EMAIL_PROVIDER
+        value: console
+      - key: SMS_PROVIDER
+        value: console
+      - key: STORAGE_PROVIDER
+        value: local # demo only: Render free disk is wiped on redeploy — use s3 for anything real
+      - key: JOBS_ENABLED
+        value: "true"
+      - key: AUTH_RATE_LIMIT_MAX
+        value: "200"
+      - key: AUTH_IDENTITY_RATE_LIMIT_MAX
+        value: "50"
