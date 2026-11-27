@@ -32,6 +32,7 @@ export async function seedAlf() {
     if (['Verified', 'Approved', 'Recovered', 'Closed', 'Rejected'].includes(status)) {
       Object.assign(rec.trail, { verifiedBy: crm.userId, verifiedByName: crm.name, verifiedAt: at(req, 12) })
       rec.emailSubmittedAt = at(req, 12)
+      rec.emailRef = `EML-SEED-ALF-${String(i + 1).padStart(2, '0')}` // verification email (ALF_VERIFY) sent before approval
       rec.statusLog.push({ at: at(req, 12), by: crm.name, status: 'Verified', note: 'Submitted for email' })
     }
     if (['Approved', 'Recovered', 'Closed'].includes(status)) {

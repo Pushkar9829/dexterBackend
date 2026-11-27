@@ -4,7 +4,6 @@ import { Employee } from '../employees/model.js'
 import { Franchise } from '../franchises/model.js'
 import { Site } from '../sites/model.js'
 import { fakePan, rng } from '../payout/seed.js'
-import { STATE_CODE } from '../../seed/frontendData.js'
 import { FIN_STATUSES, financeModel, type FinStatus } from './engine.js'
 import { gstMaths } from './gst/index.js'
 import { salaryMaths } from './salary/index.js'
@@ -35,8 +34,8 @@ export async function seedFinance(): Promise<Record<string, number>> {
   const invoices: any[] = []
   sites.slice(0, 8).forEach((s, i) => {
     const pan = fakePan(r)
-    const sc = (STATE_CODE as Record<string, string>)[s.state] ?? '09'
-    const gstin = `${sc}${pan}1Z${'ABCDEFGH'[i % 8]}`
+    const sc = GST_STATE_CODE[s.state] ?? '09' // numeric GST state code (e.g. Maharashtra = 27)
+    const gstin = withGstinChecksum(`${sc}${pan}1Z`)
     const fr = frs.get(s.frId)
     mappings.push(rec('gst-mappings', 'GSTM', i + 1, 'Approved', { franchiseId: s.frId, franchiseeName: fr?.name ?? s.frId, legalBusinessName: `${fr?.name ?? s.frId} Enterprises`, tradeName: fr?.name ?? '', gstin, panNumber: pan, state: s.state, stateCode: sc, registrationType: 'Regular Taxpayer', filingFrequency: i % 2 ? 'Quarterly (QRMP Scheme)' : 'Monthly (GSTR-1 & 3B)', reverseChargeApplicable: 'No', contactPerson: fr?.name ?? '', registeredAddress: s.address ?? '', city: fr?.city ?? '', effectiveDate: '2026-04-01', verificationStatus: 'Verified' }))
     const basicAmount = (20000 + Math.floor(r() * 30000)) * 100
@@ -98,4 +97,22 @@ export async function seedAcChangeRequests(): Promise<Record<string, number>> {
   await model.insertMany(docs)
   await bumpCounter('ACR', 2)
   return { 'finance:ac-change-requests': docs.length }
+}
+
+/** Numeric GST state codes (CBIC list) for the states the demo network uses. */
+const GST_STATE_CODE: Record<string, string> = {
+  'Jammu and Kashmir': '01', 'Himachal Pradesh': '02', Punjab: '03', Chandigarh: '04', Uttarakhand: '05', Haryana: '06', Delhi: '07', Rajasthan: '08',
+  'Uttar Pradesh': '09', Bihar: '10', Sikkim: '11', 'Arunachal Pradesh': '12', Nagaland: '13', Manipur: '14', Mizoram: '15', Tripura: '16', Meghalaya: '17',
+  Assam: '18', 'West Bengal': '19', Jharkhand: '20', Odisha: '21', Chhattisgarh: '22', 'Madhya Pradesh': '23', Gujarat: '24', Maharashtra: '27',
+  Karnataka: '29', Goa: '30', Kerala: '32', 'Tamil Nadu': '33', Puducherry: '34', Telangana: '36', 'Andhra Pradesh': '37',
+}
+/** Appends the official GSTIN check character (base-36 weighted checksum) to the first 14 characters. */
+function withGstinChecksum(first14: string): string {
+  const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+  let sum = 0
+  for (let i = 0; i < 14; i++) {
+    const p = chars.indexOf(first14[i]!) * (i % 2 ? 2 : 1)
+    sum += Math.floor(p / 36) + (p % 36)
+  }
+  return first14 + chars[(36 - (sum % 36)) % 36]
 }

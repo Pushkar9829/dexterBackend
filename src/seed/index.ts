@@ -16,6 +16,7 @@ import { Exit, Transfer } from '../modules/transfers/model.js'
 import { User } from '../modules/users/model.js'
 import { hashPassword } from '../modules/users/password.js'
 import { seedWorkflow } from '../modules/workflow/service.js'
+import { seedDemoFields } from './demoFields.js'
 import { seedCategories, seedFranchises, seedNetwork, seedPortability, seedSites } from './frontendData.js'
 
 export const DEMO_PASSWORD = 'Dexter@2026'
@@ -145,6 +146,8 @@ export async function seedAll(opts: SeedOptions = {}) {
   // Phase 2-4 seeds (need the network + sites above)
   if (withNetwork) {
     for (const ph of [opsA, opsB, business, finance]) Object.assign(counts, await ph.seed({ reset: opts.reset }))
+    // plain demo fields (contacts, mobiles, PVC / beneficiary documents, end-state consistency) — fills only what is missing
+    Object.assign(counts, await seedDemoFields())
   }
   invalidateSettingsCache()
   logger.info({ ms: Date.now() - t0, ...counts }, 'seed complete')

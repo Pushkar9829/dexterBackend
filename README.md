@@ -51,6 +51,49 @@ Demo personas — password **`Dexter@2026`**, all pre-registered on device id **
 
 Mobile numbers work as the login identity too (e.g. `9876543210`).
 
+## Demo data
+
+`npm run seed` gives every collection its base rows; `npm run seed:demo` then drives the **real API** as the demo
+personas so every module also has records in varied lifecycle states (drafts, returned for correction, rejected →
+resubmitted, approved + locked + corrected, held / failed / re-released payouts, reopened complaints, soft deletes …).
+
+Reseed from scratch (local dev DB only — `npm run seed` drops the database named in `MONGO_URI`):
+
+```powershell
+npm run mongo:start          # if mongod :27081 is not running
+npm run seed                 # reset + base seed (deterministic)
+npm run dev                  # API on :4310 in a separate terminal — (re)start it AFTER the reset: the dev GSP /
+                             # e-sign providers keep in-memory state (issued IRNs) that clashes with re-created invoices
+npm run seed:demo            # lifecycle states through the API (~15 min the first time, seconds on a re-run)
+```
+
+- `npm run seed -- --keep` back-fills an existing database: it only inserts what is missing and fills the plain demo
+  fields (`src/seed/demoFields.ts`: franchise contacts, employee mobiles, PVC certificate / beneficiary cancelled-cheque
+  files stored through the storage provider, end-state consistency fields) where they are still empty.
+- `seed:demo` = `scripts/seed-demo-flows.ts` + one section per area in `scripts/demo/` (`operations.ts` CBR / Cash
+  Loading / ALF / EOD / monthly EOD / forecasts / ops intel; `operations2.ts` transaction data / WLA / TDS / courier /
+  FTD / chargebacks / complaints; `business.ts` legal / projects / installations / onboarding; `business2.ts` HRMS /
+  tasks / broadcasts / mail / reports / privacy; `finance.ts` payout plans, mappings, beneficiaries, TL, batches, BM,
+  finance registers, `/my/finance`; `platform.ts` transfers / exits / employee exit / site master changes / franchises /
+  extra users / push tokens / notifications / alerts / email templates). `--list` prints the flow names, `--only
+  ops,fin.batches` runs a subset, `--verbose` prints every request, `--base` targets another API.
+- Personas sign in once (OTP from the dev echo, needs `EXPOSE_DEV_OTP=true`); tokens are cached in
+  `.data/tmp/demo-tokens.json` so parallel / repeated runs share one session per persona.
+- Free-text fields carry the tag **`DEMO`**. Each flow first looks for its DEMO record and continues from the state it
+  is in, so re-running reports `DONE` instead of duplicating. The first run waits up to ~11 min once for the 10-minute
+  disputes job (chargeback reminders, complaint escalation).
+- Refuses `NODE_ENV=production` unless `--allow-prod`.
+- Extra (non-persona) logins created by `seed:demo`: `demo.user1@dexterindia.in` … `demo.user4@dexterindia.in`
+  (USR-012..015) — user1 Active with password `Demo#Pass2026!`, user2 Active after block → unblock (OTP restriction
+  example), user3 left **Blocked**, user4 **Locked** after an MFA reset. Persona logins are never locked or blocked.
+- Fields intentionally left empty in a healthy demo: `payout_rules` §21 values + `history` (pending client decisions,
+  docs/api/finance.md), `payout_lines.providerPayoutId` (set only by a real RazorpayX payout), `siteId/atmId/frId` on
+  `finance_salaries`, `finance_staff_expenses`, `finance_settlement_banks` and `siteId/atmId` on `finance_gst_mappings`
+  (registers declared `site: 'none'`), `security_settings.allowOtpOnlyLogin` (unset = code defaults), and the transient
+  `bank_webhook_events`, `captchas`, `loginchallenges` collections.
+- `npx tsx --env-file=.env scripts/demo-coverage.ts` prints each collection's count and the
+  schema fields never filled in any document.
+
 ## Run
 
 ```powershell

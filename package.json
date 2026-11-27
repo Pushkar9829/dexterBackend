@@ -13,6 +13,7 @@
     "start": "node --env-file-if-exists=.env dist/src/server.js",
     "seed": "tsx --env-file-if-exists=.env scripts/seed.ts",
     "e2e": "tsx --env-file-if-exists=.env scripts/e2e-smoke.ts",
+    "seed:demo": "tsx --env-file-if-exists=.env scripts/seed-demo-flows.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit",

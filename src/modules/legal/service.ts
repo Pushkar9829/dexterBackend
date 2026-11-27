@@ -285,7 +285,7 @@ export async function requestESign(docId: string) {
     if (d.kind !== 'AGR') throw badRequest('e-Sign is available for agreements only', undefined, 'ESIGN_NOT_SUPPORTED')
     if (d.status === 'Approved') throw conflict('Agreement is already approved', 'INVALID_STATE')
     const fr = await Franchise.findOne({ frId: d.frId }, { owner: 1, contactEmail: 1, contactMobile: 1 }, sess()).lean()
-    const r = await esignProvider().request({ documentRef: d.docId, fileId: d.versions.at(-1)?.fileId, signer: { name: fr?.owner ?? d.frId, email: fr?.contactEmail, mobile: fr?.contactMobile }, reason: `Franchise agreement ${d.version}` })
+    const r = await esignProvider().request({ documentRef: d.docId, fileId: d.versions.at(-1)?.fileId, signer: { name: fr?.name ? `${fr.name} (authorised signatory)` : d.frId, email: fr?.contactEmail, mobile: fr?.contactMobile }, reason: `Franchise agreement ${d.version}` })
     if (!r.ok) throw badRequest(r.error ?? 'e-Sign request failed', undefined, 'ESIGN_FAILED')
     d.esign = { requestId: r.requestId, status: r.status, requestedAt: new Date(), requestedBy: currentActor().name }
     await d.save(sess())
@@ -313,7 +313,7 @@ export async function siteRecord(ref: string) {
   const docs = await LegalDocument.find({ siteId: site.siteId }).lean()
   const fr = await Franchise.findOne({ frId: site.frId }, { name: 1, tier: 1, owner: 1, atms: 1, contactEmail: 1, contactMobile: 1 }).lean()
   return {
-    site: { siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName: fr?.name, signatory: fr?.owner, contact: { phone: fr?.contactMobile ?? null, email: fr?.contactEmail ?? null }, location: site.location, address: site.address, state: site.state, district: site.district, pin: site.pin, model: site.siteType, legal: site.legal },
+    site: { siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName: fr?.name, signatory: fr?.name ? `${fr.name} (authorised signatory)` : undefined, relationshipManager: fr?.owner, contact: { phone: fr?.contactMobile ?? null, email: fr?.contactEmail ?? null }, location: site.location, address: site.address, state: site.state, district: site.district, pin: site.pin, model: site.siteType, legal: site.legal },
     docs: docs.sort((a, b) => DOC_SEQUENCE.indexOf(a.kind) - DOC_SEQUENCE.indexOf(b.kind)),
     readiness: readiness(docs),
     cheques: await LegalCheque.find({ siteId: site.siteId, deleted: false }).lean(),

@@ -155,8 +155,13 @@ export async function emitWorkflow(input: EmitInput) {
     let emailId: string | undefined
     if (tpl) {
       const assignee = task ? await activeEmployee(task.assignedTo) : await activeEmployee(cfg.moduleOwners[module])
-      const recipients = await recipientsFor(tpl.to, assignee, input.franchiseEmail)
       const approver = await activeEmployee(cfg.approverEmployeeId)
+      let recipients = await recipientsFor(tpl.to, assignee, input.franchiseEmail)
+      // Never drop a workflow email: fall back to the module owner, then the configured approver (Admin).
+      if (!recipients.some((r) => (typeof r === 'string' ? r : r.email))) {
+        const owner = await activeEmployee(cfg.moduleOwners[module])
+        recipients = [owner ?? approver].filter((e): e is EmployeeDoc => !!e?.email)
+      }
       const all: Record<string, string> = {
         Module_Name: module, Record_ID: refId, Site_ID: vars.Site_ID ?? '—', ATM_ID: vars.ATM_ID ?? '—', Site_LOI_Number: vars.Site_LOI_Number ?? vars.Site_ID ?? '—',
         Franchise_Name: vars.Franchise_Name ?? '—', Employee_Name: actor.name, Assigned_To: assignee?.name ?? '—', Approver_Name: vars.Approver_Name ?? approver?.name ?? '—',
