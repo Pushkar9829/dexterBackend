@@ -80,6 +80,10 @@ export type EodRecordDoc = {
     verifiedBy?: string; verifiedByName?: string; verifiedAt?: Date; approvedBy?: string; approvedByName?: string; approvedAt?: Date; returnedBy?: string; returnedByName?: string; returnReason?: string
   }
   modifications: { at: Date; by: string; field: string; oldValue: string; newValue: string; reason: string }[]
+  /** Controlled correction of an approved / locked record (Admin / EOD Approve-Control): version + snapshot history. */
+  version: number
+  versions: { version: number; at: Date; by: string; byName: string; reason: string; snapshot: Record<string, unknown> }[]
+  corrections: { version: number; at: Date; by: string; byName: string; field: string; label: string; oldValue: string; newValue: string; reason: string }[]
   log: { at: Date; by: string; text: string }[]
   taskRefs: string[]
   createdAt: Date
@@ -130,6 +134,9 @@ const EodSchema = new Schema<EodRecordDoc>(
       { _id: false },
     ),
     modifications: [{ _id: false, at: Date, by: String, field: String, oldValue: String, newValue: String, reason: String }],
+    version: { type: Number, default: 1 },
+    versions: [{ _id: false, version: Number, at: Date, by: String, byName: String, reason: String, snapshot: Schema.Types.Mixed }],
+    corrections: [{ _id: false, version: Number, at: Date, by: String, byName: String, field: String, label: String, oldValue: String, newValue: String, reason: String }],
     log: [{ _id: false, at: Date, by: String, text: String }],
     taskRefs: [String],
   },

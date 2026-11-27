@@ -2,12 +2,12 @@ import type { Request } from 'express'
 import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
-import { badRequest, conflict, notFound } from '../../lib/errors.js'
+import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { ocrForFile } from '../opsintel/ocr.js'
 import { assertOwnSite, attachFile, franchiseName, hist, isFranchisee, maskTail, resolveSite } from '../opsintel/shared.js'
-import { REVIEW_KEYS, WlaStatement, type WlaCheck, type WlaReview } from './model.js'
+import { REVIEW_KEYS, WLA_WITHDRAWABLE, WlaStatement, type WlaCheck, type WlaReview } from './model.js'
 
 export const periodRange = (p: string) => {
   const [y, m] = p.split('-').map(Number)
@@ -30,7 +30,7 @@ export async function uploadWla(input: WlaUploadInput, req: Request) {
     const prev = input.replacingId ? await WlaStatement.findOne({ wlaId: input.replacingId }, null, sess()) : null
     if (input.replacingId) {
       if (!prev || prev.siteId !== site.siteId) throw notFound('Statement to replace')
-      if (prev.status !== 'Returned') throw conflict('Only a Returned statement can be replaced', 'INVALID_STATE')
+      if (prev.status !== 'Returned' && prev.status !== 'Withdrawn') throw conflict('Only a Returned or Withdrawn statement can be replaced', 'INVALID_STATE')
     }
     const dup = await WlaStatement.findOne({ siteId: site.siteId, period: input.period, status: { $in: ['Pending Verification', 'Accepted', 'Processed'] } }, { wlaId: 1, status: 1 }, sess()).lean()
     const ocr = await ocrForFile(input.fileId, 'wla', req)
@@ -64,9 +64,10 @@ export async function uploadWla(input: WlaUploadInput, req: Request) {
       sess(),
     )
     if (prev) {
+      const wasWithdrawn = prev.status === 'Withdrawn'
       prev.status = 'Replaced'
       prev.replacedBy = wlaId
-      prev.history.push(hist(`Replaced by ${wlaId}`))
+      prev.history.push(hist(`Replaced by ${wlaId}${wasWithdrawn ? ' (after withdrawal)' : ''}`))
       await prev.save(sess())
     }
     await audit({ entity: 'WlaStatement', ref: wlaId, action: prev ? 'WLA statement replaced' : 'WLA statement uploaded', after: rec!.toObject() })
@@ -119,6 +120,37 @@ export async function processWla(wlaId: string, note: string) {
     await r.save(sess())
     await audit({ entity: 'WlaStatement', ref: wlaId, action: 'WLA statement processed', detail: note.trim() })
     await emitWorkflow({ module: 'WLA Statement', event: 'Close', refId: wlaId, frId: r.frId, vars: { Site_ID: r.siteId, ATM_ID: r.atmId, Current_Status: 'Processed' } })
+    return r.toObject()
+  })
+}
+
+/**
+ * Uploader withdraws a statement that is not yet processed (Pending Verification / Returned / Accepted) with a
+ * reason → Withdrawn. Franchise users may withdraw their own franchise's statements; staff only the ones they
+ * uploaded on behalf. Open tasks are closed; audited + access-logged. A withdrawn statement can be replaced by a
+ * new upload (replacingId) or simply uploaded afresh for the same site & month.
+ */
+export async function withdrawWla(wlaId: string, reason: string, req: Request) {
+  return withTransaction(async () => {
+    const r = await WlaStatement.findOne({ wlaId }, null, sess())
+    if (!r || (isFranchisee(req) && r.frId !== req.auth!.franchiseId)) throw notFound('WLA statement')
+    const actor = currentActor()
+    if (!isFranchisee(req) && r.uploadedBy !== actor.userId) throw forbidden('Only the uploader (or the franchise) can withdraw this statement.', 'NOT_UPLOADER')
+    if (!WLA_WITHDRAWABLE.includes(r.status)) throw conflict(`A ${r.status} statement can no longer be withdrawn`, 'INVALID_STATE')
+    const why = reason.trim()
+    if (why.length < 3) throw badRequest('A reason is mandatory to withdraw', { reason: 'Required' }, 'REASON_REQUIRED')
+    const before = r.status
+    const now = new Date()
+    r.status = 'Withdrawn'
+    r.withdrawnBy = actor.userId
+    r.withdrawnByName = actor.name
+    r.withdrawnAt = now
+    r.withdrawReason = why
+    r.history.push(hist(`Withdrawn by uploader: ${why}`))
+    r.access.push({ at: now, by: actor.name, action: 'Withdraw' })
+    await r.save(sess())
+    await audit({ entity: 'WlaStatement', ref: wlaId, action: 'WLA statement withdrawn', detail: why, before: { status: before }, after: { status: 'Withdrawn' } })
+    await emitWorkflow({ module: 'WLA Statement', event: 'Close', refId: wlaId, frId: r.frId, vars: { Site_ID: r.siteId, ATM_ID: r.atmId, Franchise_Name: r.franchiseName, Current_Status: 'Withdrawn' } })
     return r.toObject()
   })
 }

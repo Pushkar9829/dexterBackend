@@ -175,6 +175,23 @@ async function wlaFlow() {
     const after = await get('crm', `/wla-statements/${w.wlaId}/access-log`)
     return `${w.wlaId}: ${after.views} views, ${after.downloads} downloads`
   })
+  await step('franchise withdraws a wrong upload (reason) and uploads the replacement (fr)', async () => {
+    const all = (await allPages('crm', `/wla-statements?atmId=${ATM}`)) as any[]
+    const done = all.find((w) => w.status === 'Replaced' && mentions(w.withdrawReason, 'DEMO'))
+    if (done) throw new Already(`${done.wlaId} withdrawn → replaced by ${done.replacedBy}`)
+    let w = all.find((x) => x.status === 'Withdrawn' && mentions(x.withdrawReason, 'DEMO'))
+    if (!w) {
+      const busy = new Set(all.filter((x) => ['Pending Verification', 'Accepted', 'Processed'].includes(x.status)).map((x) => x.period))
+      const period = ['2026-09', '2026-08', '2026-07', '2026-06', '2026-05', '2026-04'].find((p) => !busy.has(p))
+      if (!period) throw new Skip(`no free month for ${ATM}`)
+      const fileId = await upload('fr', `WLA statement ${ATM} ${period} wrong account.pdf`, { purpose: 'wla-statement' })
+      const up = await post('fr', '/wla-statements', { site: ATM, period, fileId, passwordProtected: false, readable: true, remarks: demo(`${period} statement uploaded from the app`) })
+      w = await post('fr', `/wla-statements/${up.wlaId}/withdraw`, { reason: demo('Uploaded the statement of the personal savings account by mistake') })
+    }
+    const fileId = await upload('fr', `WLA statement ${ATM} ${w.period} correct.pdf`, { purpose: 'wla-statement' })
+    const r = await post('fr', '/wla-statements', { site: ATM, period: w.period, fileId, passwordProtected: false, readable: true, replacingId: w.wlaId, remarks: demo(`Correct ${w.period} WLA statement after withdrawal`) })
+    return `${w.wlaId} Withdrawn → ${r.wlaId} v${r.version} ${r.status}`
+  })
 }
 
 /* ─────────────────────────── TDS letters ─────────────────────────── */

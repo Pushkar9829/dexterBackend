@@ -24,6 +24,10 @@ export type AlfDoc = SiteSnapshot & {
   recoveries: AlfRecovery[]
   status: AlfStatus
   channel: 'Franchise App' | 'Web – Authorized Entry'
+  /** Staff (CRM / Admin) raised this request for the franchise — mandatory reason, shown on the record. */
+  onBehalfReason?: string
+  onBehalfBy?: string
+  onBehalfByName?: string
   emailSubmittedAt?: Date
   emailRef?: string
   closedBy?: string
@@ -56,6 +60,9 @@ const AlfSchema = new Schema<AlfDoc>(
     recoveries: [{ _id: false, recoveryId: String, date: String, amountPaise: Number, mode: { type: String, enum: ['Recovery', 'Adjustment'] }, clRef: String, remarks: String, by: String, byName: String, at: Date }],
     status: { type: String, enum: ALF_STATUSES, default: 'Draft', index: true },
     channel: String,
+    onBehalfReason: String,
+    onBehalfBy: String,
+    onBehalfByName: String,
     emailSubmittedAt: Date,
     emailRef: String,
     closedBy: String,

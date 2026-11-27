@@ -46,29 +46,38 @@ async function doSubmit(r: InstanceType<typeof AlfRecord>) {
 }
 
 /** Request (Draft, optionally submitted at once). */
-export async function createAlf(input: AlfInput, opts: { submit?: boolean; franchiseId?: string; channel: AlfDoc['channel'] }) {
+export async function createAlf(input: AlfInput, opts: { submit?: boolean; franchiseId?: string; channel: AlfDoc['channel']; onBehalfReason?: string }) {
   return withTransaction(async () => {
     const actor = currentActor()
+    const onBehalf = opts.channel === 'Web – Authorized Entry'
+    if (onBehalf && !opts.onBehalfReason?.trim()) throw badRequest('Staff raising an ALF for a franchise must give the reason for raising on behalf.', { onBehalfReason: 'Required' }, 'ON_BEHALF_REASON_REQUIRED')
     const snap = await alfSite(input.atmId, opts.franchiseId)
     const alfId = await nextId(`ALF-${input.requestDate.slice(0, 4)}`, 4, 100)
     const r = new AlfRecord({
       ...snap, alfId, requestDate: input.requestDate, requestedAmountPaise: input.requestedAmountPaise, purpose: input.purpose, remarks: input.remarks ?? '',
       clRefs: [], recoveries: [], status: 'Draft', channel: opts.channel, trail: { createdBy: actor.userId, createdByName: actor.name, createdAt: new Date() },
-      statusLog: [{ at: new Date(), by: actor.name, status: 'Draft' }], taskRefs: [],
+      ...(onBehalf ? { onBehalfReason: opts.onBehalfReason!.trim(), onBehalfBy: actor.userId, onBehalfByName: actor.name } : {}),
+      statusLog: [{ at: new Date(), by: actor.name, status: 'Draft', note: onBehalf ? `Raised on behalf of ${snap.frId}: ${opts.onBehalfReason!.trim()}` : undefined }], taskRefs: [],
     })
     if (opts.submit) await doSubmit(r)
     await r.save(sess())
-    await audit({ entity: 'ALF', ref: alfId, action: opts.submit ? 'ALF requested & submitted' : 'ALF draft created', after: r.toObject() })
+    await audit({ entity: 'ALF', ref: alfId, action: `${opts.submit ? 'ALF requested & submitted' : 'ALF draft created'}${onBehalf ? ' (on behalf of franchise)' : ''}`, detail: onBehalf ? opts.onBehalfReason!.trim() : undefined, after: r.toObject() })
     return r.toObject()
   })
 }
 
-export async function updateAlf(id: string, input: Partial<AlfInput>, opts: { franchiseId?: string } = {}) {
+/** Staff may only edit / submit drafts that staff raised on behalf (never a franchise's own draft). */
+function assertStaffDraft(r: InstanceType<typeof AlfRecord>, opts: { staff?: boolean }) {
+  if (opts.staff && r.channel !== 'Web – Authorized Entry') throw forbidden('This draft was raised by the franchise — only the franchise can edit or submit it.', 'NOT_ON_BEHALF')
+}
+
+export async function updateAlf(id: string, input: Partial<AlfInput>, opts: { franchiseId?: string; staff?: boolean } = {}) {
   return withTransaction(async () => {
     const r = await load(id, opts.franchiseId)
+    assertStaffDraft(r, opts)
     if (r.status !== 'Draft') throw conflict(`${id} is ${r.status} and cannot be edited.`, 'NOT_EDITABLE')
     const before = r.toObject()
-    if (input.atmId && input.atmId.toUpperCase() !== r.atmId) Object.assign(r, await alfSite(input.atmId, opts.franchiseId))
+    if (input.atmId && input.atmId.toUpperCase() !== r.atmId) Object.assign(r, await alfSite(input.atmId, opts.franchiseId ?? (opts.staff ? r.frId : undefined)))
     for (const k of ['requestDate', 'requestedAmountPaise', 'purpose', 'remarks'] as const) if (input[k] !== undefined) (r as any)[k] = input[k]
     await r.save(sess())
     await audit({ entity: 'ALF', ref: id, action: 'ALF draft updated', before, after: r.toObject() })
@@ -76,9 +85,10 @@ export async function updateAlf(id: string, input: Partial<AlfInput>, opts: { fr
   })
 }
 
-export async function submitAlf(id: string, opts: { franchiseId?: string } = {}) {
+export async function submitAlf(id: string, opts: { franchiseId?: string; staff?: boolean } = {}) {
   return withTransaction(async () => {
     const r = await load(id, opts.franchiseId)
+    assertStaffDraft(r, opts)
     if (r.status !== 'Draft') throw conflict(`${id} is already ${r.status}.`, 'INVALID_STATE')
     await doSubmit(r)
     await r.save(sess())

@@ -5,6 +5,7 @@ import { nextSeq } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { istDayOf, zIstDateTime } from '../../lib/validate.js'
 import { audit } from '../audit/service.js'
 import { Employee } from '../employees/model.js'
 import { emitWorkflow } from '../workflow/service.js'
@@ -234,14 +235,20 @@ export async function cancelLeave(leaveId: string, reason: string) {
 }
 
 // ── attendance regularisation ────────────────────────────────────────────
-export async function requestRegularisation(employeeId: string, input: { date: string; punchIn: string; punchOut: string; requestedStatus?: 'Present' | 'Half Day'; reason: string }) {
+/**
+ * punchIn / punchOut: a Date, or an ISO string with any offset ("Z", "+05:30"), or an IST wall-clock "YYYY-MM-DDTHH:mm"
+ * (route-level zIstDateTime already normalises to UTC). Both must fall on the regularised IST day, out > in.
+ */
+export async function requestRegularisation(employeeId: string, input: { date: string; punchIn: string | Date; punchOut: string | Date; requestedStatus?: 'Present' | 'Half Day'; reason: string }) {
   return withTransaction(async () => {
     if (input.date >= todayIst()) throw badRequest('Regularisation is for past days only', undefined, 'NOT_PAST')
-    const pin = new Date(input.punchIn)
-    const pout = new Date(input.punchOut)
-    if (!(pout > pin)) throw badRequest('Punch out must be after punch in', undefined, 'INVALID_RANGE')
-    const istDay = (d: Date) => new Date(d.getTime() + IST_OFFSET).toISOString().slice(0, 10)
-    if (istDay(pin) !== input.date) throw badRequest('Punch in must be on the requested date (IST)', undefined, 'INVALID_RANGE')
+    const toDate = (v: string | Date) => (v instanceof Date ? v : zIstDateTime.safeParse(v).data)
+    const pin = toDate(input.punchIn)
+    const pout = toDate(input.punchOut)
+    if (!pin || !pout || Number.isNaN(pin.getTime()) || Number.isNaN(pout.getTime())) throw badRequest('Invalid punch time', undefined, 'INVALID_RANGE')
+    if (!(pout > pin)) throw badRequest('Punch out must be after punch in', { punchOut: 'Must be after punch in' }, 'INVALID_RANGE')
+    if (istDayOf(pin) !== input.date) throw badRequest('Punch in must be on the requested date (IST)', { punchIn: `Must be on ${input.date} (IST)` }, 'INVALID_RANGE')
+    if (istDayOf(pout) !== input.date) throw badRequest('Punch out must be on the same IST day as the regularised date', { punchOut: `Must be on ${input.date} (IST)` }, 'INVALID_RANGE')
     const e = await employee(employeeId)
     if (await HrmsRegularisation.exists({ employeeId, date: input.date, status: 'Pending' }).session(sess().session ?? null)) throw conflict('A regularisation for this day is already pending', 'PENDING_EXISTS')
     const att = await HrmsAttendance.findOne({ employeeId, date: input.date }, null, sess()).lean()

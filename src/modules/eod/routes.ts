@@ -77,7 +77,7 @@ export const eodRouter = Router()
 eodRouter.use(blockFranchisee)
 
 eodRouter.get('/meta', (_req, res) => {
-  res.json({ types: EOD_TYPES, stages: EOD_STAGES, categories: EOD_CATEGORIES, auditReasons: AUDIT_REASONS, counterSlipRule: svc.COUNTER_SLIP_RULE, ack: { version: ACK_VERSION, text: ACK_TEXT }, monthly: { formula: m.FORMULA_PENDING_NOTE, businessClose: m.BUSINESS_CLOSE_NOTE } })
+  res.json({ types: EOD_TYPES, stages: EOD_STAGES, categories: EOD_CATEGORIES, auditReasons: AUDIT_REASONS, counterSlipRule: svc.COUNTER_SLIP_RULE, ack: { version: ACK_VERSION, text: ACK_TEXT }, monthly: { formula: m.FORMULA_PENDING_NOTE, businessClose: m.BUSINESS_CLOSE_NOTE }, correctable: svc.EOD_CORRECTABLE.map((c) => ({ key: c.key, label: c.label, money: !!c.num })) })
 })
 eodRouter.get('/records', validate({ query: listQuery }), async (req, res) => {
   const q = req.valid.query
@@ -115,7 +115,7 @@ eodRouter.post('/records', validate({ body: requestBody.extend({ exceptionalReas
   if (!(await can(req.auth!.role, 'Create'))) throw forbidden('Your role cannot create records.', 'FORBIDDEN')
   res.status(201).json(await svc.createEodRequest({ ...b, ackLang: b.ack.lang }, 'Web (CRM exceptional)'))
 })
-const staffAct = (path: string, actions: ('Verify' | 'Approve')[], body: z.ZodTypeAny, fn: (id: string, b: any, req: Request) => Promise<unknown>) =>
+const staffAct = (path: string, actions: ('Verify' | 'Approve' | 'Control')[], body: z.ZodTypeAny, fn: (id: string, b: any, req: Request) => Promise<unknown>) =>
   eodRouter.post(`/records/:id/${path}`, validate({ params: idParam, body }), async (req, res) => {
     await assertOps(req, mod(await typeOf(req.valid.params.id)), ...actions)
     res.json(withMeta(await fn(req.valid.params.id, req.valid.body, req)))
@@ -127,6 +127,16 @@ staffAct('reject', ['Verify', 'Approve'], reason, (id, b) => svc.rejectEod(id, b
 staffAct('events', ['Verify'], eventBody, (id, b) => svc.addEvent(id, b))
 staffAct('acknowledge', ['Verify'], ackBody, (id, b) => svc.acknowledgeCash(id, { amountPaise: b.amountPaise, remarks: b.remarks, ackLang: b.ack.lang }))
 staffAct('approve', ['Approve'], remark, (id, b) => svc.approveEod(id, b.remark))
+/** Controlled correction of an approved / locked record — Admin / EOD Approve or Control holders; reason mandatory. */
+const correctBody = z.object({
+  changes: z.object({
+    category: z.enum(EOD_CATEGORIES).optional(), auditReason: z.enum(AUDIT_REASONS).optional(), auditReasonOther: z.string().trim().max(500).optional(),
+    declaredCashPaise: zPosPaise.optional(), slipNo: z.string().trim().min(1).max(60).optional(), slipDate: zDate.optional(), slipAmountPaise: zPosPaise.optional(),
+    cashAmountPaise: zPosPaise.optional(), cashRemarks: z.string().trim().max(500).optional(),
+  }).strict(),
+  reason: z.string().trim().min(3).max(500),
+}).strict()
+staffAct('correct', ['Approve', 'Control'], correctBody, (id, b) => svc.correctEod(id, b.changes, b.reason))
 eodRouter.post('/records/:id/events/:eventId/verify', validate({ params: idParam.extend({ eventId: z.string().max(60) }) }), async (req, res) => {
   await assertOps(req, mod(await typeOf(req.valid.params.id)), 'Verify')
   res.json(withMeta(await svc.verifyEvent(req.valid.params.id, req.valid.params.eventId)))

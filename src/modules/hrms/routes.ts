@@ -2,7 +2,7 @@ import { Router, type Request } from 'express'
 import { z } from 'zod'
 import { badRequest, forbidden, notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
-import { validate, zIsoDate } from '../../lib/validate.js'
+import { validate, zIsoDate, zIstDateTime } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { canIn } from '../rbac/service.js'
 import { sendCsv } from '../projects/common.js'
@@ -125,7 +125,7 @@ hrmsRouter.post('/leaves/:leaveId/cancel', requireRight('HRMS', 'Create'), valid
 hrmsRouter.get('/attendance/regularisations', requireRight('HRMS', 'View'), validate({ query: reqQ }), async (req, res) => {
   res.json(await paginate(leave.HrmsRegularisation, await requestFilter(req), req.valid.query, { defaultSort: '-createdAt' }))
 })
-hrmsRouter.post('/attendance/regularisations', requireRight('HRMS', 'Create'), validate({ body: z.object({ date: zIsoDate, punchIn: z.string().datetime(), punchOut: z.string().datetime(), requestedStatus: z.enum(['Present', 'Half Day']).optional(), reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
+hrmsRouter.post('/attendance/regularisations', requireRight('HRMS', 'Create'), validate({ body: z.object({ date: zIsoDate, punchIn: zIstDateTime, punchOut: zIstDateTime, requestedStatus: z.enum(['Present', 'Half Day']).optional(), reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
   const b = req.valid.body
   res.status(201).json(await leave.requestRegularisation(self(req), { ...b, date: b.date.slice(0, 10) }))
 })

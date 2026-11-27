@@ -246,3 +246,13 @@ Stages: 0 Transfer Request → 1 NOC Submission → 2 New Parent Acceptance → 
 - History entries of the Operations records (`hist`) may carry a structured `diff: [{field, from, to}]` (FTD edits, chargeback re-verification, complaint edits).
 
 See also: docs/api/finance.md (payout line hold, resolution reopen, plan re-activation, BM site edits, drafts, `/my/finance`), docs/api/business.md (onboarding → network, HRMS leave / regularisation), docs/api/operations-a.md / operations-b.md (operations gaps).
+
+## Small items (2026-11)
+
+| Method | Path | Who | Notes (details in docs/api/*.md) |
+|---|---|---|---|
+| POST | `/eod/records/:id/correct` | ops `Approve` / `Control` on Routine / Cash Audit EOD (Admin, SA) | Controlled correction of an approved (locked) EOD: `{changes, reason}` → re-validated, `version` +1, `versions[]` snapshot, `corrections[]`, ledger amount follow-up, workflow `Approve`, audit. Creator / submitter cannot correct (`MAKER_CHECKER`). operations-a.md §4 |
+| POST | `/wla-statements/:id/withdraw` | uploader (franchise for its own franchise / staff who uploaded on behalf) | `{reason}` while not processed → `Withdrawn`; audited, access-logged (`Withdraw`), task closed; replace via `replacingId` or a fresh upload. operations-b.md |
+| POST | `/broadcasts/:id/decision` | right(Broadcast, Approve) | `Approve` now stores status `Approved` + `approvedBy/At` before → `Published` (instant) / `Scheduled`; history shows both. business.md |
+| POST | `/hrms/attendance/regularisations` | right(HRMS, Create) | `punchIn` / `punchOut`: ISO with any offset or IST local `YYYY-MM-DDTHH:mm`; same IST day, out > in. business.md |
+| POST | `/alf/records` | ops ALF `Request` / `Verify` / `Approve` (CRM, Admin, SA) | Staff raise on behalf of a franchise with mandatory `onBehalfReason` (+ optional `frId`); raiser cannot verify. operations-a.md §3 |

@@ -32,6 +32,10 @@ export type BroadcastDoc = {
   reviewedByUserId?: string
   reviewedAt?: Date
   reviewerRemarks?: string
+  /** Set when the approver approves (status 'Approved' is stored before publish / schedule). */
+  approvedBy?: string
+  approvedByUserId?: string
+  approvedAt?: Date
   publishedAt?: Date
   history: { at: Date; by: string; action: string; detail?: string }[]
   createdAt: Date
@@ -63,6 +67,9 @@ const BroadcastSchema = new Schema<BroadcastDoc>(
     reviewedByUserId: String,
     reviewedAt: Date,
     reviewerRemarks: String,
+    approvedBy: String,
+    approvedByUserId: String,
+    approvedAt: Date,
     publishedAt: Date,
     history: [{ _id: false, at: Date, by: String, action: String, detail: String }],
   },

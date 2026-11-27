@@ -7,7 +7,7 @@ import { StoredFile } from '../files/model.js'
 import { ocrForFile } from '../opsintel/ocr.js'
 import { assertVisible, frScope, isFranchisee, opsGuard, sendCsv } from '../opsintel/shared.js'
 import { WLA_STATUSES, WlaStatement } from './model.js'
-import { logWlaAccess, processWla, reviewWla, uploadWla } from './service.js'
+import { logWlaAccess, processWla, reviewWla, uploadWla, withdrawWla } from './service.js'
 import { notFound } from '../../lib/errors.js'
 
 export const wlaRouter = Router()
@@ -85,4 +85,9 @@ wlaRouter.post('/:wlaId/review', VERIFY, validate({ body: reviewBody }), async (
 
 wlaRouter.post('/:wlaId/process', PROCESS, validate({ body: z.object({ note: z.string().trim().min(3).max(500) }) }), async (req, res) => {
   res.json(await processWla(String(req.params.wlaId), req.valid.body.note))
+})
+
+/** Uploader withdraws a not-yet-processed statement (reason mandatory). */
+wlaRouter.post('/:wlaId/withdraw', UPLOAD, validate({ body: z.object({ reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
+  res.json(await withdrawWla(String(req.params.wlaId), req.valid.body.reason, req))
 })

@@ -7,10 +7,11 @@ import { nextId, nextSeq } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { plain } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
 import { assertNotOwnRecord, emitWorkflow, getConfig, type RecordVars } from '../workflow/service.js'
 import { docRefs, findSite, franchiseNameOf, fundingOf, makeAck, todayIst, type AckLang } from '../cbr/shared.js'
-import { EodHistory, EodRecord, ledgerOf, type EodFunding, type EodRecordDoc, type EodType } from './model.js'
+import { AUDIT_REASONS, EOD_CATEGORIES, EodHistory, EodRecord, ledgerOf, type EodFunding, type EodRecordDoc, type EodType } from './model.js'
 
 /**
  * §5.3 points 3–4 — "the counter slip must show ₹40,000". Interpretation pending confirmation with Operations, so the
@@ -356,6 +357,117 @@ export async function approveEod(id: string, remark?: string) {
     await emitWorkflow({ module: 'EOD', event: 'Approve', refId: id, frId: r.frId, vars: vars(r, { Current_Status: 'Approved' }) })
     await r.save(sess())
     await audit({ entity: 'EOD', ref: id, action: 'EOD approved & locked', detail: remark })
+    return r.toObject()
+  })
+}
+
+// ── Controlled correction of an approved / locked EOD (mirrors CBR engine.correct) ──
+export type EodCorrectableKey = 'category' | 'auditReason' | 'auditReasonOther' | 'declaredCashPaise' | 'slipNo' | 'slipDate' | 'slipAmountPaise' | 'cashAmountPaise' | 'cashRemarks'
+type Corr = { key: EodCorrectableKey; label: string; num?: boolean; get: (r: EodRecordDoc) => unknown; set: (r: EodRecordDoc, v: any) => void }
+export const EOD_CORRECTABLE: Corr[] = [
+  { key: 'category', label: 'EOD category', get: (r) => r.category, set: (r, v) => void (r.category = v || undefined) },
+  { key: 'auditReason', label: 'Cash audit reason', get: (r) => r.auditReason, set: (r, v) => void (r.auditReason = v || undefined) },
+  { key: 'auditReasonOther', label: 'Audit reason (other)', get: (r) => r.auditReasonOther, set: (r, v) => void (r.auditReasonOther = v || undefined) },
+  { key: 'declaredCashPaise', label: 'Declared cash', num: true, get: (r) => r.declaredCashPaise, set: (r, v) => void (r.declaredCashPaise = v) },
+  { key: 'slipNo', label: 'Counter slip no.', get: (r) => r.counterSlip.slipNo, set: (r, v) => void (r.counterSlip.slipNo = v) },
+  { key: 'slipDate', label: 'Counter slip date', get: (r) => r.counterSlip.slipDate, set: (r, v) => void (r.counterSlip.slipDate = v) },
+  { key: 'slipAmountPaise', label: 'Counter slip amount', num: true, get: (r) => r.counterSlip.amountPaise, set: (r, v) => void (r.counterSlip.amountPaise = v) },
+  { key: 'cashAmountPaise', label: 'Acknowledged cash amount', num: true, get: (r) => r.cash?.amountPaise, set: (r, v) => void (r.cash && (r.cash.amountPaise = v)) },
+  { key: 'cashRemarks', label: 'Cash acknowledgement remarks', get: (r) => r.cash?.remarks, set: (r, v) => void (r.cash && (r.cash.remarks = v || undefined)) },
+]
+export const EOD_CORRECTABLE_KEYS = EOD_CORRECTABLE.map((c) => c.key) as [EodCorrectableKey, ...EodCorrectableKey[]]
+const EOD_SNAP_KEYS = ['category', 'auditReason', 'auditReasonOther', 'declaredCashPaise', 'counterSlip', 'rule', 'cash', 'historyRef', 'stage', 'status'] as const
+const eodSnapshot = (r: EodRecordDoc) => {
+  const o = plain(Object.fromEntries(EOD_SNAP_KEYS.map((k) => [k, (r as any)[k]]))) as Record<string, any>
+  if (o.cash) delete o.cash.ack // the acknowledgement itself is immutable — keep snapshots small
+  return o
+}
+
+/**
+ * Admin (or a role holding EOD Approve / Control) corrects fields of an APPROVED (locked) EOD with a mandatory reason:
+ * re-runs the request validations on the corrected record, bumps the version, stores a snapshot in version history,
+ * records corrections[], keeps the ledger entry in step when the acknowledged amount changes, emits a workflow event
+ * and audits. No approval step (same as CBR controlled correction); maker-checker: whoever created / submitted the
+ * request cannot correct it.
+ */
+export async function correctEod(id: string, changes: Partial<Record<EodCorrectableKey, string | number>>, reason: string) {
+  return withTransaction(async () => {
+    const actor = currentActor()
+    const r = await load(id)
+    if (r.stage !== 'Approved' || r.status !== 'Locked') throw conflict('Controlled correction applies to approved (locked) EOD records only.', 'NOT_LOCKED')
+    assertNotOwnRecord(r.trail, 'an EOD request')
+    const why = reason.trim()
+    if (why.length < 3) throw badRequest('A reason is mandatory for a controlled correction', { reason: 'Required' }, 'REASON_REQUIRED')
+    const keys = Object.keys(changes).filter((k) => changes[k as EodCorrectableKey] !== undefined) as EodCorrectableKey[]
+    if (!keys.length) throw badRequest('Specify at least one field to correct', undefined, 'NO_CHANGE')
+    const before = eodSnapshot(r.toObject())
+    const doc = r as unknown as EodRecordDoc
+    const diffs: { key: EodCorrectableKey; label: string; oldValue: string; newValue: string }[] = []
+    const errors: Record<string, string> = {}
+    for (const key of keys) {
+      const def = EOD_CORRECTABLE.find((c) => c.key === key)
+      if (!def) {
+        errors[key] = 'This field cannot be corrected'
+        continue
+      }
+      let next: string | number = changes[key]!
+      if (def.num) {
+        if (typeof next !== 'number' || !Number.isInteger(next) || next <= 0) {
+          errors[key] = 'Enter a valid positive amount in paise'
+          continue
+        }
+      } else next = String(next).trim()
+      if ((key === 'cashAmountPaise' || key === 'cashRemarks') && !doc.cash) {
+        errors[key] = 'This record has no cash acknowledgement'
+        continue
+      }
+      const oldValue = String(def.get(doc) ?? '')
+      if (String(next) === oldValue) continue
+      def.set(doc, next)
+      diffs.push({ key, label: def.label, oldValue, newValue: String(next) })
+    }
+    if (Object.keys(errors).length) throw badRequest('Correction is invalid', errors, 'EOD_VALIDATION')
+    if (!diffs.length) throw badRequest('New values are the same as the current values.', undefined, 'NO_CHANGE')
+    // re-run the request validations on the corrected record
+    if (doc.category && !(EOD_CATEGORIES as readonly string[]).includes(doc.category)) errors.category = 'Unknown EOD category'
+    if (categoryRequired({ machineType: doc.machineType, siteType: doc.siteType }) && !doc.category) errors.category = 'EOD category is mandatory for CRM + Full Funding sites'
+    if (doc.type === 'Cash Audit' && !doc.auditReason) errors.auditReason = 'Select why the cash audit is being done'
+    if (doc.auditReason && !(AUDIT_REASONS as readonly string[]).includes(doc.auditReason)) errors.auditReason = 'Unknown audit reason'
+    if (doc.type === 'Cash Audit' && doc.auditReason?.startsWith('Other') && !doc.auditReasonOther?.trim()) errors.auditReasonOther = 'Describe the requirement / dispute'
+    if (doc.type !== 'Cash Audit' && (doc.auditReason || doc.auditReasonOther)) errors.auditReason = 'Audit reason applies to Cash Audit EODs only'
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(doc.counterSlip.slipDate)) errors.slipDate = 'Expected YYYY-MM-DD'
+    else if (doc.counterSlip.slipDate > todayIst()) errors.slipDate = 'Counter slip date cannot be in the future'
+    if (!doc.counterSlip.slipNo) errors.slipNo = 'Counter slip number is mandatory'
+    const rule = checkCounterSlip(doc.counterSlip.amountPaise)
+    if (!rule.passed) errors.slipAmountPaise = rule.message
+    if (Object.keys(errors).length) throw badRequest('Corrected record fails validation', errors, 'EOD_VALIDATION')
+    if (diffs.some((d) => d.key === 'slipAmountPaise')) r.rule = { ...r.toObject().rule, ...rule, checkedAt: new Date() }
+    const now = new Date()
+    // first correction: keep the approved original as v1 in the history
+    if (!r.versions.length) r.versions.push({ version: r.version || 1, at: r.trail.approvedAt ?? now, by: r.trail.approvedBy ?? '', byName: r.trail.approvedByName ?? '', reason: 'Approved (original)', snapshot: before })
+    r.version = (r.version || 1) + 1
+    for (const d of diffs) {
+      r.corrections.push({ version: r.version, at: now, by: actor.userId, byName: actor.name, field: d.key, label: d.label, oldValue: d.oldValue, newValue: d.newValue, reason: why })
+      r.modifications.push({ at: now, by: actor.name, field: d.label, oldValue: d.oldValue, newValue: d.newValue, reason: `Controlled correction v${r.version}: ${why}` })
+    }
+    r.markModified('counterSlip')
+    r.markModified('cash')
+    const summary = diffs.map((d) => `${d.label} ${d.oldValue || '—'} → ${d.newValue || '—'}`).join('; ')
+    r.versions.push({ version: r.version, at: now, by: actor.userId, byName: actor.name, reason: `Controlled correction: ${why}`, snapshot: eodSnapshot(r.toObject()) })
+    line(r, `Controlled correction v${r.version}: ${summary} (${why})`)
+    // keep the CBR / Cash Loading ledger entry in step with a corrected acknowledged amount
+    const amt = diffs.find((d) => d.key === 'cashAmountPaise')
+    if (amt && r.historyRef?.entryId) {
+      const h = await EodHistory.findOne({ entryId: r.historyRef.entryId }, null, sess())
+      if (h) {
+        h.amountPaise = Number(amt.newValue)
+        h.text = `${h.text} · corrected v${r.version}: ${inr(Number(amt.oldValue))} → ${inr(Number(amt.newValue))}`
+        await h.save(sess())
+      }
+    }
+    await r.save(sess())
+    await emitWorkflow({ module: 'EOD', event: 'Approve', refId: id, frId: r.frId, vars: vars(r, { Current_Status: `Locked (corrected v${r.version})`, Pending_Action: `Controlled correction: ${summary}` }) })
+    await audit({ entity: 'EOD', ref: id, action: 'EOD controlled correction', detail: `v${r.version}: ${summary} · ${why}`, before, after: eodSnapshot(r.toObject()) })
     return r.toObject()
   })
 }

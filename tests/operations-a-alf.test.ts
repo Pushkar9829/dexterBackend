@@ -23,8 +23,9 @@ describe('ALF (Additional Loading Fund)', () => {
     expect(r.status).toBe(201)
     id = r.body.alfId
     expect(r.body).toMatchObject({ status: 'Submitted', frId: FR, channel: 'Franchise App' })
-    // staff cannot raise ALF by default (§17: Request is Franchise only)
-    expect((await api().post(`${P}/alf/records`).set(auth(t.crm)).send({ atmId: s.sf, requestDate: daysAgo(3), requestedAmountPaise: 1_000_000, purpose: 'Other' })).status).toBe(403)
+    // staff may raise on behalf (CRM / Admin) only with a reason; roles without ALF Request/Verify/Approve cannot
+    expect((await api().post(`${P}/alf/records`).set(auth(t.crm)).send({ atmId: s.sf, requestDate: daysAgo(3), requestedAmountPaise: 1_000_000, purpose: 'Other' })).body.error.code).toBe('ON_BEHALF_REASON_REQUIRED')
+    expect((await api().post(`${P}/alf/records`).set(auth(t.ops)).send({ atmId: s.sf, requestDate: daysAgo(3), requestedAmountPaise: 1_000_000, purpose: 'Other', onBehalfReason: 'Franchise app down' })).status).toBe(403)
   })
 
   it('verify (CRM) → submit for email (once) → Admin approval with disbursement', async () => {
@@ -80,7 +81,7 @@ describe('ALF (Additional Loading Fund)', () => {
     // grant the CRM user the Request right, raise a request, then try to verify it
     const o = await api().post(`${P}/ops-permissions/overrides`).set(auth(t.admin)).send({ employeeId: 'EMP-010', module: 'ALF', action: 'Request', effect: 'Grant', reason: 'Raise on behalf' })
     expect(o.status).toBe(201)
-    const r = await api().post(`${P}/alf/records`).set(auth(t.crm)).send({ atmId: s.otherSf, requestDate: daysAgo(1), requestedAmountPaise: 5_000_000, purpose: 'Other', submit: true })
+    const r = await api().post(`${P}/alf/records`).set(auth(t.crm)).send({ atmId: s.otherSf, requestDate: daysAgo(1), requestedAmountPaise: 5_000_000, purpose: 'Other', submit: true, onBehalfReason: 'Franchise app unavailable' })
     expect(r.status).toBe(201)
     const v = await api().post(`${P}/alf/records/${r.body.alfId}/verify`).set(auth(t.crm)).send({})
     expect(v.body.error.code).toBe('MAKER_CHECKER')

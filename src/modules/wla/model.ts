@@ -1,7 +1,9 @@
 import mongoose, { Schema } from 'mongoose'
 import { HistSchema, type Hist } from '../opsintel/shared.js'
 
-export const WLA_STATUSES = ['Pending Verification', 'Accepted', 'Returned', 'Rejected', 'Replaced', 'Processed'] as const
+export const WLA_STATUSES = ['Pending Verification', 'Accepted', 'Returned', 'Rejected', 'Replaced', 'Processed', 'Withdrawn'] as const
+/** Statuses from which the uploader may still withdraw (anything not yet processed / closed). */
+export const WLA_WITHDRAWABLE: WlaStatus[] = ['Pending Verification', 'Returned', 'Accepted']
 export type WlaStatus = (typeof WLA_STATUSES)[number]
 export type WlaCheck = { key: string; label: string; ok: boolean; note?: string }
 export type WlaReview = { readable: boolean; accountVisible: boolean; periodVisible: boolean; chequeVisible: boolean; documentCorrect: boolean }
@@ -44,8 +46,12 @@ export type WlaStatementDoc = {
   processedByName?: string
   processedAt?: Date
   processNote?: string
+  withdrawnBy?: string
+  withdrawnByName?: string
+  withdrawnAt?: Date
+  withdrawReason?: string
   history: Hist[]
-  access: { at: Date; by: string; action: 'View' | 'Download' }[]
+  access: { at: Date; by: string; action: 'View' | 'Download' | 'Withdraw' }[]
 }
 
 const WlaSchema = new Schema<WlaStatementDoc>(
@@ -84,6 +90,10 @@ const WlaSchema = new Schema<WlaStatementDoc>(
     processedByName: String,
     processedAt: Date,
     processNote: String,
+    withdrawnBy: String,
+    withdrawnByName: String,
+    withdrawnAt: Date,
+    withdrawReason: String,
     history: [HistSchema],
     access: [{ _id: false, at: Date, by: String, action: String }],
   },

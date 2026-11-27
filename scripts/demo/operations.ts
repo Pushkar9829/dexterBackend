@@ -335,6 +335,23 @@ async function alfFlow() {
     return clIds.join(', ') || '(none)'
   }, { soft: true })
   for (const sc of ALF_SCENARIOS) await step(`ALF [${sc.key}] → ${sc.target}`, () => alfScenario(sc, clIds), { soft: true })
+  await step('CRM raises an ALF on behalf of the franchise (reason) → Submitted; CRM cannot verify it (crm)', async () => {
+    const key = 'alf-on-behalf'
+    const all = (await allPages('crm', '/alf/records')) as any[]
+    const hit = all.find((x) => hasKey(x.onBehalfReason, key))
+    if (hit) throw new Already(`${hit.alfId} ${hit.status} — on behalf by ${hit.onBehalfByName}`)
+    const site = await frSfCrm()
+    const r = expectStatus(
+      await as('crm', 'POST', '/alf/records', {
+        atmId: site.atmId, requestDate: daysAgo(1), requestedAmountPaise: 15_000_000, purpose: 'Bank holiday buffer', remarks: K(key, 'Weekend + bank holiday — cassette top-up'),
+        frId: site.frId, onBehalfReason: K(key, 'Franchise app could not sync at the site; owner requested the ALF over phone'), submit: true,
+      }),
+      201,
+    )
+    const v = await as('crm', 'POST', `/alf/records/${r.alfId}/verify`, {})
+    check(v.status === 403 && v.body?.error?.code === 'MAKER_CHECKER', `raiser verify should be refused, got ${v.status}`)
+    return `${r.alfId} ${r.status} (${r.channel}) — maker-checker blocks CRM verify`
+  }, { soft: true })
 }
 
 /* ═══════════════════════════ EOD (Routine / Cash Audit) ═══════════════════════════ */
@@ -464,6 +481,19 @@ async function eodFlow() {
     r = expectStatus(await as('ops', 'POST', `/eod/records/${r.eodId}/verify`, { remark: K(key, 'web entry checked against the counter slip — docket issued') }), 200)
     eq(r.stage, 'Docket Generated', 'stage')
     return `${r.eodId} ${r.atmId} (${r.frId}) ${r.eodDate} ${r.stage} ${r.docket?.no}`
+  }, { soft: true })
+  await step('Admin controlled correction of an approved (locked) EOD → v2 (admin)', async () => {
+    const key = 'eod-correct'
+    const approved = (await allPages('admin', '/eod/records?stage=Approved')) as any[]
+    const done = approved.find((x) => (x.corrections ?? []).some((c: any) => hasKey(c.reason, key)))
+    if (done) throw new Already(`${done.eodId} v${done.version} (${done.corrections.length} correction(s))`)
+    const adminId = (await me('admin')).userId
+    const r = approved.find((x) => hasKey(x.counterSlip?.slipNo, 'eod-oct') || String(x.counterSlip?.slipNo ?? '').startsWith(slipNo('eod-oct'))) ?? approved.find((x) => x.trail?.createdBy !== adminId && x.trail?.submittedBy !== adminId)
+    if (!r) throw new Skip('no approved EOD record to correct')
+    const changes = r.cash ? { cashRemarks: K(key, 'cash count re-confirmed against the CRA hand-over sheet') } : { slipNo: `${r.counterSlip.slipNo}-C` }
+    const out = expectStatus(await as('admin', 'POST', `/eod/records/${r.eodId}/correct`, { changes, reason: K(key, 'remarks missed at acknowledgement — corrected after Operations review') }), 200)
+    eq(out.status, 'Locked', 'status')
+    return `${out.eodId} v${out.version}: ${out.corrections.map((c: any) => c.label).join(', ')}`
   }, { soft: true })
 }
 

@@ -132,7 +132,7 @@ Approving an application (`POST /onboarding/applications/:id/decision {decision:
 **Leave** — types `Casual Leave` (12/FY), `Sick Leave` (12), `Earned Leave` (15), `Leave Without Pay` (unlimited); FY = April–March; days exclude Sundays; `halfDay` = 0.5 (single date).
 `GET /hrms/leaves` (own unless HRMS Approve; `status`, `type`, `fy`, `employeeId`, `mine`) · `GET /hrms/leaves/balance?employeeId&fy` (entitled / used / pending / available per type; others' balance needs HRMS Approve or Edit) · `GET /hrms/leaves/:leaveId` · `POST /hrms/leaves {type, from, to, halfDay?, reason}` (HRMS Create; own employee record; `INVALID_RANGE`, `LEAVE_OVERLAP`, `INSUFFICIENT_BALANCE`; workflow Submit) · `POST /hrms/leaves/:id/decision {decision, remark?}` (HRMS Approve; never own — `MAKER_CHECKER`; reject needs a remark; approval marks the dates On Leave / Half Day in attendance, refused when the employee punched in that day) · `POST /hrms/leaves/:id/cancel {reason}` (applicant only; pending, or approved and not yet started — the attendance rows it created are removed).
 
-**Attendance regularisation** — `GET /hrms/attendance/regularisations` · `POST /hrms/attendance/regularisations {date (past), punchIn, punchOut (ISO), requestedStatus?, reason}` (one pending per day; not on a leave day) · `POST …/:regId/decision {decision, remark?}` (HRMS Approve, not own; approval writes punch in / out, work minutes and status into the attendance row with history "Regularised") · `POST …/:regId/cancel` (requester, pending only).
+**Attendance regularisation** — `GET /hrms/attendance/regularisations` · `POST /hrms/attendance/regularisations {date (past), punchIn, punchOut, requestedStatus?, reason}` — `punchIn` / `punchOut` as ISO with any offset (`2026-10-28T09:30:00+05:30`, `…Z`) **or** IST wall-clock `YYYY-MM-DDTHH:mm[:ss]` (interpreted as Asia/Kolkata); normalised to UTC. Out must be after in and both must fall on the regularised IST day (`400 INVALID_RANGE`); unparseable → `400 VALIDATION_ERROR`. (one pending per day; not on a leave day) · `POST …/:regId/decision {decision, remark?}` (HRMS Approve, not own; approval writes punch in / out, work minutes and status into the attendance row with history "Regularised") · `POST …/:regId/cancel` (requester, pending only).
 
 
 | Method | Path | Right | Notes |
@@ -173,7 +173,11 @@ Dependencies (`blockedBy`) block start/close and are cleared automatically when 
 
 ## Broadcast (`/broadcasts`, staff) — `right(Broadcast, …)`
 
-`Draft | Pending Approval → Approved → Scheduled | Published`, `Changes Requested`, `Rejected`. Audience
+`Draft | Pending Approval → Approved → Scheduled | Published`, `Changes Requested`, `Rejected`. Approval stores status
+`Approved` with `approvedBy / approvedByUserId / approvedAt` first; in the same action an instant broadcast moves on to `Published` and a future
+scheduled one to `Scheduled` — `history[]` shows each step (`Approved` then `Published` / `Scheduled`) and the audit `after` carries
+`approvedStatus: Approved`. `publishDue()` also publishes any broadcast still at `Approved` that is due (or has no schedule). List `counts`
+include `Approved`. Audience
 `{allStaff, allFranchisees, roles[], departments[], franchiseIds[], states[]}` is resolved to active users; publishing writes one
 delivery row per recipient, in-app notifications, **push via the push provider** (topics `user:<userId>`) and email for the Email channel.
 

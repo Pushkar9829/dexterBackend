@@ -128,12 +128,23 @@ export async function decideBroadcast(id: string, decision: 'Approve' | 'Reject'
       b.status = 'Changes Requested'
       b.history.push(hist('Changes requested', remarks))
     } else {
-      b.history.push(hist('Approved', remarks))
-      if (b.publishType === 'Scheduled' && b.scheduledFor && b.scheduledFor.getTime() > Date.now()) b.status = 'Scheduled'
-      else await publish(b)
+      // Approved is a real, stored status (approvedBy / At) — then the same action moves it on:
+      // instant → Published; scheduled → Scheduled until due. history shows every transition.
+      b.status = 'Approved'
+      b.approvedBy = a.name
+      b.approvedByUserId = a.userId
+      b.approvedAt = b.reviewedAt
+      b.history.push(hist('Approved', remarks ? `Pending Approval → Approved · ${remarks}` : 'Pending Approval → Approved'))
+      if (b.publishType === 'Scheduled' && b.scheduledFor && b.scheduledFor.getTime() > Date.now()) {
+        b.status = 'Scheduled'
+        b.history.push(hist('Scheduled', `Approved → Scheduled for ${b.scheduledFor.toISOString()}`))
+      } else await publish(b)
     }
     await b.save(sess())
-    await audit({ entity: 'Broadcast', ref: id, action: `Broadcast ${decision.toLowerCase()}`, detail: remarks, before: { status: before }, after: { status: b.status } })
+    await audit({
+      entity: 'Broadcast', ref: id, action: `Broadcast ${decision === 'Approve' ? 'approved' : decision.toLowerCase()}`, detail: remarks, before: { status: before },
+      after: decision === 'Approve' ? { status: b.status, approvedStatus: 'Approved', approvedBy: b.approvedBy, approvedAt: b.approvedAt } : { status: b.status },
+    })
     const author = await User.findOne({ userId: b.createdBy }, { email: 1 }, sess()).lean()
     await notifyRecipients({ module: 'Broadcast', refId: id, text: `Your broadcast "${b.title}" is ${b.status}${remarks ? `: ${remarks}` : ''}`, recipients: [{ userId: b.createdBy, email: author?.email }] })
     return b.toObject()
@@ -142,12 +153,13 @@ export async function decideBroadcast(id: string, decision: 'Approve' | 'Reject'
 
 /** Publish every Scheduled broadcast whose time has come (run by a job / admin trigger). */
 export async function publishDue(now = new Date()) {
-  const due = await Broadcast.find({ status: 'Scheduled', scheduledFor: { $lte: now } }, { broadcastId: 1 }).lean()
+  // Scheduled ones whose time has come, plus any approved-but-unpublished broadcast that is due (or has no schedule).
+  const due = await Broadcast.find({ $or: [{ status: 'Scheduled', scheduledFor: { $lte: now } }, { status: 'Approved', $or: [{ scheduledFor: { $exists: false } }, { scheduledFor: null }, { scheduledFor: { $lte: now } }] }] }, { broadcastId: 1 }).lean()
   let published = 0
   for (const d of due)
     await withTransaction(async () => {
       const b = await load(d.broadcastId)
-      if (b.status !== 'Scheduled') return
+      if (b.status !== 'Scheduled' && b.status !== 'Approved') return
       await publish(b)
       await b.save(sess())
       await audit({ entity: 'Broadcast', ref: b.broadcastId, action: 'Scheduled broadcast published', actor: { userId: 'SYSTEM', name: 'System', role: 'System' } })

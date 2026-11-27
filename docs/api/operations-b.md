@@ -41,8 +41,9 @@ Franchise upload (mobile) or CRM on behalf → checks (readable, completed month
 | POST | `/` `{ site, period YYYY-MM, fileId, readable, passwordProtected?, remarks?, replacingId? }` | Franchise (own sites) / CRM |
 | POST | `/:id/review` `{ decision: Accepted|Returned|Rejected, review{5 checks}, reason? }` | CRM (not the uploader). Accept needs all checks |
 | POST | `/:id/process` `{ note }` | Finance (not uploader / verifier) → `Processed` (locked) |
+| POST | `/:id/withdraw` `{ reason }` | Upload / Verify holders who are the uploader: a franchise user for its own franchise's statements, staff only for the ones they uploaded on behalf (`403 NOT_UPLOADER`). Allowed while `Pending Verification`, `Returned` or `Accepted` (not yet processed; else `409 INVALID_STATE`) → `Withdrawn` with `withdrawnBy / withdrawnByName / withdrawnAt / withdrawReason`; history line, `access[]` entry `Withdraw`, audit `WLA statement withdrawn`, workflow `Close` (open CRM / Finance task closed) |
 
-Statuses: Pending Verification → Accepted → Processed; Returned (replace with `replacingId` → old one `Replaced`, new `version`); Rejected.
+Statuses: Pending Verification → Accepted → Processed; Returned (replace with `replacingId` → old one `Replaced`, new `version`); Rejected; Withdrawn (by the uploader before processing — replace it with `replacingId`, or upload the same site / month afresh: a withdrawn statement never counts as a duplicate).
 
 ## TDS letters — `/tds-letters`
 | Method | Path | Who |

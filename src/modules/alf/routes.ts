@@ -11,6 +11,10 @@ import * as svc from './service.js'
 const idParam = z.object({ id: z.string().min(3).max(40) })
 const createBody = z.object({ atmId: z.string().trim().min(1).max(40), requestDate: zDate, requestedAmountPaise: zPosPaise, purpose: z.enum(ALF_PURPOSES), remarks: z.string().trim().max(1000).optional(), submit: z.boolean().optional() }).strict()
 const updateBody = createBody.omit({ submit: true }).partial().strict()
+/** Staff raising on behalf of a franchise: optional frId (site must belong to it) + mandatory reason (checked in the service). */
+const staffCreateBody = createBody.extend({ frId: z.string().trim().min(1).max(40).optional(), onBehalfReason: z.string().trim().min(3).max(500).optional() }).strict()
+/** Who may raise on behalf: Request (override) holders, CRM (Verify) and Admin (Approve); Super Admin always. */
+const RAISE = requireOps('ALF', 'Request', 'Verify', 'Approve')
 const listQuery = paginationQuery.extend({ status: z.enum(ALF_STATUSES).optional(), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
 const reason = z.object({ reason: z.string().trim().min(3).max(500) })
 const ownScope = (req: Request) => ({ frId: req.auth!.franchiseId ?? '__none__' })
@@ -23,12 +27,12 @@ alfRouter.get('/records', requireOps('ALF', 'View'), validate({ query: listQuery
 alfRouter.get('/kpis', requireOps('ALF', 'View'), validate({ query: listQuery.partial() }), async (req, res) => res.json(await svc.alfKpis(req.valid.query, {})))
 alfRouter.get('/outstanding', requireOps('ALF', 'View'), validate({ query: listQuery.partial() }), async (req, res) => res.json(await svc.alfOutstanding(req.valid.query, {})))
 alfRouter.get('/records/:id', requireOps('ALF', 'View'), validate({ params: idParam }), async (req, res) => res.json(await svc.getAlf(req.valid.params.id, {})))
-alfRouter.post('/records', requireOps('ALF', 'Request'), validate({ body: createBody }), async (req, res) => {
-  const { submit, ...input } = req.valid.body
-  res.status(201).json(await svc.createAlf(input, { submit, channel: 'Web – Authorized Entry' }))
+alfRouter.post('/records', RAISE, validate({ body: staffCreateBody }), async (req, res) => {
+  const { submit, frId, onBehalfReason, ...input } = req.valid.body
+  res.status(201).json(await svc.createAlf(input, { submit, channel: 'Web – Authorized Entry', franchiseId: frId, onBehalfReason }))
 })
-alfRouter.patch('/records/:id', requireOps('ALF', 'Request'), validate({ params: idParam, body: updateBody }), async (req, res) => res.json(await svc.updateAlf(req.valid.params.id, req.valid.body)))
-alfRouter.post('/records/:id/submit', requireOps('ALF', 'Request'), validate({ params: idParam }), async (req, res) => res.json(await svc.submitAlf(req.valid.params.id)))
+alfRouter.patch('/records/:id', RAISE, validate({ params: idParam, body: updateBody }), async (req, res) => res.json(await svc.updateAlf(req.valid.params.id, req.valid.body, { staff: true })))
+alfRouter.post('/records/:id/submit', RAISE, validate({ params: idParam }), async (req, res) => res.json(await svc.submitAlf(req.valid.params.id, { staff: true })))
 alfRouter.post('/records/:id/verify', requireOps('ALF', 'Verify', 'Review'), validate({ params: idParam, body: z.object({ remark: z.string().trim().max(500).optional() }) }), async (req, res) =>
   res.json(await svc.verifyAlf(req.valid.params.id, req.valid.body.remark)),
 )

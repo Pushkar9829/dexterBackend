@@ -45,13 +45,15 @@ async function leaveCase(step: Step, s: LeaveSpec) {
 }
 
 /* ─────────────────────────── HRMS: regularisation ─────────────────────────── */
-type RegSpec = { applicant: Persona; date: string; inAt: string; outAt: string; reason: string; target: 'Pending' | 'Approved' | 'Rejected' | 'Cancelled'; approver?: Persona; remark?: string }
+type RegSpec = { applicant: Persona; date: string; inAt: string; outAt: string; reason: string; target: 'Pending' | 'Approved' | 'Rejected' | 'Cancelled'; approver?: Persona; remark?: string; istLocal?: boolean }
 async function regCase(step: Step, s: RegSpec) {
   let r: any = (await allPages(s.applicant, '/hrms/attendance/regularisations?mine=true')).find((x) => x.reason === s.reason)
   await step(`${s.applicant}: regularise ${s.date} → ${s.target}`, async () => {
     if (r?.status === s.target) throw new Already(`${r.regId} already ${s.target}`)
     if (r && r.status !== 'Pending') throw new Skip(`${r.regId} is ${r.status}, cannot reach ${s.target}`)
-    if (!r) r = await ok(s.applicant, 'POST', '/hrms/attendance/regularisations', { date: s.date, punchIn: new Date(`${s.date}T${s.inAt}:00+05:30`).toISOString(), punchOut: new Date(`${s.date}T${s.outAt}:00+05:30`).toISOString(), reason: s.reason })
+    // `istLocal`: send the IST wall-clock form "YYYY-MM-DDTHH:mm" (the API interprets it as IST and normalises to UTC)
+    const at = (hm: string) => (s.istLocal ? `${s.date}T${hm}` : new Date(`${s.date}T${hm}:00+05:30`).toISOString())
+    if (!r) r = await ok(s.applicant, 'POST', '/hrms/attendance/regularisations', { date: s.date, punchIn: at(s.inAt), punchOut: at(s.outAt), reason: s.reason })
     if (s.target === 'Approved' || s.target === 'Rejected') r = await ok(s.approver!, 'POST', `/hrms/attendance/regularisations/${r.regId}/decision`, { decision: s.target, remark: s.remark })
     if (s.target === 'Cancelled') r = await ok(s.applicant, 'POST', `/hrms/attendance/regularisations/${r.regId}/cancel`)
     check(r.status === s.target, `regularisation ${r.regId} is ${r.status}`)
@@ -131,6 +133,7 @@ export const flows: Flows = {
     await regCase(step, { applicant: 'ops', date: '2026-11-20', inAt: '10:05', outAt: '19:15', reason: demo('Mobile app could not get GPS at the Ghaziabad cash vault; punched manually on paper'), target: 'Pending' })
     await regCase(step, { applicant: 'legal', date: '2026-11-18', inAt: '11:30', outAt: '15:00', reason: demo('Attended Allahabad High Court hearing for FR-UP-00305 dispute, reached office late'), target: 'Rejected', approver: 'ph', remark: demo('Rejected — court visit is on-duty; please raise an On-Duty request instead') })
     await regCase(step, { applicant: 'finance', date: '2026-11-24', inAt: '09:50', outAt: '18:30', reason: demo('Biometric device at Sector 63 was down in the morning'), target: 'Cancelled' })
+    await regCase(step, { applicant: 'mis', date: '2026-11-13', inAt: '08:45', outAt: '17:30', reason: demo('Site visit DXUP70035 from 08:45 IST — punched from the web form with IST local times'), target: 'Approved', approver: 'crm', remark: demo('Confirmed with the site visit log'), istLocal: true })
 
     // today's punch-in with location (MIS on mobile, Legal on web)
     for (const [p, src, loc] of [['mis', 'Mobile', 'Noida HO — A-12, Sector 63 (GPS 28.62, 77.38)'], ['legal', 'Web', 'Noida HO — Legal cell, 2nd floor']] as const) {
@@ -307,6 +310,17 @@ export const flows: Flows = {
     await simple('Rejected (reviewer remarks)', demo('Diwali bonus announcement draft'), demo('Diwali bonus will be credited with November salary.'), {}, 'Rejected', (b) => decide(b.broadcastId, 'Reject', demo('Rejected — bonus communication must come from HR after Board approval, not Operations')))
     await simple('Changes Requested', demo('Holiday list 2027 — ATM support roster'), demo('Holiday roster for 2027 is attached in the HR portal. Engineers on duty will get compensatory off.'), {}, 'Changes Requested', (b) => decide(b.broadcastId, 'Request Changes', demo('Add the Holi and Eid on-call engineer names before publishing')))
     await simple('Scheduled (approved, publishes later)', demo('Planned switch maintenance — Sunday 6 December'), demo('The ATM switch will be under maintenance on Sunday 6 December from 01:00 to 04:00 IST. Expect transaction declines in that window.'), { publishType: 'Scheduled', scheduledFor: inDays(8), priority: 'Critical', channels: ['In-App', 'Email'] }, 'Scheduled', (b) => decide(b.broadcastId, 'Approve', demo('Approved — schedule confirmed with the switch vendor')))
+    await step('Approved → Published: status history shows both steps', async () => {
+      const title = demo('ATM cabin cleaning vendor change from 1 December')
+      let b = find(title)
+      if (b?.status === 'Published' && b.approvedAt) throw new Already(`${b.broadcastId} Approved ${b.approvedAt} → Published`)
+      if (!b) b = await ok('ops', 'POST', '/broadcasts', base(title, demo('Cabin cleaning moves to the new vendor (Swachh Facility Services) from 1 December. Report missed visits to Operations.')))
+      if (b.status === 'Pending Approval') b = await decide(b.broadcastId, 'Approve', demo('Approved — vendor contract signed'))
+      const full = await ok('ops', 'GET', `/broadcasts/${b.broadcastId}`)
+      const actions = ((full.history ?? full.broadcast?.history ?? []) as any[]).map((h) => h.action)
+      check(actions.includes('Approved') && actions.includes('Published'), `history: ${actions.join(' → ')}`)
+      return `${b.broadcastId} ${b.status} (approved by ${b.approvedBy}) — ${actions.join(' → ')}`
+    })
     await simple('Pending Approval', demo('Monsoon readiness checklist for ATM cabins'), demo('Please complete the monsoon readiness checklist (earthing, seepage, UPS stand height) for every cabin by 15 December.'), {}, 'Pending Approval', async (b) => b)
     await simple('Draft (not submitted)', demo('New MIS dashboard walkthrough session'), demo('A 30-minute walkthrough of the new MIS dashboard will be held on Teams. Details to follow.'), { submit: false }, 'Draft', async (b) => b)
   },
