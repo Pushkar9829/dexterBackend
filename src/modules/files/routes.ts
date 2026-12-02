@@ -108,10 +108,15 @@ filesRouter.get('/:fileId', async (req, res) => {
 filesRouter.get('/:fileId/download', async (req, res) => {
   const doc = await loadVisible(req)
   if (!(await can(req.auth!.role, 'Download')) && doc.uploadedBy !== req.auth!.userId) throw forbidden('Your role cannot download documents', 'FORBIDDEN')
+  const body = await providers.storage.get(doc.storageKey).catch((e: { code?: string }) => {
+    // Metadata exists but the bytes are gone (e.g. an earlier deploy kept uploads on an ephemeral disk).
+    if (e?.code === 'ENOENT') throw notFound('File content', 'FILE_CONTENT_MISSING')
+    throw e
+  })
   res.setHeader('Content-Type', doc.mimeType)
   res.setHeader('Content-Disposition', `attachment; filename="${doc.originalName.replace(/"/g, '')}"`)
   res.setHeader('X-Content-Type-Options', 'nosniff')
-  res.send(await providers.storage.get(doc.storageKey))
+  res.send(body)
 })
 /**
  * Short-lived direct download link: an S3 presigned GET (S3_PRESIGN_TTL_SEC) when the storage provider supports it,

@@ -65,6 +65,7 @@ const D = {
   txn: { name: 'Transaction Data', check: ops('Transaction Data') },
   rpRolls: { name: 'RP Rolls', check: any(ops('MIS & Reports'), roleIs('MIS Team', 'Operations Team', 'Sub-Admin')) },
   privacy: { name: 'Privacy (DPDP)', check: roleIs('Legal Team') }, // privacy officers; Super / Admin pass as security admins
+  franchiseUploads: { name: 'Franchise Uploads', check: roleIs('Sub-Admin', 'Operations Team') }, // CRM / Operations verify; Super / Admin pass as security admins
 } satisfies Record<string, FileDomain>
 
 /** Owning entity (lower-case, as tagged on the file) → module right. */
@@ -91,6 +92,7 @@ const BY_ENTITY: Record<string, FileDomain> = {
   alfrecord: D.alf,
   rproll: D.rpRolls,
   privacygrievance: D.privacy, grievance: D.privacy,
+  franchiseupload: D.franchiseUploads,
 }
 /** Upload purpose (lower-case) → module right, used when no entity is tagged. */
 const BY_PURPOSE: Record<string, FileDomain> = {
@@ -107,6 +109,7 @@ const BY_PURPOSE: Record<string, FileDomain> = {
   'cbr-slip': D.cbr,
   'rp-rolls': D.rpRolls, 'rp-roll': D.rpRolls,
   'privacy-grievance': D.privacy,
+  'franchise-upload': D.franchiseUploads, 'franchise-kyc': D.franchiseUploads,
   'txn-data': D.txn, 'transaction-data': D.txn, 'atm transaction records': D.txn,
 }
 

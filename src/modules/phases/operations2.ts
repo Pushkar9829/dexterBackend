@@ -26,6 +26,7 @@ import { TxnImportBatch, TxnRecord } from '../txndata/model.js'
 import { txnRouter } from '../txndata/routes.js'
 import { WlaStatement } from '../wla/model.js'
 import { wlaRouter } from '../wla/routes.js'
+import { franchiseUploadsRouter } from '../franuploads/routes.js'
 
 export function mount(api: Router): void {
   // Franchisee users reach txn-data / WLA / TDS / disputes / complaints with own-franchise scope (self-service);
@@ -36,6 +37,7 @@ export function mount(api: Router): void {
   api.use('/disputes/failed-txns', ftdRouter)
   api.use('/disputes/chargebacks', chargebackRouter)
   api.use('/complaints', complaintsRouter)
+  api.use('/franchise-uploads', franchiseUploadsRouter) // franchise submits (own scope); CRM / Operations verify
   api.use('/courier', blockFranchisee, courierRouter)
   api.use('/ops-intel', blockFranchisee, opsIntelRouter)
   startOpsBJobs()

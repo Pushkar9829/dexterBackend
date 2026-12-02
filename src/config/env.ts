@@ -38,7 +38,7 @@ const EnvSchema = z
     SMTP_PASS: z.string().optional(),
     EMAIL_FROM: z.string().default('Dexter India ERP <no-reply@dexterindia.com>'),
     SMS_PROVIDER: z.enum(['console', 'msg91', 'twilio']).default('console'),
-    STORAGE_PROVIDER: z.enum(['local', 's3']).default('local'),
+    STORAGE_PROVIDER: z.enum(['local', 's3', 'mongo']).default('local'),
     UPLOAD_DIR: z.string().default('.data/uploads'),
     UPLOAD_MAX_MB: z.coerce.number().positive().default(10),
     /** Larger limit for MP4 evidence videos (complaints). */

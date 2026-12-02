@@ -4,6 +4,7 @@ import path from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client, type S3ClientConfig } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
+import mongoose from 'mongoose'
 import { env, type Env } from '../config/env.js'
 
 export type PutResult = { key: string; size: number }
@@ -118,9 +119,60 @@ export class S3Storage implements StorageProvider {
   }
 }
 
+/**
+ * Stores files inside MongoDB (collection `file_blobs`, 4 MB chunks) so uploads survive hosts with an ephemeral disk
+ * (Render free tier). One collection only — unlike GridFS's two — which matters on a 500-collection Atlas M0 cluster.
+ */
+export class MongoBlobStorage implements StorageProvider {
+  readonly name = 'mongo'
+  static readonly CHUNK = 4 * 1024 * 1024
+  private indexed?: Promise<unknown>
+  private col() {
+    const db = mongoose.connection.db
+    if (!db) throw new Error('MongoDB is not connected')
+    const c = db.collection<{ key: string; n: number; data: Buffer; contentType?: string; size?: number; createdAt?: Date }>('file_blobs')
+    this.indexed ??= c.createIndex({ key: 1, n: 1 }, { unique: true }).catch((e) => ((this.indexed = undefined), Promise.reject(e)))
+    return c
+  }
+  async put(key: string, data: Buffer, contentType: string): Promise<PutResult> {
+    const k = safeKey(key)
+    const c = this.col()
+    await this.indexed
+    await c.deleteMany({ key: k })
+    const docs = []
+    for (let i = 0, n = 0; i < Math.max(data.length, 1); i += MongoBlobStorage.CHUNK, n++)
+      docs.push({ key: k, n, data: data.subarray(i, i + MongoBlobStorage.CHUNK), ...(n === 0 ? { contentType, size: data.length, createdAt: new Date() } : {}) })
+    await c.insertMany(docs, { ordered: true })
+    return { key, size: data.length }
+  }
+  async get(key: string): Promise<Buffer> {
+    const parts = await this.col().find({ key: safeKey(key) }).sort({ n: 1 }).toArray()
+    if (!parts.length) throw Object.assign(new Error(`Stored file ${key} not found`), { code: 'ENOENT' })
+    return Buffer.concat(parts.map((p) => Buffer.from(p.data.buffer ?? p.data)))
+  }
+  stream(key: string): Readable {
+    const self = this
+    return Readable.from(
+      (async function* () {
+        const cur = self.col().find({ key: safeKey(key) }).sort({ n: 1 })
+        let any = false
+        for await (const p of cur) {
+          any = true
+          yield Buffer.from((p.data as unknown as { buffer?: Uint8Array }).buffer ?? p.data)
+        }
+        if (!any) throw Object.assign(new Error(`Stored file ${key} not found`), { code: 'ENOENT' })
+      })(),
+    )
+  }
+  async delete(key: string) {
+    await this.col().deleteMany({ key: safeKey(key) })
+  }
+}
+
 /** STORAGE_PROVIDER → implementation (local disk stays the default). */
 export function selectStorageProvider(e: Env = env): StorageProvider {
   if (e.STORAGE_PROVIDER === 's3')
     return new S3Storage({ bucket: e.S3_BUCKET ?? '', region: e.S3_REGION ?? e.AWS_REGION, prefix: e.S3_PREFIX, kmsKeyId: e.S3_KMS_KEY_ID, endpoint: e.S3_ENDPOINT, forcePathStyle: e.S3_FORCE_PATH_STYLE, presignTtlSec: e.S3_PRESIGN_TTL_SEC })
+  if (e.STORAGE_PROVIDER === 'mongo') return new MongoBlobStorage()
   return new LocalDiskStorage()
 }
