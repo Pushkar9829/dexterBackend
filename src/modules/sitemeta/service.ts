@@ -80,46 +80,87 @@ export async function saveValues(siteId: string, values: Record<string, string>)
 }
 
 // ── Reminders ─────────────────────────────────────────────────────────
-export type ReminderInput = { to: string; siteId: string; dept: (typeof DEPARTMENTS)[number]; work: string; pendingDays: number }
+export type ReminderInput = {
+  to: string
+  siteId: string
+  dept: (typeof DEPARTMENTS)[number]
+  work: string
+  pendingDays: number
+  /** The picked recipient (preferred). Must be an existing, Active user (400 otherwise). */
+  toUserId?: string
+  /** One-time import of a browser-only reminder: its local id. Recorded only (never notifies); a key already stored is skipped. */
+  importKey?: string
+  /** Import only: when the reminder was originally sent. */
+  at?: string
+}
 
 export async function listReminders(q: { siteId?: string; limit: number }) {
   const rows = await MasterReminder.find(q.siteId ? { siteId: q.siteId } : {}, { ...HIDE, sentById: 0 }).sort({ at: -1 }).limit(q.limit).lean()
   return rows.map((r) => ({ ...r, notified: !!r.notificationId }))
 }
 
+type Recipient = { userId: string; email?: string; name: string }
 /** The one active user whose name is exactly `name` (case-insensitive), or null when none / several match. */
-async function uniqueActiveUser(name: string) {
+async function uniqueActiveUser(name: string): Promise<Recipient | null> {
   const users = await User.find({ name: new RegExp(`^${escapeRegex(name.trim())}$`, 'i'), status: 'Active' }, { _id: 0, userId: 1, email: 1, name: 1 }).limit(2).lean()
   return users.length === 1 ? users[0]! : null
 }
 
+/** The picked users (toUserId): each must exist and be Active, otherwise the whole call is refused (400). */
+async function pickedUsers(ids: string[]): Promise<Map<string, Recipient>> {
+  if (!ids.length) return new Map()
+  const users = await User.find({ userId: { $in: ids } }, { _id: 0, userId: 1, email: 1, name: 1, status: 1 }).lean()
+  const byId = new Map(users.map((u) => [u.userId, u]))
+  const missing = ids.filter((id) => !byId.has(id))
+  if (missing.length) throw badRequest(`Unknown recipient: ${missing.join(', ')}`, { toUserId: missing }, 'RECIPIENT_NOT_FOUND')
+  const inactive = users.filter((u) => u.status !== 'Active')
+  if (inactive.length) throw badRequest(`Recipient is not active: ${inactive.map((u) => `${u.name} (${u.status})`).join(', ')}`, { toUserId: inactive.map((u) => u.userId) }, 'RECIPIENT_INACTIVE')
+  return new Map(users.map((u) => [u.userId, { userId: u.userId, email: u.email, name: u.name }]))
+}
+
 /**
- * Record reminders. When "to" names exactly one active user, that user also gets an in-app notification
- * (GET /notifications); otherwise the reminder is recorded only (notified: false).
+ * Record reminders. The recipient is the picked user (toUserId, checked: exists + Active) or, for older clients and
+ * roles that cannot list users, the one active user whose name is exactly "to". A resolved recipient also gets an
+ * in-app notification (GET /notifications); otherwise the reminder is recorded only (notified: false).
+ * Imported reminders (importKey) are recorded only, keep their original time, and are skipped when already stored.
  */
 export async function sendReminders(items: ReminderInput[]) {
   const actor = currentActor()
-  const at = new Date()
-  const byName = new Map<string, Awaited<ReturnType<typeof uniqueActiveUser>>>()
-  for (const n of new Set(items.map((i) => i.to.trim().toLowerCase()))) byName.set(n, await uniqueActiveUser(n))
+  const now = new Date()
+  const picked = await pickedUsers([...new Set(items.map((i) => i.toUserId).filter((x): x is string => !!x))])
+  const byName = new Map<string, Recipient | null>()
+  for (const n of new Set(items.filter((i) => !i.toUserId && !i.importKey).map((i) => i.to.trim().toLowerCase()))) byName.set(n, await uniqueActiveUser(n))
+  const keys = items.map((i) => i.importKey).filter((x): x is string => !!x)
+  const stored = new Set(keys.length ? (await MasterReminder.find({ importKey: { $in: keys } }, { _id: 0, importKey: 1 }).lean()).map((r) => r.importKey!) : [])
+  const skipped: string[] = []
   const rows = []
   for (const i of items) {
-    const user = byName.get(i.to.trim().toLowerCase()) ?? null
+    if (i.importKey && stored.has(i.importKey)) {
+      skipped.push(i.importKey)
+      continue
+    }
+    if (i.importKey) stored.add(i.importKey)
+    const user = i.toUserId ? picked.get(i.toUserId)! : i.importKey ? null : (byName.get(i.to.trim().toLowerCase()) ?? null)
     const reminderId = `REM-${randomUUID().slice(0, 13).toUpperCase()}`
+    const at = i.importKey && i.at ? new Date(i.at) : now
     let notificationId: string | undefined
-    if (user) {
+    if (user && !i.importKey) {
       notificationId = await nextId('NTF', 6)
       await Notification.create({ notificationId, at, to: user.email ?? '', userId: user.userId, channel: 'In-app', module: 'Master Data', refId: i.siteId, text: `Reminder from the Task Department (${actor.name}): ${i.work} for ${i.siteId} has been pending ${i.pendingDays} day(s).`, read: false })
     }
-    rows.push({ ...i, reminderId, at, from: 'Task Department', sentBy: actor.name, sentById: actor.userId, toUserId: user?.userId, notificationId })
+    const { at: _at, ...rest } = i
+    rows.push({ ...rest, to: i.toUserId && user ? user.name : i.to, reminderId, at, from: 'Task Department', sentBy: actor.name, sentById: actor.userId, toUserId: user?.userId ?? i.toUserId, notificationId })
   }
-  await MasterReminder.insertMany(rows)
+  if (rows.length) await MasterReminder.insertMany(rows)
   const notified = rows.filter((r) => r.notificationId).length
-  await audit({
-    entity: 'MasterReminder', ref: rows.length === 1 ? rows[0]!.siteId : `${rows.length} sites`, action: rows.length === 1 ? 'Reminder sent' : 'Reminders sent',
-    detail: `${notified} of ${rows.length} notified in-app; ` + rows.slice(0, 20).map((r) => `${r.siteId} → ${r.to}: ${r.work}`).join('; '),
-  })
-  return rows.map(({ sentById: _s, ...r }) => ({ ...r, notified: !!r.notificationId }))
+  const imported = rows.filter((r) => r.importKey).length
+  if (rows.length)
+    await audit({
+      entity: 'MasterReminder', ref: rows.length === 1 ? rows[0]!.siteId : `${rows.length} sites`,
+      action: imported === rows.length ? (rows.length === 1 ? 'Reminder imported from browser' : 'Reminders imported from browser') : rows.length === 1 ? 'Reminder sent' : 'Reminders sent',
+      detail: `${notified} of ${rows.length} notified in-app; ` + rows.slice(0, 20).map((r) => `${r.siteId} → ${r.to}: ${r.work}`).join('; '),
+    })
+  return { items: rows.map(({ sentById: _s, ...r }) => ({ ...r, notified: !!r.notificationId })), skipped }
 }
 
 // ── Drafts (per user) ─────────────────────────────────────────────────

@@ -4,7 +4,7 @@
 //   PUT    /stuck-days          "stuck in one stage" threshold for the Overview insights            — Master Data 'full'
 //   PUT    /values/:siteId      custom field values of one site                                     — Master Data project part + Edit
 //   GET    /reminders           Task-department reminders (newest first)                            — Master Data 'full'
-//   POST   /reminders           send reminders for pending work                                     — Master Data 'full'
+//   POST   /reminders           send reminders for pending work (toUserId preferred; importKey = one-time browser import) — Master Data 'full'
 //   GET    /drafts              my drafts; GET/PUT/DELETE /drafts/:key one draft (per user)          — any Master Data part
 import { Router, type Request } from 'express'
 import { z } from 'zod'
@@ -57,10 +57,16 @@ const reminderItem = z.object({
   dept: z.enum(DEPARTMENTS),
   work: z.string().trim().min(1).max(200),
   pendingDays: z.number().int().min(0).max(100_000),
-}).strict()
+  /** The picked recipient (preferred over the name match); must be an existing, Active user. */
+  toUserId: z.string().trim().min(1).max(40).optional(),
+  /** One-time browser import: the local reminder id (recorded only, never notifies; skipped when already stored). */
+  importKey: z.string().trim().min(1).max(80).optional(),
+  /** Browser import only: when it was originally sent. */
+  at: z.string().datetime({ offset: true }).optional(),
+}).strict().refine((i) => !i.at || i.importKey, { message: 'at is only accepted with importKey', path: ['at'] })
 siteMetaRouter.post('/reminders', requireMasterAccess(), validate({ body: z.object({ items: z.array(reminderItem).min(1).max(500) }).strict() }), async (req, res) => {
-  const items = await svc.sendReminders(req.valid.body.items)
-  res.status(201).json({ count: items.length, notified: items.filter((i) => i.notified).length, items })
+  const { items, skipped } = await svc.sendReminders(req.valid.body.items)
+  res.status(201).json({ count: items.length, notified: items.filter((i) => i.notified).length, skipped, items })
 })
 
 siteMetaRouter.get('/drafts', ANY, async (_req, res) => {

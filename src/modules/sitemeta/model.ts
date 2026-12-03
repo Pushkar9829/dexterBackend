@@ -42,9 +42,11 @@ export type MasterReminderDoc = {
   dept: (typeof DEPARTMENTS)[number]
   work: string
   pendingDays: number
-  /** Set when "to" matched exactly one active user and an in-app notification was created for them. */
+  /** The recipient: picked in the UI (toUserId sent), or the one active user whose name matched "to" exactly. */
   toUserId?: string
   notificationId?: string
+  /** One-time import of a reminder kept in a browser before the server stored them (the local id; never notifies). */
+  importKey?: string
 }
 const MasterReminderSchema = new Schema<MasterReminderDoc>(
   {
@@ -60,9 +62,11 @@ const MasterReminderSchema = new Schema<MasterReminderDoc>(
     pendingDays: { type: Number, default: 0 },
     toUserId: String,
     notificationId: String,
+    importKey: String,
   },
   { versionKey: false },
 )
+MasterReminderSchema.index({ importKey: 1 }, { unique: true, partialFilterExpression: { importKey: { $type: 'string' } } })
 export const MasterReminder = mongoose.model<MasterReminderDoc>('MasterReminder', MasterReminderSchema)
 
 export type MasterDraftDoc = { userId: string; key: string; data: Record<string, string>; updatedAt?: Date }

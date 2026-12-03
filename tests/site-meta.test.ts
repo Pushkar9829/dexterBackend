@@ -4,7 +4,8 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import { AuditLog } from '../src/modules/audit/model.js'
 import { Franchise } from '../src/modules/franchises/model.js'
 import { Notification } from '../src/modules/workflow/model.js'
-import { MasterDraft } from '../src/modules/sitemeta/model.js'
+import { MasterDraft, MasterReminder } from '../src/modules/sitemeta/model.js'
+import { User } from '../src/modules/users/model.js'
 import { Site } from '../src/modules/sites/model.js'
 import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
 
@@ -145,6 +146,64 @@ describe('reminders notify in-app only when the name matches exactly one active 
     expect(list.body.items.find((x: any) => x.to === 'Somebody Unknown').notified).toBe(false)
     expect(list.body.items[0].sentById).toBeUndefined()
     expect((await AuditLog.findOne({ entity: 'MasterReminder' }).sort({ at: -1 }).lean())!.detail).toMatch(/^1 of 2 notified in-app/)
+  })
+})
+
+describe('reminders to a picked user (toUserId)', () => {
+  it('toUserId wins over the name: that user is notified and stored as the recipient', async () => {
+    const r = await api().post(`${S}/reminders`).set(auth(admin)).send({ items: [{ to: 'Typed name that matches nobody', toUserId: 'USR-006', siteId, dept: 'Project', work: 'Picked-user reminder', pendingDays: 4 }] })
+    expect(r.status).toBe(201)
+    expect(r.body).toMatchObject({ count: 1, notified: 1, skipped: [] })
+    expect(r.body.items[0]).toMatchObject({ toUserId: 'USR-006', notified: true })
+    const u = await User.findOne({ userId: 'USR-006' }).lean()
+    expect(r.body.items[0].to).toBe(u!.name)
+    const n = await Notification.findOne({ userId: 'USR-006', text: /Picked-user reminder/ }).lean()
+    expect(n).toBeTruthy()
+    expect((await MasterReminder.findOne({ reminderId: r.body.items[0].reminderId }).lean())!.toUserId).toBe('USR-006')
+  })
+
+  it('an unknown or inactive toUserId is refused with 400 and nothing is recorded', async () => {
+    const before = await MasterReminder.countDocuments()
+    const unknown = await api().post(`${S}/reminders`).set(auth(admin)).send({ items: [{ to: 'X', toUserId: 'USR-NOPE', siteId, dept: 'Project', work: 'W', pendingDays: 1 }] })
+    expect(unknown.status).toBe(400)
+    expect(unknown.body.error.code).toBe('RECIPIENT_NOT_FOUND')
+    const target = (await User.findOne({ email: EMAIL.mis }).lean())! // not signed in by this file
+    await User.updateOne({ userId: target.userId }, { $set: { status: 'Disabled' } })
+    try {
+      const inactive = await api().post(`${S}/reminders`).set(auth(admin)).send({ items: [
+        { to: 'ok', toUserId: 'USR-006', siteId, dept: 'Project', work: 'W', pendingDays: 1 },
+        { to: target.name, toUserId: target.userId, siteId, dept: 'Legal', work: 'W', pendingDays: 1 },
+      ] })
+      expect(inactive.status).toBe(400)
+      expect(inactive.body.error.code).toBe('RECIPIENT_INACTIVE')
+    } finally {
+      await User.updateOne({ userId: target.userId }, { $set: { status: 'Active' } })
+    }
+    expect(await MasterReminder.countDocuments()).toBe(before)
+  })
+
+  it('without toUserId the exact-name fallback still applies (older reminders / roles that cannot list users)', async () => {
+    const r = await api().post(`${S}/reminders`).set(auth(admin)).send({ items: [{ to: 'ROHIT VERMA', siteId, dept: 'Project', work: 'Fallback', pendingDays: 2 }] })
+    expect(r.body.items[0]).toMatchObject({ toUserId: 'USR-006', notified: true })
+  })
+})
+
+describe('one-time import of browser-only reminders (importKey)', () => {
+  it('keeps the original time, never notifies, and skips a key already imported', async () => {
+    const notesBefore = await Notification.countDocuments({ module: 'Master Data' })
+    const item = { to: 'Rohit Verma', siteId, dept: 'Project', work: 'Old local reminder', pendingDays: 30, importKey: 'REM-local-abc1', at: '2026-11-01T10:00:00.000Z' }
+    const r = await api().post(`${S}/reminders`).set(auth(ph)).send({ items: [item] })
+    expect(r.status).toBe(201)
+    expect(r.body).toMatchObject({ count: 1, notified: 0, skipped: [] })
+    expect(r.body.items[0].at).toBe('2026-11-01T10:00:00.000Z')
+    expect(await Notification.countDocuments({ module: 'Master Data' })).toBe(notesBefore)
+    const again = await api().post(`${S}/reminders`).set(auth(ph)).send({ items: [item, { ...item, importKey: 'REM-local-abc2' }] })
+    expect(again.body).toMatchObject({ count: 1, skipped: ['REM-local-abc1'] })
+    expect(await MasterReminder.countDocuments({ importKey: /^REM-local-abc/ })).toBe(2)
+    // "at" alone (without importKey) is refused; other roles are refused as before
+    expect((await api().post(`${S}/reminders`).set(auth(ph)).send({ items: [{ ...item, importKey: undefined }] })).status).toBe(400)
+    expect((await api().post(`${S}/reminders`).set(auth(fin)).send({ items: [{ ...item, importKey: 'REM-local-x' }] })).status).toBe(403)
+    expect((await AuditLog.findOne({ entity: 'MasterReminder', action: /imported from browser/ }).lean())).toBeTruthy()
   })
 })
 

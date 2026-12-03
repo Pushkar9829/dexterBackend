@@ -18,7 +18,7 @@ import { hist, isFranchisee } from '../opsintel/shared.js'
 import { Complaint, ESCALATION_MATRIX, type Department } from './model.js'
 
 // ── model ──
-export type EmailLogEntry = { emailId: string; to: string[]; cc: string[]; subject: string; body: string; at: Date; by: string; byName: string; status: 'Sent' | 'Not sent'; provider: string; message: string }
+export type EmailLogEntry = { emailId: string; to: string[]; cc: string[]; subject: string; body: string; at: Date; by: string; byName: string; status: 'Sent' | 'Not sent'; provider: string; message: string; importKey?: string }
 export type AiReview = {
   result: Record<string, unknown>
   reviewedBy?: string
@@ -52,7 +52,7 @@ const StateSchema = new Schema<ComplaintStateDoc>(
     redressalDate: String,
     outcomeDate: String,
     evidence: Boolean,
-    emails: [{ _id: false, emailId: String, to: [String], cc: [String], subject: String, body: String, at: Date, by: String, byName: String, status: String, provider: String, message: String }],
+    emails: [{ _id: false, emailId: String, to: [String], cc: [String], subject: String, body: String, at: Date, by: String, byName: String, status: String, provider: String, message: String, importKey: String }],
     ai: new Schema({ result: Schema.Types.Mixed, reviewedBy: String, reviewedAt: Date, acceptedBy: String, acceptedAt: Date, acceptedTask: String }, { _id: false }),
   },
   { versionKey: false, timestamps: true, minimize: false },
@@ -178,6 +178,39 @@ complaintExtrasRouter.post('/:id/emails', EDIT, validate({ body: emailBody }), a
     return { sent, message, email: entry, state: view(c, plain(s)) }
   })
   res.status(201).json(out)
+})
+
+/**
+ * One-time import of an email-log line the current app kept only in the browser (before this log was stored on the
+ * server). POST …/emails cannot take it: it would send the email again and the browser line has no recipients or body.
+ * The line is logged as "Not sent" (provider browser-import) with its original time; nothing is sent. The browser id
+ * (importKey) is kept, so importing the same line again is skipped (200, imported: false).
+ */
+const importEmailBody = z
+  .object({
+    importKey: z.string().trim().min(1).max(80),
+    subject: z.string().trim().min(1).max(300),
+    at: z.string().datetime({ offset: true }),
+    status: z.string().trim().max(40).default(''),
+    route: z.string().trim().max(200).default(''),
+    meta: z.string().trim().max(500).default(''),
+  })
+  .strict()
+complaintExtrasRouter.post('/:id/emails/import', EDIT, validate({ body: importEmailBody }), async (req, res) => {
+  const b = req.valid.body as z.infer<typeof importEmailBody>
+  const out = await withTransaction(async () => {
+    const c = await complaintFor(req)
+    const s = await stateOf(c.complaintId)
+    if (s.emails.some((e) => e.importKey === b.importKey)) return { status: 200, body: { imported: false, reason: 'Already imported', state: view(c, plain(s)) } }
+    const a = currentActor()
+    const message = [`Imported from the browser-only log of the earlier app (never sent by the server)`, b.status && `original status "${b.status}"`, b.route && `route ${b.route}`, b.meta].filter(Boolean).join('; ').slice(0, 1000)
+    const entry: EmailLogEntry = { emailId: `CEM-${String(await nextSeq('complaint-email')).padStart(5, '0')}`, to: [], cc: [], subject: b.subject, body: '', at: new Date(b.at), by: a.userId, byName: a.name, status: 'Not sent', provider: 'browser-import', message, importKey: b.importKey }
+    s.emails.push(entry)
+    await s.save(sess())
+    await audit({ entity: 'Complaint', ref: c.complaintId, action: 'Complaint email imported from browser', detail: `${entry.emailId} · ${b.subject} (browser id ${b.importKey})` })
+    return { status: 201, body: { imported: true, email: entry, state: view(c, plain(s)) } }
+  })
+  res.status(out.status).json(out.body)
 })
 
 /** Manual escalation to the next level of the department's matrix (reason mandatory; reuses the complaint's escalations). */
