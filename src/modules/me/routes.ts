@@ -29,6 +29,25 @@ myRouter.get('/sites', validate({ query: paginationQuery }), async (req, res) =>
   const q = req.valid.query
   res.json(await paginate(Site, { ...(await scopeFilter(req, 'frId')), ...textFilter(q.q, ['siteId', 'atmId', 'location']) }, q, { defaultSort: 'siteId', projection: SELF_SITE_FIELDS as any }))
 })
+/** Show only the last 4 digits of a bank account number. */
+export const maskAccountNo = (n?: string) => (n ? `${'•'.repeat(Math.max(4, n.length - 4))}${n.slice(-4)}` : '')
+
+/**
+ * The franchise's own bank mappings per site: settlement / WLA account and payout account (§8 Accounts screens).
+ * Account numbers are masked to the last 4 digits; the full numbers stay with Finance.
+ */
+myRouter.get('/accounts', async (req, res) => {
+  const sites = await Site.find(await scopeFilter(req, 'frId'), { _id: 0, siteId: 1, atmId: 1, account: 1, payout: 1, payoutRequest: 1 }).sort({ siteId: 1 }).limit(500).lean()
+  res.json({
+    items: sites.map((s) => ({
+      siteId: s.siteId,
+      atmId: s.atmId,
+      account: s.account ? { type: s.account.type, bank: s.account.bank, holder: s.account.holder, accountNo: maskAccountNo(s.account.accountNo), ifsc: s.account.ifsc, branch: s.account.branch, mappedOn: s.account.mappedOn, approval: s.account.approval, settlement: s.account.settlement } : null,
+      payout: s.payout ? { bank: s.payout.bank, accountNo: maskAccountNo(s.payout.accountNo), ifsc: s.payout.ifsc, status: s.payout.status } : null,
+      payoutChangePending: !!s.payoutRequest,
+    })),
+  })
+})
 myRouter.get('/sites/:siteId', validate({ params: z.object({ siteId: z.string().max(40) }) }), async (req, res) => {
   const s = await Site.findOne({ siteId: req.valid.params.siteId, ...(await scopeFilter(req, 'frId')) }, SELF_SITE_FIELDS as any).lean()
   if (!s) throw notFound('Site')
