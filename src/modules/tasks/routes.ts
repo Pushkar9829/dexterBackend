@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
-import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
+import { paginationQuery } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { sendCsv } from '../projects/common.js'
@@ -16,26 +16,28 @@ const listQ = paginationQuery.extend({
   view: z.enum(['all', 'mine', 'approvals', 'created']).default('all'),
   status: z.enum(TASK_STATUSES).optional(), priority: z.enum(TASK_PRIORITIES).optional(), department: z.enum(DEPTS).optional(), region: z.enum(REGIONS).optional(), kind: z.enum(TASK_KINDS).optional(),
   entityId: z.string().optional(), parentId: z.string().optional(), overdue: z.enum(['true', 'false']).optional(), open: z.enum(['true', 'false']).optional(),
+  /** true = SLA risk: open, not yet overdue, under 120 minutes to due */
+  slaRisk: z.enum(['true', 'false']).optional(),
+  /** due-date bucket in IST (open tasks only): today | next48h | week | overdue */
+  due: z.enum(svc.DUE_BUCKETS).optional(),
+  /** assignee employee id, or "none" for unassigned tasks */
+  assignee: z.string().trim().max(40).optional(),
 })
+// sort: any field (default dueAt) or `risk` = rule-based risk, highest first (then soonest due)
 tasksRouter.get('/', requireRight('Tasks', 'View'), validate({ query: listQ }), async (req, res) => {
   const q = req.valid.query
-  const a = req.auth!
-  const filter: Record<string, unknown> = { ...pickFilters(q, ['status', 'priority', 'department', 'region', 'kind', 'entityId', 'parentId']), ...textFilter(q.q, ['taskId', 'title', 'entityLabel', 'entityId', 'assignee.name']) }
-  if (q.view === 'mine') filter['assignee.employeeId'] = a.employeeId ?? '__none__'
-  if (q.view === 'approvals') Object.assign(filter, { 'approver.employeeId': a.employeeId ?? '__none__', status: 'Pending Approval' })
-  if (q.view === 'created') filter['owner.userId'] = a.userId
-  if (q.open === 'true') filter.status = filter.status ?? { $ne: 'Closed' }
-  if (q.overdue === 'true') Object.assign(filter, { status: { $ne: 'Closed' }, dueAt: { $lt: new Date() } })
-  const page = await paginate(WorkTask, filter, q, { defaultSort: 'dueAt', projection: { audit: 0, comments: 0 } })
-  res.json({ ...page, items: page.items.map((t) => svc.withSla(t as WorkTaskDoc)) })
+  res.json(await svc.listTasks(svc.listFilter(q, req.auth!), q))
 })
 tasksRouter.get('/command-center', requireRight('Tasks', 'View'), validate({ query: z.object({ period: z.enum(['today', 'week', 'month']).default('month'), departments: z.string().optional(), regions: z.string().optional() }) }), async (req, res) => {
   const q = req.valid.query
   res.json(await svc.commandCenter(q.period, q.departments?.split(',').filter(Boolean), q.regions?.split(',').filter(Boolean)))
 })
-tasksRouter.get('/export.csv', requireRight('Tasks', 'Export'), async (_req, res) => {
-  const rows = await WorkTask.find({}, { audit: 0, comments: 0, evidence: 0 }).sort('taskId').lean<WorkTaskDoc[]>()
-  sendCsv(res, 'tasks', ['Task ID', 'Title', 'Priority', 'Status', 'Department', 'Region', 'Kind', 'Entity', 'Assignee', 'Approver', 'Created', 'Due', 'Closed', 'SLA'], rows.map((t) => { const s = svc.slaOf(t); return [t.taskId, t.title, t.priority, t.status, t.department, t.region, t.kind, t.entityLabel, t.assignee?.name, t.approver?.name, t.createdAt, t.dueAt, t.closedAt, s.overdue ? 'Breached' : 'Within SLA'] }))
+/** Same query params as the list (page / limit ignored); same order as the list (task id when no sort is given). */
+tasksRouter.get('/export.csv', requireRight('Tasks', 'Export'), validate({ query: listQ }), async (req, res) => {
+  const q = req.valid.query
+  const now = Date.now()
+  const rows = await svc.exportRows(svc.listFilter(q, req.auth!, now), q.sort, now)
+  sendCsv(res, 'tasks', ['Task ID', 'Title', 'Priority', 'Status', 'Department', 'Region', 'Kind', 'Entity', 'Assignee', 'Approver', 'Created', 'Due', 'Closed', 'SLA', 'Risk (rule-based)'], rows.map((t) => { const s = svc.slaOf(t, now); return [t.taskId, t.title, t.priority, t.status, t.department, t.region, t.kind, t.entityLabel, t.assignee?.name, t.approver?.name, t.createdAt, t.dueAt, t.closedAt, s.overdue ? 'Breached' : 'Within SLA', t.status === 'Closed' ? '' : svc.riskOf(t, now)] }))
 })
 tasksRouter.get('/:id', requireRight('Tasks', 'View'), async (req, res) => {
   const t = await WorkTask.findOne({ taskId: p(req.params.id) }).lean<WorkTaskDoc>()

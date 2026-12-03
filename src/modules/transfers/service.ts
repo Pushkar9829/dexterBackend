@@ -41,6 +41,7 @@ export type CreateTransferInput = {
   scope: TransferDoc['scope']
   next: { kind: ParentRef['kind']; id?: string }
   siteIds?: string[]
+  memberIds?: string[]
   targetFrId?: string
   reason: string
   effectiveDate: string
@@ -70,6 +71,13 @@ export async function createTransfer(input: CreateTransferInput) {
       }
       current = subjects[0]!.parent
     }
+    // SMF + scope "MF": the MFs that move must be live MFs mapped to that SMF.
+    const memberIds = [...new Set(input.memberIds ?? [])]
+    if (memberIds.length) {
+      if (want !== 'Super Master' || input.scope !== 'MF' || input.subjectIds.length !== 1) throw badRequest('memberIds apply only to an SMF transfer with scope "MF" (one SMF)', undefined, 'INVALID_MEMBERS')
+      const ok = await Franchise.countDocuments({ frId: { $in: memberIds }, tier: 'Master', 'parent.id': input.subjectIds[0], status: { $ne: 'Exited' } }).session(sess().session ?? null)
+      if (ok !== memberIds.length) throw badRequest(`Every MF to move must be an active MF of ${input.subjectIds[0]}`, undefined, 'INVALID_MEMBERS')
+    }
     // validate the target parent against the tier that will actually be re-parented
     const network = NETWORK_TYPES.includes(input.type) || input.scope === 'Entire Network'
     let next: ParentRef
@@ -88,7 +96,7 @@ export async function createTransfer(input: CreateTransferInput) {
     const a = actorTrail()
     const [t] = await Transfer.create(
       [{
-        transferId: await nextId('TRF', 4, 1046), type: input.type, requestedOn: new Date(), requestedBy: a.by, requestedByUserId: a.userId, subjectIds: input.subjectIds, siteIds: input.siteIds ?? [],
+        transferId: await nextId('TRF', 4, 1046), type: input.type, requestedOn: new Date(), requestedBy: a.by, requestedByUserId: a.userId, subjectIds: input.subjectIds, siteIds: input.siteIds ?? [], memberIds,
         targetFrId: input.targetFrId, scope: input.scope, current, next, reason: input.reason, effectiveDate: input.effectiveDate,
         documents: { requestLetter: input.documents?.requestLetter, supporting: input.documents?.supporting ?? [] }, emailRef: input.emailRef, correspondence: input.correspondence,
         crmVerified: false, newParentAccepted: false, nocOverride: false, stage: 1, status: 'Pending', log: [log('Transfer request raised')],
@@ -211,6 +219,17 @@ export async function approveTransfer(transferId: string, remark: string) {
         await s.save(sess())
         sitesMoved.push(siteId)
       }
+    } else if (t.memberIds?.length) {
+      // Only the selected MFs move: each MF itself when it may sit under the new parent, else its own network.
+      for (const id of t.memberIds) {
+        const m = await Franchise.findOne({ frId: id }, { tier: 1, status: 1, parent: 1 }, sess()).lean()
+        if (!m || m.status === 'Exited') continue
+        if (ALLOWED_PARENT[m.tier].includes(t.next.kind)) {
+          if (m.parent.id === t.next.id && m.parent.kind === t.next.kind) continue
+          await remapParent(id, t.next, reason, opts)
+          remapped.push(id)
+        } else remapped.push(...(await remapNetwork([id], t.next, reason, opts)))
+      }
     } else if (NETWORK_TYPES.includes(t.type) || t.scope === 'Entire Network') {
       const parents = t.type === 'Team Leader to Company' ? [t.current.id] : t.subjectIds
       remapped.push(...(await remapNetwork(parents, t.next, reason, opts)))
@@ -250,7 +269,7 @@ export async function rejectTransfer(transferId: string, remark: string) {
 }
 
 // ── Exits ───────────────────────────────────────────────────────────────
-export async function requestExit(input: { frId: string; reason: string; networkTo?: { kind: ParentRef['kind']; id?: string } }) {
+export async function requestExit(input: { frId: string; reason: string; networkTo?: { kind: ParentRef['kind']; id?: string }; effectiveDate?: string; remark?: string }) {
   return withTransaction(async () => {
     const f = await Franchise.findOne({ frId: input.frId }, null, sess()).lean()
     if (!f) throw notFound('Franchise')
@@ -260,7 +279,7 @@ export async function requestExit(input: { frId: string; reason: string; network
     const networkTo = childTier && input.networkTo ? await resolveParent(childTier, input.networkTo) : childTier ? COMPANY : undefined
     const a = actorTrail()
     const [e] = await Exit.create(
-      [{ exitId: await nextId('EXT', 4, 202), frId: f.frId, tier: f.tier, requestedOn: new Date(), requestedBy: a.by, requestedByUserId: a.userId, reason: input.reason, networkTo, settlementCleared: false, documentsReturned: false, nocIssued: false, status: 'Requested', log: [log('Exit requested')] }],
+      [{ exitId: await nextId('EXT', 4, 202), frId: f.frId, tier: f.tier, requestedOn: new Date(), requestedBy: a.by, requestedByUserId: a.userId, reason: input.reason, effectiveDate: input.effectiveDate, remark: input.remark || undefined, networkTo, settlementCleared: false, documentsReturned: false, nocIssued: false, status: 'Requested', log: [log('Exit requested')] }],
       sess(),
     )
     await audit({ entity: 'Exit', ref: e!.exitId, action: 'Exit requested', after: e!.toObject() })

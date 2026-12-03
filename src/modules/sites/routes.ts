@@ -51,6 +51,7 @@ sitesRouter.get('/', requireMasterAccess(...ALL_PARTS), validate({ query: listQu
   const q = req.valid.query
   const filter = { ...pickFilters(q, ['frId', 'state', 'siteType', 'installation']), ...(q.operational ? { operational: q.operational === 'true' } : {}), ...textFilter(q.q, ['siteId', 'atmId', 'projectId', 'location', 'frId']) }
   const page = await paginate(Site, filter, q, { defaultSort: 'siteId', projection: listProjection(part(req)) })
+  await svc.withAtmMapping(page.items)
   res.json({ ...page, access: part(req), items: page.items.map((s) => projectSite(s, part(req))) })
 })
 /** Master Data overview / analytics — Admin and Project Head only ('full'). */
@@ -79,11 +80,13 @@ sitesRouter.get('/directory', requireAction('View'), validate({ query: z.object(
 sitesRouter.get('/by-atm/:atmId', requireMasterAccess(...ALL_PARTS), async (req, res) => {
   const s = await Site.findOne({ atmId: String(req.params.atmId).toUpperCase() }).lean()
   if (!s) throw notFound('Site')
+  await svc.withAtmMapping([s])
   res.json(projectSite(s, part(req)))
 })
 sitesRouter.get('/:siteId', requireMasterAccess(...ALL_PARTS), async (req, res) => {
   const s = await Site.findOne({ siteId: String(req.params.siteId) }).lean()
   if (!s) throw notFound('Site')
+  await svc.withAtmMapping([s])
   res.json({ access: part(req), site: projectSite(s, part(req)) })
 })
 

@@ -40,6 +40,8 @@ export type FinRecord<D = Record<string, any>> = {
   correctionReason?: string
   correctedBy?: string
   ext: Record<string, any> // module-specific system fields (e.g. GST IRN)
+  /** Server-calculated fields replaced by a person: field → the value used, the calculated value, reason, who / when. */
+  overrides: Record<string, OverrideEntry>
   createdBy: string
   createdByName: string
   submittedBy?: string
@@ -53,9 +55,16 @@ export type FinRecord<D = Record<string, any>> = {
   updatedAt: Date
 }
 
+export type OverrideEntry = { value: number; computed: number | null; reason: string; by: string; byName: string; at: Date }
+
 export type Hooks<D> = {
   /** Normalise + derive server-side amounts; throw badRequest on invalid input. Runs on create / update / correct. */
   prepare?: (data: D, ctx: { site?: SiteLite; existing?: FinRecord<D> }) => Promise<D> | D
+  /**
+   * Checks on the effective data — after `prepare` and after any overrides replaced calculated values — so a rule like
+   * "paid ≤ net payable" holds against the overridden net. Runs on create / update / correct; throw badRequest.
+   */
+  check?: (data: D, ctx: { site?: SiteLite; existing?: FinRecord<D> }) => Promise<void> | void
   /** Extra checks right before approval (e.g. uniqueness against approved records). */
   beforeApprove?: (rec: FinRecord<D>) => Promise<void> | void
   /** Side effects on approval inside the same transaction; returned object is merged into `ext`. */
@@ -75,6 +84,11 @@ export type FinModuleDef<S extends ZodRawShape> = {
   body: ZodObject<S>
   /** data fields that are server-computed: rejected when sent by the client. */
   computed?: string[]
+  /**
+   * Calculated amounts (integer paise) a user with Finance Edit may override with a reason: sent as
+   * `overrides: { field: value }` + `overrideReason`; the calculated value is replaced for those fields only.
+   */
+  overridable?: string[]
   searchFields?: string[] // data.* paths for q
   filterFields?: string[] // data.* exact filters allowed in the query string
   unique?: { fields: string[]; message: string }[] // among non-rejected records
@@ -101,6 +115,7 @@ function modelFor(key: string) {
       correctionReason: String,
       correctedBy: String,
       ext: { type: Schema.Types.Mixed, default: {} },
+      overrides: { type: Schema.Types.Mixed, default: {} },
       createdBy: String,
       createdByName: String,
       submittedBy: String,
@@ -135,8 +150,46 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
   const model = modelFor(def.key) as Model<FinRecord<D>>
   const hooks = def.hooks ?? {}
   const siteShape = z.object({ atmId: z.string().trim().min(3).max(20).optional(), siteId: z.string().trim().min(3).max(40).optional() })
-  const createBody = def.body.merge(siteShape).extend({ submit: z.boolean().optional() })
-  const patchBody = def.body.partial().merge(siteShape)
+  const overrideShape = z.object({
+    overrides: z.record(z.string(), z.number().int('Amounts are whole paise').min(0, 'An overridden amount cannot be negative')).optional(),
+    overrideReason: z.string().trim().min(5, 'Give the override reason (at least 5 characters)').max(500).optional(),
+  })
+  const createBody = def.body.merge(siteShape).merge(overrideShape).extend({ submit: z.boolean().optional() })
+  const patchBody = def.body.partial().merge(siteShape).merge(overrideShape)
+  type OvInput = { overrides?: Record<string, number>; overrideReason?: string }
+
+  /**
+   * Replace calculated values with the overrides (after `prepare` recalculated them). `requested` undefined keeps the
+   * record's existing overrides (re-applied over the fresh calculation); a map replaces the whole set ({} clears it).
+   * A new or changed value needs a reason; the calculated value is kept next to it.
+   */
+  function applyOverrides(data: D, existing: Record<string, OverrideEntry> | undefined, input: OvInput, fallbackReason?: string) {
+    const allowed = def.overridable ?? []
+    const prev = existing ?? {}
+    const requested = input.overrides
+    const bad = Object.keys(requested ?? {}).filter((k) => !allowed.includes(k))
+    if (bad.length) throw badRequest(`These fields cannot be overridden: ${bad.join(', ')}`, { fields: bad }, 'OVERRIDE_NOT_ALLOWED')
+    const a = currentActor()
+    const out: Record<string, OverrideEntry> = {}
+    const d = { ...(data as Record<string, any>) }
+    const reason = input.overrideReason ?? fallbackReason
+    for (const [k, v] of Object.entries(requested ?? Object.fromEntries(Object.entries(prev).map(([kk, e]) => [kk, e.value])))) {
+      const calc = typeof d[k] === 'number' ? d[k] : null
+      const old = prev[k]
+      const same = !!old && old.value === v
+      if (!same && !reason) throw badRequest('Give the reason for overriding the calculated values', { fields: ['overrideReason'] }, 'OVERRIDE_REASON_REQUIRED')
+      out[k] = old && same ? { ...old, computed: calc } : { value: v, computed: calc, reason: reason!, by: a.userId, byName: a.name, at: new Date() }
+      d[k] = v
+    }
+    const sig = (m: Record<string, OverrideEntry>) => JSON.stringify(Object.entries(m).map(([k, e]) => [k, e.value]).sort())
+    return { data: d as D, overrides: out, changed: sig(prev) !== sig(out) }
+  }
+  const overrideTrail = (after: Record<string, OverrideEntry>, reason?: string) =>
+    Object.keys(after).length ? trail(`Calculated values overridden: ${Object.keys(after).join(', ')}`, reason) : trail('Overrides removed')
+  async function auditOverrides(id: string, before: Record<string, OverrideEntry> | undefined, after: Record<string, OverrideEntry>, reason?: string) {
+    const n = Object.keys(after).length
+    await audit({ entity: `Finance:${def.key}`, ref: id, action: n ? `${def.label} calculated values overridden` : `${def.label} overrides removed`, detail: n ? reason : undefined, before: { overrides: before ?? {} }, after: { overrides: after } })
+  }
 
   const load = async (id: string) => {
     const d = await model.findOne({ recordId: id }, null, sess())
@@ -180,17 +233,21 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
 
   async function create(input: z.infer<typeof createBody>) {
     return withTransaction(async () => {
-      const { atmId, siteId, submit, ...raw } = input as any
+      const { atmId, siteId, submit, overrides: ovr, overrideReason, ...raw } = input as any
       rejectComputed(raw)
       const site = await resolveSite({ atmId, siteId })
-      const data = hooks.prepare ? await hooks.prepare(raw as D, { site }) : (raw as D)
+      const prepared = hooks.prepare ? await hooks.prepare(raw as D, { site }) : (raw as D)
+      const ov = applyOverrides(prepared, undefined, { overrides: ovr, overrideReason })
+      const data = ov.data
+      if (hooks.check) await hooks.check(data, { site })
       await checkUnique(data)
       const a = currentActor()
       const [doc] = await model.create(
-        [{ recordId: await nextId(def.prefix, def.pad ?? 4), module: def.key, status: 'Draft', data, siteId: site?.siteId, atmId: site?.atmId, frId: (data as any).franchiseId ?? site?.frId, version: 1, versions: [], locked: false, ext: {}, createdBy: a.userId, createdByName: a.name, trail: [trail('Created')] }],
+        [{ recordId: await nextId(def.prefix, def.pad ?? 4), module: def.key, status: 'Draft', data, siteId: site?.siteId, atmId: site?.atmId, frId: (data as any).franchiseId ?? site?.frId, version: 1, versions: [], locked: false, ext: {}, overrides: ov.overrides, createdBy: a.userId, createdByName: a.name, trail: [trail('Created'), ...(ov.changed ? [overrideTrail(ov.overrides, overrideReason)] : [])] }],
         sess(),
       )
       await audit({ entity: `Finance:${def.key}`, ref: doc!.recordId, action: `${def.label} created`, after: doc!.toObject() })
+      if (ov.changed) await auditOverrides(doc!.recordId, {}, ov.overrides, overrideReason)
       if (submit) return submitRec(doc!.recordId)
       return doc!.toObject()
     })
@@ -200,20 +257,27 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
       const doc = await load(id)
       if (doc.locked || doc.status === 'Approved') throw conflict(`${def.label} ${id} is approved and locked — request a correction`, 'LOCKED')
       if (doc.status === 'Submitted') throw conflict(`${def.label} ${id} is awaiting approval — it cannot be edited now`, 'INVALID_STATE')
-      const { atmId, siteId, ...raw } = patch as any
+      const { atmId, siteId, overrides: ovr, overrideReason, ...raw } = patch as any
       rejectComputed(raw)
       const before = doc.toObject()
       const site = await resolveSite({ atmId, siteId }, before)
       const merged = { ...before.data, ...raw } as D
-      const data = hooks.prepare ? await hooks.prepare(merged, { site, existing: before }) : merged
+      const prepared = hooks.prepare ? await hooks.prepare(merged, { site, existing: before }) : merged
+      const ov = applyOverrides(prepared, before.overrides, { overrides: ovr, overrideReason })
+      const data = ov.data
+      if (hooks.check) await hooks.check(data, { site, existing: before })
       await checkUnique(data, id)
       doc.data = data
       doc.markModified('data')
+      doc.overrides = ov.overrides
+      doc.markModified('overrides')
       if (site) Object.assign(doc, { siteId: site.siteId, atmId: site.atmId, frId: (data as any).franchiseId ?? site.frId })
       if (doc.status === 'Rejected') doc.status = 'Draft'
       doc.trail.push(trail('Edited'))
+      if (ov.changed) doc.trail.push(overrideTrail(ov.overrides, overrideReason))
       await doc.save(sess())
       await audit({ entity: `Finance:${def.key}`, ref: id, action: `${def.label} edited`, before, after: doc.toObject() })
+      if (ov.changed) await auditOverrides(id, before.overrides, ov.overrides, overrideReason)
       return doc.toObject()
     })
   }
@@ -286,7 +350,7 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
     return withTransaction(async () => {
       const doc = await load(id)
       if (doc.status !== 'Approved') throw conflict('Only approved records are corrected — edit drafts directly', 'INVALID_STATE')
-      const { atmId, siteId, ...raw } = patch as any
+      const { atmId, siteId, overrides: ovr, overrideReason, ...raw } = patch as any
       rejectComputed(raw)
       const before = doc.toObject()
       if (hooks.onCorrect) {
@@ -299,14 +363,22 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
       snapshotAndBump(doc, reason)
       const site = await resolveSite({ atmId, siteId }, before)
       const merged = { ...before.data, ...raw } as D
-      doc.data = hooks.prepare ? await hooks.prepare(merged, { site, existing: before }) : merged
+      const prepared = hooks.prepare ? await hooks.prepare(merged, { site, existing: before }) : merged
+      // the correction reason stands in for the override reason when none is given
+      const ov = applyOverrides(prepared, before.overrides, { overrides: ovr, overrideReason }, reason)
+      if (hooks.check) await hooks.check(ov.data, { site, existing: before })
+      doc.data = ov.data
       doc.markModified('data')
+      doc.overrides = ov.overrides
+      doc.markModified('overrides')
       if (site) Object.assign(doc, { siteId: site.siteId, atmId: site.atmId, frId: (doc.data as any).franchiseId ?? site.frId })
       const a = currentActor()
       Object.assign(doc, { status: 'Draft', locked: false, correctionReason: reason, approvedBy: undefined, approvedByName: undefined, approvedAt: undefined, submittedBy: undefined, correctedBy: a.userId })
       doc.trail.push(trail(`Correction opened (v${doc.version})`, reason))
+      if (ov.changed) doc.trail.push(overrideTrail(ov.overrides, overrideReason ?? reason))
       await doc.save(sess())
       await audit({ entity: `Finance:${def.key}`, ref: id, action: `${def.label} correction opened`, detail: reason, before, after: doc.toObject() })
+      if (ov.changed) await auditOverrides(id, before.overrides, ov.overrides, overrideReason ?? reason)
       return doc.toObject()
     })
   }
@@ -338,6 +410,9 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
     res.json(view(d))
   })
   r.post('/', requireRight('Finance', 'Create'), validate({ body: createBody }), async (req, res) => {
+    // overriding a calculated value is an edit of server figures: Finance Edit right as well
+    if (req.valid.body.overrides && Object.keys(req.valid.body.overrides).length && !(await canIn('Finance', 'Edit', req.auth!.role)))
+      throw forbidden(`Your role (${req.auth!.role}) cannot override calculated values.`, 'FORBIDDEN', { module: 'Finance', action: 'Edit' })
     res.status(201).json(view(await create(req.valid.body)))
   })
   r.patch('/:id', requireRight('Finance', 'Edit'), validate({ body: patchBody }), async (req, res) => {

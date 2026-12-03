@@ -3,7 +3,7 @@ import mongoose, { Schema } from 'mongoose'
 // Broadcasts (frontend data/broadcasts.ts) + push campaigns (data/pushNotifications.ts).
 
 export const BROADCAST_PRIORITIES = ['Critical', 'Urgent', 'Important', 'Normal'] as const
-export const BROADCAST_STATUSES = ['Draft', 'Pending Approval', 'Changes Requested', 'Rejected', 'Approved', 'Scheduled', 'Published'] as const
+export const BROADCAST_STATUSES = ['Draft', 'Pending Approval', 'Changes Requested', 'Rejected', 'Approved', 'Scheduled', 'Published', 'Cancelled'] as const
 export type BroadcastStatus = (typeof BROADCAST_STATUSES)[number]
 export const CHANNELS = ['In-App', 'Email', 'WhatsApp', 'SMS', 'Push', 'All Channels'] as const
 export type Audience = { allStaff: boolean; allFranchisees: boolean; roles: string[]; departments: string[]; franchiseIds: string[]; states: string[] }
@@ -37,6 +37,11 @@ export type BroadcastDoc = {
   approvedByUserId?: string
   approvedAt?: Date
   publishedAt?: Date
+  /** Set when a Scheduled / Approved broadcast is cancelled before it goes out. */
+  cancelledBy?: string
+  cancelledByUserId?: string
+  cancelledAt?: Date
+  cancelReason?: string
   history: { at: Date; by: string; action: string; detail?: string }[]
   createdAt: Date
   updatedAt: Date
@@ -71,6 +76,10 @@ const BroadcastSchema = new Schema<BroadcastDoc>(
     approvedByUserId: String,
     approvedAt: Date,
     publishedAt: Date,
+    cancelledBy: String,
+    cancelledByUserId: String,
+    cancelledAt: Date,
+    cancelReason: String,
     history: [{ _id: false, at: Date, by: String, action: String, detail: String }],
   },
   { versionKey: false, timestamps: true },

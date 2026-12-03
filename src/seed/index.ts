@@ -17,6 +17,7 @@ import { User } from '../modules/users/model.js'
 import { hashPassword } from '../modules/users/password.js'
 import { seedWorkflow } from '../modules/workflow/service.js'
 import { seedDemoFields } from './demoFields.js'
+import { ensureDefaults } from './ensureDefaults.js'
 import { seedCategories, seedFranchises, seedNetwork, seedPortability, seedSites } from './frontendData.js'
 
 export const DEMO_PASSWORD = 'Dexter@2026'
@@ -74,6 +75,7 @@ export async function seedAll(opts: SeedOptions = {}) {
   await SecuritySettingsModel.updateOne({ _id: 'default' }, { $setOnInsert: { ...DEFAULT_SECURITY_SETTINGS, updatedAt: new Date('2026-11-19T10:00:00.000Z') } }, { upsert: true })
   await seedRbac(false)
   await seedWorkflow()
+  await ensureDefaults() // TASK_ESCALATION_MANUAL template + Complaint Resolution SLA rules (same step the API runs at startup)
 
   // categories
   const cats = seedCategories()

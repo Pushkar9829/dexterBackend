@@ -7,8 +7,9 @@ import { audit } from '../audit/service.js'
 import { Employee } from '../employees/model.js'
 import { bizId, notifyRecipients } from '../projects/common.js'
 import { User } from '../users/model.js'
+import { escapeRegex } from '../../lib/pagination.js'
 import { EmailLog } from '../workflow/model.js'
-import { MailMessage, type MailDoc } from './model.js'
+import { MailMessage, MAIL_PRIORITIES, type MailDoc } from './model.js'
 
 export type ComposeInput = Partial<Pick<MailDoc, 'to' | 'cc' | 'bcc' | 'subject' | 'body' | 'priority' | 'department' | 'attachments' | 'replyTo' | 'link'>> & { scheduledAt?: string }
 
@@ -65,9 +66,12 @@ async function deliver(m: InstanceType<typeof MailMessage>) {
   const internal = await User.find({ email: { $in: all }, status: 'Active' }, { userId: 1, email: 1, role: 1 }, sess()).lean()
   const internalEmails = new Set(internal.map((u) => u.email))
   const external = all.filter((e) => !internalEmails.has(e))
+  m.msgId = m.msgId ?? m.mailId
+  m.mentions = mentionsIn(m.subject, m.body, m.fromEmail, await mentionCandidates())
+  m.mentionsScanned = true
   for (const u of internal) {
     if (u.userId === m.ownerUserId) continue
-    await MailMessage.create([{ ...m.toObject(), _id: undefined, mailId: await bizId('MAIL', 'ML', 6), ownerUserId: u.userId, folder: 'inbox', bcc: [], read: false, starred: false, archived: false, sendState: undefined, externalRecipients: [], createdAt: undefined, updatedAt: undefined }], sess())
+    await MailMessage.create([{ ...m.toObject(), _id: undefined, mailId: await bizId('MAIL', 'ML', 6), ownerUserId: u.userId, folder: 'inbox', bcc: [], read: false, starred: false, archived: false, followUp: false, followUpAt: undefined, sendState: undefined, externalRecipients: [], createdAt: undefined, updatedAt: undefined }], sess())
   }
   m.folder = 'sent'
   m.sendState = 'Sent'
@@ -127,15 +131,142 @@ export async function deliverDue(now = new Date()) {
   return { delivered: due.length }
 }
 
-export async function updateFlags(mailId: string, patch: Partial<Pick<MailDoc, 'read' | 'starred' | 'archived' | 'status' | 'priority'>>) {
+export type MailLink = { module: string; refId: string }
+export type MailPatch = Partial<Pick<MailDoc, 'read' | 'starred' | 'archived' | 'status' | 'priority'>> & {
+  /** Re-link (or unlink with null) this copy to a record after send / receipt. */
+  link?: MailLink | null
+  /** The caller's own follow-up flag on this copy. */
+  followUp?: boolean
+  followUpAt?: string | null
+  /** Explicit assignee (userId or employeeId) for every copy of the message; null clears it. */
+  assignedTo?: string | null
+}
+
+export async function updateFlags(mailId: string, patch: MailPatch) {
   return withTransaction(async () => {
     const m = await loadOwn(mailId)
+    const { link, followUp, followUpAt, assignedTo, ...flags } = patch
     const before = { read: m.read, starred: m.starred, archived: m.archived, status: m.status, priority: m.priority }
-    Object.assign(m, patch)
+    Object.assign(m, flags)
+    if (link !== undefined) {
+      const prev = m.link?.refId ? { module: m.link.module, refId: m.link.refId } : null
+      const next = link ? { module: link.module.trim(), refId: link.refId.trim() } : null
+      if (prev?.refId !== next?.refId || prev?.module !== next?.module) {
+        m.link = next ?? undefined
+        await audit({ entity: 'Mail', ref: mailId, action: next ? `Mail linked to ${next.module} ${next.refId}` : `Mail unlinked from ${prev!.module} ${prev!.refId}`, before: { link: prev }, after: { link: next } })
+      }
+    }
+    if (followUp !== undefined || followUpAt !== undefined) {
+      const on = followUp ?? (followUpAt ? true : m.followUp)
+      m.followUp = on
+      m.followUpAt = on ? (followUpAt ? new Date(followUpAt) : followUpAt === null ? undefined : m.followUpAt) : undefined
+    }
     await m.save(sess())
+    if (assignedTo !== undefined) await assign(m, assignedTo)
     if (patch.status && patch.status !== before.status) await audit({ entity: 'Mail', ref: mailId, action: `Mail status ${before.status} → ${patch.status}` })
     return m.toObject()
   })
+}
+
+/** Set / clear the assignee (userId or employeeId) on every copy of the message; an assignee without a copy gets one in their inbox. */
+async function assign(m: InstanceType<typeof MailMessage>, userId: string | null) {
+  if (m.folder === 'drafts') throw conflict('Send the draft before assigning it', 'INVALID_STATE')
+  // the assignee may be given as a userId or as an employeeId (the staff people picker lists employees)
+  const target = userId ? await User.findOne({ $or: [{ userId }, { employeeId: userId }], status: 'Active' }, { userId: 1, name: 1, email: 1 }, sess()).lean() : null
+  if (userId && !target) throw badRequest('Assignee not found or inactive', { assignedTo: 'Pick an active user' }, 'ASSIGNEE_NOT_FOUND')
+  if ((m.assignedTo ?? null) === (target?.userId ?? null)) return
+  const prev = m.assignedTo ? { userId: m.assignedTo, name: m.assignedToName } : null
+  if (!m.msgId) {
+    m.msgId = m.mailId
+    await m.save(sess())
+  }
+  const set = target ? { $set: { assignedTo: target.userId, assignedToName: target.name } } : { $unset: { assignedTo: 1, assignedToName: 1 } }
+  await MailMessage.updateMany({ msgId: m.msgId }, set, sess())
+  m.assignedTo = target?.userId
+  m.assignedToName = target?.name
+  if (target && !(await MailMessage.findOne({ msgId: m.msgId, ownerUserId: target.userId }, { _id: 1 }, sess()).lean())) {
+    await MailMessage.create([{ ...m.toObject(), _id: undefined, mailId: await bizId('MAIL', 'ML', 6), ownerUserId: target.userId, folder: 'inbox', bcc: [], read: false, starred: false, archived: false, followUp: false, followUpAt: undefined, sendState: undefined, scheduledAt: undefined, externalRecipients: [], createdAt: undefined, updatedAt: undefined }], sess())
+  }
+  if (target && target.userId !== currentActor().userId) await notifyRecipients({ module: 'Email', refId: m.threadId, text: `${currentActor().name} assigned you a mail: ${m.subject}`, recipients: [{ userId: target.userId, email: target.email }] })
+  await audit({ entity: 'Mail', ref: m.mailId, action: target ? `Mail assigned to ${target.name}` : 'Mail assignment cleared', before: { assignedTo: prev }, after: { assignedTo: target ? { userId: target.userId, name: target.name } : null } })
+}
+
+// ── Mentions ──
+type Candidate = { userId: string; email: string; first: RegExp; full: RegExp }
+const B = '[\\p{L}\\p{N}_]'
+async function mentionCandidates(): Promise<Candidate[]> {
+  const users = await User.find({ status: 'Active' }, { userId: 1, name: 1, email: 1 }, sess()).lean()
+  return users.flatMap((u) => {
+    const full = (u.name ?? '').trim().replace(/\s+/g, ' ')
+    if (!full) return []
+    const first = full.split(' ')[0]!
+    return [{ userId: u.userId, email: (u.email ?? '').toLowerCase(), first: new RegExp(`@${escapeRegex(first)}(?!${B})`, 'iu'), full: new RegExp(`(?<!${B})${escapeRegex(full).replace(/ /g, '\\s+')}(?!${B})`, 'iu') }]
+  })
+}
+/** Users mentioned as @first-name or by full name in the subject / body (HTML stripped); the sender is never "mentioned". */
+export function mentionsIn(subject: string, body: string, fromEmail: string | undefined, cands: Candidate[]) {
+  const text = `${subject ?? ''}\n${(body ?? '').replace(/<[^>]+>/g, ' ')}`
+  const from = (fromEmail ?? '').toLowerCase()
+  return cands.filter((c) => c.email !== from && (c.first.test(text) || c.full.test(text))).map((c) => c.userId)
+}
+/** Lazy backfill: compute `mentions` for this user's delivered mail that predates the field. */
+export async function backfillMentions(ownerUserId: string) {
+  const todo = await MailMessage.find({ ownerUserId, folder: { $ne: 'drafts' }, mentionsScanned: { $ne: true } }, { mailId: 1, subject: 1, body: 1, fromEmail: 1 }).limit(5000).lean()
+  if (!todo.length) return 0
+  const cands = await mentionCandidates()
+  await MailMessage.bulkWrite(todo.map((x) => ({ updateOne: { filter: { mailId: x.mailId }, update: { $set: { mentions: mentionsIn(x.subject, x.body, x.fromEmail, cands), mentionsScanned: true } } } })))
+  return todo.length
+}
+
+// ── List filters ──
+export type ListQuery = {
+  folder: 'inbox' | 'sent' | 'drafts' | 'archived' | 'starred' | 'scheduled'
+  status?: string; priority?: string; department?: string; unread?: 'true' | 'false'; refId?: string; q?: string
+  assigned?: 'me'; mentions?: 'me'; followUp?: 'true' | 'false'; att?: 'true' | 'false'; tracker?: 'ATM' | 'FIN' | 'LEG'; from?: string; to?: string
+}
+const FIN = { $or: [{ 'link.refId': /^FIN/i }, { 'link.module': /financ|payment|payout/i }] }
+const LEG = { $or: [{ 'link.refId': /^LEG/i }, { 'link.module': /legal/i }] }
+const ATM = { $or: [{ 'link.refId': /^(ATM|CMP)/i }, { 'link.module': /complaint|case|atm|site/i }] }
+/** Tracker type of the linked record, same precedence as the v2 mailbox: FIN, then LEG, then ATM. */
+const TRACKER: Record<'ATM' | 'FIN' | 'LEG', Record<string, unknown>> = { FIN, LEG: { $and: [LEG, { $nor: [FIN] }] }, ATM: { $and: [ATM, { $nor: [FIN, LEG] }] } }
+
+export async function listFilter(userId: string, q: ListQuery) {
+  const and: Record<string, unknown>[] = [{ ownerUserId: userId, deleted: false }]
+  for (const k of ['status', 'priority', 'department'] as const) if (q[k]) and.push({ [k]: q[k] })
+  if (q.unread === 'true') and.push({ read: false })
+  if (q.refId) and.push({ 'link.refId': q.refId })
+  if (q.q) {
+    const rx = new RegExp(escapeRegex(q.q), 'i')
+    and.push({ $or: ['subject', 'fromName', 'fromEmail', 'to', 'body'].map((f) => ({ [f]: rx })) })
+  }
+  and.push(q.folder === 'archived' ? { archived: true } : q.folder === 'starred' ? { starred: true } : q.folder === 'scheduled' ? { folder: 'sent', sendState: 'Scheduled' } : { folder: q.folder, archived: false })
+  if (q.assigned === 'me') {
+    const u = await User.findOne({ userId }, { email: 1 }).lean()
+    and.push({ $or: [{ assignedTo: userId }, ...(u?.email ? [{ to: u.email.toLowerCase() }] : [])] })
+  }
+  if (q.mentions === 'me') {
+    await backfillMentions(userId)
+    and.push({ mentions: userId })
+  }
+  if (q.followUp) and.push(q.followUp === 'true' ? { followUp: true } : { followUp: { $ne: true } })
+  if (q.att) and.push(q.att === 'true' ? { 'attachments.0': { $exists: true } } : { 'attachments.0': { $exists: false } })
+  if (q.tracker) and.push(TRACKER[q.tracker])
+  if (q.from || q.to) and.push({ at: { ...(q.from ? { $gte: new Date(`${q.from.slice(0, 10)}T00:00:00+05:30`) } : {}), ...(q.to ? { $lte: new Date(`${q.to.slice(0, 10)}T23:59:59.999+05:30`) } : {}) } })
+  return { $and: and }
+}
+
+/** Page of mail; sort "unread" (unread first, newest first) and "priority" (High → Low, newest first) are server-side too. */
+export async function listPage(filter: Record<string, unknown>, p: { page: number; limit: number; sort?: string }) {
+  const skip = (p.page - 1) * p.limit
+  const total = await MailMessage.countDocuments(filter)
+  let items: unknown[]
+  if (p.sort === 'priority') {
+    items = await MailMessage.aggregate([{ $match: filter }, { $addFields: { _rank: { $indexOfArray: [[...MAIL_PRIORITIES], '$priority'] } } }, { $sort: { _rank: 1, at: -1 } }, { $skip: skip }, { $limit: p.limit }, { $project: { _rank: 0 } }])
+  } else {
+    const sort = p.sort === 'unread' ? { read: 1 as const, at: -1 as const } : p.sort ?? '-at'
+    items = await MailMessage.find(filter).sort(sort).skip(skip).limit(p.limit).lean()
+  }
+  return { items, page: p.page, limit: p.limit, total, pages: Math.max(1, Math.ceil(total / p.limit)) }
 }
 
 export async function trash(mailId: string) {

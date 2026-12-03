@@ -9,6 +9,7 @@ import { Employee } from '../employees/model.js'
 import { isoDay } from '../projects/common.js'
 import { User } from '../users/model.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
+import { checkClaimItems, checkMonthlyCaps, ensureHeads } from './heads.js'
 import { APPROVAL_STAGES, HrmsAttendance, HrmsExpenseClaim, type AttendanceDoc, type ClaimDoc, type ExpenseItem } from './model.js'
 
 // ══════════════════════════════ Attendance ══════════════════════════════
@@ -107,12 +108,15 @@ async function claimantOf(userId: string) {
 
 export type ClaimInput = { segment: ClaimDoc['segment']; items: Omit<ExpenseItem, 'itemId'>[]; submit?: boolean }
 export async function createClaim(input: ClaimInput) {
+  await ensureHeads()
   return withTransaction(async () => {
     const a = currentActor()
     if (!input.items.length) throw badRequest('Add at least one expense line', undefined, 'NO_ITEMS')
+    const lines = await checkClaimItems(input.items, { submit: !!input.submit })
     const who = await claimantOf(a.userId)
+    if (input.submit) await checkMonthlyCaps(lines, { claimantUserId: a.userId, employeeId: who.employeeId, claimMonth: isoDay().slice(0, 7) })
     const claimNo = await nextClaimNo()
-    const items = input.items.map((i, n) => ({ ...i, itemId: `${claimNo}-${n + 1}` }))
+    const items = lines.map((i, n) => ({ ...i, itemId: `${claimNo}-${n + 1}` }))
     await bindFiles(items.map((i) => i.receiptFileId), 'HrmsExpense', claimNo)
     const [c] = await HrmsExpenseClaim.create([{ claimNo, segment: input.segment, source: 'Self', ...who, claimantUserId: a.userId, month: isoDay().slice(0, 7), items, amountPaise: total(items), stage: 'Senior', status: input.submit ? 'Pending' : 'Draft', approvals: [], submittedAt: input.submit ? new Date() : undefined, createdBy: a.userId }], sess())
     await audit({ entity: 'HrmsExpenseClaim', ref: claimNo, action: input.submit ? 'Expense claim submitted' : 'Expense claim drafted', after: c!.toObject() })
@@ -133,6 +137,7 @@ async function loadClaim(claimNo: string) {
 
 /** Edit a draft / rejected claim (own claims only); optional resubmission restarts the approval chain. */
 export async function updateClaim(claimNo: string, patch: { items?: Omit<ExpenseItem, 'itemId'>[]; submit?: boolean }) {
+  await ensureHeads()
   return withTransaction(async () => {
     const c = await loadClaim(claimNo)
     const a = currentActor()
@@ -141,10 +146,15 @@ export async function updateClaim(claimNo: string, patch: { items?: Omit<Expense
     const before = c.toObject()
     if (patch.items) {
       if (!patch.items.length) throw badRequest('Add at least one expense line', undefined, 'NO_ITEMS')
-      c.items = patch.items.map((i, n) => ({ ...i, itemId: `${claimNo}-${n + 1}` }))
+      c.items = (await checkClaimItems(patch.items, { submit: !!patch.submit })).map((i, n) => ({ ...i, itemId: `${claimNo}-${n + 1}` }))
       await bindFiles(c.items.map((i) => i.receiptFileId), 'HrmsExpense', claimNo)
       c.amountPaise = total(c.items)
+    } else if (patch.submit && c.source === 'Self') {
+      // a resubmission without new lines re-checks the existing ones (a head may have been deactivated or capped since)
+      await checkClaimItems(c.items, { submit: true })
     }
+    // the monthly cap per head counts this claim's lines with the claimant's other submitted / approved claims
+    if (patch.submit) await checkMonthlyCaps(c.items, { claimantUserId: c.claimantUserId, employeeId: c.employeeId, claimMonth: c.month, excludeClaimNo: c.claimNo })
     if (patch.submit) {
       c.status = 'Pending'
       c.stage = 'Senior'

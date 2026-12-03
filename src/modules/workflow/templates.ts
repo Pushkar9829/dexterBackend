@@ -4,6 +4,10 @@ import { WF_EVENTS, type EmailTemplateDoc, type WfEvent, type WfModule } from '.
 const BODY = `Dear {Assigned_To},\n\n{Module_Name} record {Record_ID} (Site {Site_ID} / ATM {ATM_ID}, {Franchise_Name}) is now "{Current_Status}".\nPending action: {Pending_Action}. Due: {Due_Date}.\n\nOpen: {Portal_Link}\n\nDexter India ERP`
 const SEED_AT = new Date('2026-11-01T10:00:00.000Z')
 
+/** TASK_ESCALATION_MANUAL wording: placeholders = the vars escalate.ts passes to fillTemplate. */
+export const ESC_SUBJECT = 'Escalation L{Escalation_Level}: {Task_ID} {Task_Title} ({Record_ID})'
+export const ESC_BODY = 'Task {Task_ID} ({Module_Name} {Record_ID}) was escalated to L{Escalation_Level} — {Escalation_Designation} by {Escalated_By}.\nReason: {Escalation_Reason}'
+
 type T = Omit<EmailTemplateDoc, 'updatedBy'>
 const t = (code: string, module: WfModule, event: WfEvent, subject: string, to: T['to'], timing: T['timing'] = 'Immediate', level = 1): T => ({
   code, name: `${module} – ${event}`, module, event, subject, body: BODY, to, cc: [], bcc: [], escalationLevel: level, timing,
@@ -29,6 +33,13 @@ export function seedTemplateList(): T[] {
     t('INSTALL_REJECT', 'Site Installation', 'Reject', 'Site {Site_LOI_Number} returned for correction', 'Assigned Employee'),
     t('INSTALL_APPROVE', 'Site Installation', 'Approve', 'Site {Site_LOI_Number} installation approved', 'Hierarchy L1'),
     t('TASK_OVERDUE', 'Work Management', 'Overdue', 'Overdue: {Task_ID} pending {Pending_Days} day(s) – escalation L{Escalation_Level}', 'Hierarchy L1', 'After overdue', 2),
+    {
+      // Manual "Escalate via hierarchy" (workflow/escalate.ts): same wording and placeholders that escalate.ts fills.
+      ...t('TASK_ESCALATION_MANUAL', 'Work Management', 'Overdue', ESC_SUBJECT, 'Hierarchy L2', 'Immediate', 2),
+      name: 'Work Management – Manual escalation',
+      body: ESC_BODY,
+      history: [{ version: 1, at: SEED_AT, by: 'System', subject: ESC_SUBJECT, body: ESC_BODY, to: 'Hierarchy L2', cc: [], bcc: [] }],
+    },
     t('TASK_ASSIGN', 'Work Management', 'Assign', 'Task {Record_ID} assigned to you – due {Due_Date}', 'Assigned Employee'),
     t('LEGAL_SUBMIT', 'Legal', 'Submit', 'Legal document {Record_ID} uploaded – verification pending ({Site_ID})', 'Assigned Employee'),
     t('LEGAL_APPROVE', 'Legal', 'Approve', 'Legal document {Record_ID} verified – {Site_ID}', 'Hierarchy L1'),

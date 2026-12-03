@@ -27,6 +27,7 @@ export const tdsCompliance = financeModule({
   site: 'required',
   body,
   computed: ['tdsDeducted'],
+  overridable: ['tdsDeducted'],
   searchFields: ['franchiseName', 'panNo', 'challanBsrCode'],
   filterFields: ['sectionCode', 'financialYear', 'complianceStatus', 'form15GStatus'],
   unique: [{ fields: ['panNo', 'sectionCode', 'financialYear'], message: 'A TDS compliance record for this PAN, section and year already exists' }],

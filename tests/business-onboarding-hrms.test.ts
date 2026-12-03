@@ -110,8 +110,8 @@ describe('hrms', () => {
   })
 
   it('expense claim: paise only, stage-wise approval Senior → HR → Admin → Finance with maker-checker', async () => {
-    expect((await api().post(`${P}/hrms/expenses`).set(auth(ops)).send({ segment: 'Field', items: [{ date: '2026-11-24', category: 'Travel & Conveyance', purpose: 'Site visit', amountPaise: 123.5 }] })).status).toBe(400)
-    const c = await api().post(`${P}/hrms/expenses`).set(auth(ops)).send({ segment: 'Field', items: [{ date: '2026-11-24', category: 'Travel & Conveyance', purpose: 'Site visit Agra', amountPaise: 45_000, route: 'Noida → Agra', km: 230 }, { date: '2026-11-24', category: 'Food & Refreshment', purpose: 'Lunch', amountPaise: 25_050 }] })
+    expect((await api().post(`${P}/hrms/expenses`).set(auth(ops)).send({ segment: 'Field', items: [{ date: '2026-11-24', category: 'Field Visit Conveyance', purpose: 'Site visit', amountPaise: 123.5 }] })).status).toBe(400)
+    const c = await api().post(`${P}/hrms/expenses`).set(auth(ops)).send({ segment: 'Field', items: [{ date: '2026-11-24', category: 'Field Visit Conveyance', purpose: 'Site visit Agra', amountPaise: 45_000, route: 'Noida → Agra', km: 230 }, { date: '2026-11-24', category: 'Field Refreshments', purpose: 'Lunch', amountPaise: 25_050 }] })
     expect(c.status).toBe(201)
     expect(c.body.amountPaise).toBe(70_050)
     expect(c.body.status).toBe('Pending')
@@ -133,9 +133,9 @@ describe('hrms', () => {
     const sum = await api().get(`${P}/hrms/expenses/summary`).set(auth(finance))
     expect(Number.isInteger(sum.body.totalPaise)).toBe(true)
     // rejected claims can be edited and resubmitted by the claimant
-    const c2 = await api().post(`${P}/hrms/expenses`).set(auth(ops)).send({ segment: 'Office', items: [{ date: '2026-11-24', category: 'Stationery', purpose: 'Files', amountPaise: 9_900 }] })
+    const c2 = await api().post(`${P}/hrms/expenses`).set(auth(ops)).send({ segment: 'Office', items: [{ date: '2026-11-24', category: 'Office Stationery', purpose: 'Files', amountPaise: 9_900 }] })
     await api().post(`${P}/hrms/expenses/${c2.body.claimNo}/decision`).set(auth(ph)).send({ decision: 'Rejected', remark: 'Attach bill' }).expect(200)
-    const re = await api().patch(`${P}/hrms/expenses/${c2.body.claimNo}`).set(auth(ops)).send({ items: [{ date: '2026-11-24', category: 'Stationery', purpose: 'Files + bill', amountPaise: 9_900, receiptName: 'bill.pdf' }], submit: true })
+    const re = await api().patch(`${P}/hrms/expenses/${c2.body.claimNo}`).set(auth(ops)).send({ items: [{ date: '2026-11-24', category: 'Office Stationery', purpose: 'Files + bill', amountPaise: 9_900, receiptName: 'bill.pdf' }], submit: true })
     expect(re.body.status).toBe('Pending')
     expect(re.body.stage).toBe('Senior')
   })

@@ -6,6 +6,8 @@ import { validate } from '../../lib/validate.js'
 import { requireRight, scopeFilter } from '../../middleware/rbac.js'
 import { ENTITY_TYPES, Franchise, KYC_STATUSES, NETWORK_STATUSES, PARENT_KINDS, TIERS } from './model.js'
 import * as svc from './service.js'
+import { addDocument, documentBody, listDocuments, profileFields, viewFranchise } from './profile.js'
+import { franchiseRequestsRouter, listForFranchiseHandler, raiseBody, raiseHandler } from './requests.js'
 
 export const franchisesRouter = Router()
 
@@ -26,22 +28,32 @@ const createBody = z.object({
   contactEmail: z.string().email().optional(),
   contactMobile: z.string().regex(/^[6-9]\d{9}$/).optional(),
 })
-const updateBody = createBody.omit({ tier: true, parent: true }).partial().extend({ nocPending: z.boolean().optional(), kyc: z.enum(KYC_STATUSES).optional() }).strict()
+const updateBody = createBody.omit({ tier: true, parent: true }).partial().extend({ nocPending: z.boolean().optional(), kyc: z.enum(KYC_STATUSES).optional(), ...profileFields }).strict()
 
 const listQuery = paginationQuery.extend({
   tier: z.enum(TIERS).optional(),
   state: z.string().optional(),
   status: z.enum(NETWORK_STATUSES).optional(),
+  /** Every status except this one (the list's "Not active" tab: notStatus=Active). */
+  notStatus: z.enum(NETWORK_STATUSES).optional(),
   kyc: z.enum(KYC_STATUSES).optional(),
   parentId: z.string().optional(),
 })
 
+/** status / notStatus combined: an exact status that is also excluded matches nothing. */
+function statusFilter(q: { status?: string; notStatus?: string }) {
+  if (q.status) return { status: q.status === q.notStatus ? { $in: [] } : q.status }
+  return q.notStatus ? { status: { $ne: q.notStatus } } : {}
+}
+
 franchisesRouter.get('/', requireRight('Franchise', 'View'), validate({ query: listQuery }), async (req, res) => {
   const q = req.valid.query
   const filter = {
-    ...pickFilters(q, ['tier', 'state', 'status', 'kyc']),
+    ...pickFilters(q, ['tier', 'state', 'kyc']),
+    ...statusFilter(q),
     ...(q.parentId ? { 'parent.id': q.parentId } : {}),
-    ...textFilter(q.q, ['name', 'frId', 'code', 'city', 'partnerCode']),
+    // Free text also matches owner and state (as the current franchise list's search did), server-side.
+    ...textFilter(q.q, ['name', 'frId', 'code', 'city', 'partnerCode', 'owner', 'state']),
     ...(await scopeFilter(req, 'frId')),
   }
   res.json(await paginate(Franchise, filter, q, { defaultSort: '-updatedAt', projection: { mappingHistory: 0, entityHistory: 0, statusHistory: 0 } }))
@@ -50,10 +62,12 @@ franchisesRouter.get('/stats', requireRight('Franchise', 'View'), async (_req, r
   const rows = await Franchise.aggregate([{ $group: { _id: { tier: '$tier', status: '$status' }, count: { $sum: 1 }, atms: { $sum: '$atms' } } }])
   res.json({ rows: rows.map((r) => ({ tier: r._id.tier, status: r._id.status, count: r.count, atms: r.atms })) })
 })
+/** Change-request queue + decisions (registered before /:frId so the path is not read as a franchise id). */
+franchisesRouter.use('/change-requests', franchiseRequestsRouter)
 franchisesRouter.get('/:frId', requireRight('Franchise', 'View'), async (req, res) => {
-  const f = await Franchise.findOne({ frId: String(req.params.frId), ...(await scopeFilter(req, 'frId')) }).lean()
+  const f = await Franchise.findOne({ frId: String(req.params.frId), ...(await scopeFilter(req, 'frId')) }).select('+bank.accountNo').lean()
   if (!f) throw notFound('Franchise')
-  res.json(f)
+  res.json(viewFranchise(f, req.auth!.role))
 })
 franchisesRouter.get('/:frId/children', requireRight('Franchise', 'View'), async (req, res) => {
   res.json({ items: await svc.childrenOf(String(req.params.frId)) })
@@ -67,7 +81,7 @@ franchisesRouter.post('/', requireRight('Franchise', 'Create'), validate({ body:
   res.status(201).json(await svc.createFranchise(req.valid.body))
 })
 franchisesRouter.patch('/:frId', requireRight('Franchise', 'Edit'), validate({ body: updateBody }), async (req, res) => {
-  res.json(await svc.updateFranchise(String(req.params.frId), req.valid.body))
+  res.json(viewFranchise(await svc.updateFranchise(String(req.params.frId), req.valid.body), req.auth!.role))
 })
 franchisesRouter.post('/:frId/status', requireRight('Franchise', 'Approve'), validate({ body: z.object({ status: z.enum(NETWORK_STATUSES), reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(await svc.changeStatus(String(req.params.frId), req.valid.body.status, req.valid.body.reason))
@@ -77,3 +91,16 @@ franchisesRouter.post('/:frId/remap', requireRight('Franchise', 'Approve'), vali
   const b = req.valid.body
   res.json(await svc.remapParent(String(req.params.frId), { kind: b.parent.kind, id: b.parent.id ?? '', name: '' }, b.reason, { approvedBy: req.auth!.name }))
 })
+
+/** Versioned documents (the files themselves are uploaded to /files first). NOC upload clears nocPending (audited). */
+franchisesRouter.get('/:frId/documents', requireRight('Franchise', 'View'), async (req, res) => {
+  const frId = String(req.params.frId)
+  if (!(await Franchise.exists({ frId }))) throw notFound('Franchise')
+  res.json({ items: await listDocuments(frId) })
+})
+franchisesRouter.post('/:frId/documents', requireRight('Franchise', 'Edit'), validate({ body: documentBody }), async (req, res) => {
+  res.status(201).json(await addDocument(String(req.params.frId), req.valid.body))
+})
+/** Change requests of this franchise (mapping / entity / staff-remap); queue + decisions at /franchises/change-requests. Rights per type. */
+franchisesRouter.get('/:frId/requests', listForFranchiseHandler)
+franchisesRouter.post('/:frId/requests', validate({ body: raiseBody }), raiseHandler)

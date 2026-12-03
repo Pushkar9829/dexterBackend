@@ -1,7 +1,10 @@
 import { env } from '../../config/env.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
-import { badRequest, conflict, notFound } from '../../lib/errors.js'
+import type { Role } from '../../config/constants.js'
+import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { escapeRegex, textFilter } from '../../lib/pagination.js'
+import { canIn } from '../rbac/service.js'
 import { logger } from '../../lib/logger.js'
 import { pushProvider } from '../../providers/push.js'
 import { providers } from '../../providers/index.js'
@@ -149,6 +152,80 @@ export async function decideBroadcast(id: string, decision: 'Approve' | 'Reject'
     await notifyRecipients({ module: 'Broadcast', refId: id, text: `Your broadcast "${b.title}" is ${b.status}${remarks ? `: ${remarks}` : ''}`, recipients: [{ userId: b.createdBy, email: author?.email }] })
     return b.toObject()
   })
+}
+
+/** Before publish, a Scheduled / Approved broadcast may be moved or cancelled by its author or a Broadcast approver. */
+async function assertCanChangeSchedule(b: InstanceType<typeof Broadcast>) {
+  if (b.status !== 'Scheduled' && b.status !== 'Approved') throw conflict(b.status === 'Published' ? 'Broadcast is already published' : `A ${b.status} broadcast cannot be rescheduled or cancelled`, 'INVALID_STATE')
+  const a = currentActor()
+  if (b.createdBy !== a.userId && !(await canIn('Broadcast', 'Approve', a.role as Role))) throw forbidden('Only the author or a Broadcast approver can reschedule or cancel this broadcast', 'NOT_ALLOWED')
+}
+
+/** Move the publish time. Only the time changes (content untouched), so the approval is kept and it stays Scheduled. */
+export async function rescheduleBroadcast(id: string, publishAt: string, reason: string) {
+  return withTransaction(async () => {
+    const b = await load(id)
+    await assertCanChangeSchedule(b)
+    const at = new Date(publishAt)
+    if (Number.isNaN(at.getTime()) || at.getTime() <= Date.now()) throw badRequest('Publish time must be in the future', undefined, 'INVALID_SCHEDULE')
+    const before = { status: b.status, publishType: b.publishType, scheduledFor: b.scheduledFor }
+    b.publishType = 'Scheduled'
+    b.scheduledFor = at
+    b.status = 'Scheduled'
+    b.history.push(hist('Rescheduled', `${before.scheduledFor ? before.scheduledFor.toISOString() : 'Instant'} → ${at.toISOString()} · ${reason} · approval by ${b.approvedBy ?? 'approver'} kept (content unchanged)`))
+    await b.save(sess())
+    await audit({ entity: 'Broadcast', ref: id, action: 'Broadcast rescheduled', detail: reason, before, after: { status: b.status, publishType: b.publishType, scheduledFor: at, approvedBy: b.approvedBy, approvedAt: b.approvedAt } })
+    return b.toObject()
+  })
+}
+
+/** Cancel before it goes out: nothing is delivered; the record stays for the history. */
+export async function cancelBroadcast(id: string, reason: string) {
+  return withTransaction(async () => {
+    const b = await load(id)
+    await assertCanChangeSchedule(b)
+    const a = currentActor()
+    const before = b.status
+    b.status = 'Cancelled'
+    b.cancelledBy = a.name
+    b.cancelledByUserId = a.userId
+    b.cancelledAt = new Date()
+    b.cancelReason = reason
+    b.history.push(hist('Cancelled', `${before} → Cancelled · ${reason}`))
+    await b.save(sess())
+    await audit({ entity: 'Broadcast', ref: id, action: 'Broadcast cancelled', detail: reason, before: { status: before, scheduledFor: b.scheduledFor }, after: { status: b.status } })
+    if (b.createdBy !== a.userId) {
+      const author = await User.findOne({ userId: b.createdBy }, { email: 1 }, sess()).lean()
+      await notifyRecipients({ module: 'Broadcast', refId: id, text: `Your broadcast "${b.title}" was cancelled by ${a.name}: ${reason}`, recipients: [{ userId: b.createdBy, email: author?.email }] })
+    }
+    return b.toObject()
+  })
+}
+
+/** List / export filter: status (one or several), priority, type, free text, audience. */
+export function listFilter(q: { status?: string[]; priority?: string; type?: string; q?: string; audience?: string }) {
+  const filter: Record<string, unknown> = {}
+  if (q.status?.length) filter.status = q.status.length === 1 ? q.status[0] : { $in: q.status }
+  if (q.priority) filter.priority = q.priority
+  if (q.type) filter.type = q.type
+  const and: Record<string, unknown>[] = []
+  const text = textFilter(q.q, ['broadcastId', 'title', 'subject', 'audienceLabel', 'createdByName'])
+  if (text.$or) and.push(text)
+  const aud = audienceFilter(q.audience)
+  if (aud) and.push(aud)
+  if (and.length) filter.$and = and
+  return filter
+}
+/** "staff" = goes to all staff; "franchisees" = all franchisees or a franchise / state pick; anything else is a
+ * department (optionally "dept:<name>"), matched when it is named or the broadcast goes to all staff. */
+export function audienceFilter(raw?: string): Record<string, unknown> | undefined {
+  const v = raw?.trim()
+  if (!v) return undefined
+  const k = v.toLowerCase()
+  if (k === 'staff' || k === 'all staff' || k === 'allstaff') return { 'audience.allStaff': true }
+  if (k === 'franchisees' || k === 'all franchisees' || k === 'allfranchisees') return { $or: [{ 'audience.allFranchisees': true }, { 'audience.states.0': { $exists: true } }, { 'audience.franchiseIds.0': { $exists: true } }] }
+  const dept = v.replace(/^dept:/i, '').trim()
+  return { $or: [{ 'audience.allStaff': true }, { 'audience.departments': new RegExp(`^${escapeRegex(dept)}$`, 'i') }] }
 }
 
 /** Publish every Scheduled broadcast whose time has come (run by a job / admin trigger). */

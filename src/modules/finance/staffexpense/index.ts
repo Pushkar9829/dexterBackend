@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { badRequest } from '../../../lib/errors.js'
 import { zDate, zPaise } from '../../payout/common.js'
 import { financeModule } from '../engine.js'
-import { requireEmployee, requireFiles, zAcc, zIfsc, zText, zUtr } from '../shared.js'
+import { requireEmployee, requireFiles, zAcc, zEmail, zIfsc, zMobile, zText, zUtr } from '../shared.js'
 
 export const EXPENSE_CATEGORIES = ['Travel & Conveyance', 'Food & Meals', 'Lodging & Hotel', 'Fuel & Mileage', 'Office Supplies', 'Client Entertainment', 'Mobile & Internet', 'Miscellaneous'] as const
 const body = z.object({
@@ -27,6 +27,10 @@ const body = z.object({
   paymentDate: zDate.optional(),
   utrNumber: zUtr.optional(),
   remarks: zText(500).optional(),
+  // contact for this payment (who to call about it)
+  contactPerson: zText(120).optional(),
+  contactMobile: zMobile.or(z.literal('')).optional(), // '' clears it
+  contactEmail: zEmail.or(z.literal('')).optional(),
   reimbursementAmount: zPaise.optional(),
 })
 /** Approved defaults to the bill amount and may not exceed it; reimbursement = max(0, approved − deduction). */
@@ -37,6 +41,7 @@ export const staffExpenses = financeModule({
   site: 'none',
   body,
   computed: ['reimbursementAmount'],
+  overridable: ['reimbursementAmount'],
   searchFields: ['empId', 'empName', 'billNumber'],
   filterFields: ['category', 'paymentStatus', 'department'],
   unique: [{ fields: ['empId', 'billNumber'], message: 'This bill number is already claimed by the employee' }],

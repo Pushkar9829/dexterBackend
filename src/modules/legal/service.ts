@@ -7,11 +7,14 @@ import { audit } from '../audit/service.js'
 import { Franchise } from '../franchises/model.js'
 import { bizId, isoDay, notifyRecipients, resolveSite, resolveSitePair } from '../projects/common.js'
 import { LEGAL_DOCS, Site, type LegalDocKey, type LegalTrack, type SiteDoc } from '../sites/model.js'
+import { withAtmMapping } from '../sites/service.js'
 import { User } from '../users/model.js'
+import { Task } from '../workflow/model.js'
 import { emitWorkflow } from '../workflow/service.js'
+import { escapeRegex } from '../../lib/pagination.js'
 import {
-  DOC_META, DOC_SEQUENCE, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc, SITE_LEGAL_KEY,
-  type AuditSource, type ChequeDoc, type CourierEntry, type DocKind, type LegalDocDoc, type OtherDocDoc, type PvcDoc, type SignedUpload,
+  DOC_META, DOC_SEQUENCE, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc, LegalSiteProfile, OTHER_REASON_STATUSES, SITE_LEGAL_KEY,
+  type AuditSource, type ChequeDoc, type CourierEntry, type DocKind, type LegalDocDoc, type OtherDocDoc, type OtherStatus, type PvcDoc, type Signatory, type SignedUpload,
 } from './model.js'
 
 const actorRole = () => {
@@ -200,16 +203,29 @@ export async function reviewUpload(docId: string, decision: 'Approved' | 'Reject
   })
 }
 
-/** Controlled correction: supersede the current version with a revised original (unlocks; reason mandatory). */
+/**
+ * Controlled correction: supersede the current version with a revised original (unlocks; reason mandatory).
+ * Allowed while a signed copy is Under Review (Legal Edit): that pending upload is closed as "Superseded" (never
+ * decided), its review task is closed, and the new version starts its normal flow (Action Required).
+ */
 export async function shareRevision(docId: string, input: { instructions: string; dueDate: string; reason: string; fileId?: string; fileName?: string }) {
   return withTransaction(async () => {
     const d = await loadDoc(docId)
-    if (d.status === 'Under Review') throw conflict('Decide the pending upload before sharing a revision', 'INVALID_STATE')
     const a = currentActor()
     const before = d.toObject()
     const v = nextVersion(d.version)
     const now = new Date()
     const m = DOC_META[d.kind]
+    const wasUnderReview = d.status === 'Under Review'
+    const pending = wasUnderReview ? d.uploads.filter((u) => !u.decision) : []
+    for (const up of pending) {
+      up.decision = 'Superseded'
+      up.reason = input.reason
+      up.reviewer = a.name
+      up.reviewerUserId = a.userId
+      up.reviewedAt = now
+    }
+    if (pending.length) d.markModified('uploads')
     for (const ver of d.versions) if (!ver.superseded?.on) ver.superseded = { on: now, reason: input.reason }
     d.versions.push({ version: v, fileId: input.fileId, file: input.fileName ?? `${m.stem}_${d.siteId}_${v.replace('.0', '')}.pdf`, pages: m.pages, createdAt: now, createdBy: a.name, sharedAt: now })
     d.markModified('versions')
@@ -221,10 +237,21 @@ export async function shareRevision(docId: string, input: { instructions: string
     d.feedback = undefined
     d.locked = false
     await d.save(sess())
+    for (const up of pending) {
+      await logEvent({ ref: d.docId, siteId: d.siteId, event: 'Superseded', outcome: 'Superseded', context: `Signed upload under review (${up.file}) superseded by revision ${v}`, version: up.version, note: input.reason })
+      await audit({ entity: 'LegalDocument', ref: d.docId, action: `Signed upload ${up.uploadId} superseded while under review`, detail: input.reason, before: { status: 'Under Review', upload: { uploadId: up.uploadId, decision: null } }, after: { upload: { uploadId: up.uploadId, decision: 'Superseded' } } })
+    }
     await logEvent({ ref: d.docId, siteId: d.siteId, event: 'Superseded', outcome: 'Superseded', context: `${before.version} replaced · ${input.reason}`, version: before.version })
     await logEvent({ ref: d.docId, siteId: d.siteId, event: 'Shared', outcome: 'Delivered', context: 'Revised original', version: v, note: input.instructions })
-    if (wasApproved) await syncSiteLegal(d.siteId, d.kind, { upload: 'Pending', verification: 'Pending', final: 'Pending', remark: `Revision ${v}: ${input.reason}` })
+    if (wasApproved || wasUnderReview) await syncSiteLegal(d.siteId, d.kind, { upload: 'Pending', verification: 'Pending', final: 'Pending', remark: `Revision ${v}: ${input.reason}` })
     await audit({ entity: 'LegalDocument', ref: d.docId, action: `Revision ${v} shared`, detail: input.reason, before: { version: before.version, status: before.status }, after: { version: v, status: d.status } })
+    // The open "Verify …" task of the superseded upload is cancelled (no new task: the franchise signs the revision).
+    if (wasUnderReview)
+      for (const t of await Task.find({ refId: d.docId, status: { $in: ['Pending', 'In Progress', 'Overdue'] } }, null, sess())) {
+        t.status = 'Cancelled'
+        t.history.push({ at: now, by: a.name, text: `Cancelled: upload superseded by revision ${v}` })
+        await t.save(sess())
+      }
     return d.toObject()
   })
 }
@@ -284,8 +311,10 @@ export async function requestESign(docId: string) {
     const d = await loadDoc(docId)
     if (d.kind !== 'AGR') throw badRequest('e-Sign is available for agreements only', undefined, 'ESIGN_NOT_SUPPORTED')
     if (d.status === 'Approved') throw conflict('Agreement is already approved', 'INVALID_STATE')
-    const fr = await Franchise.findOne({ frId: d.frId }, { owner: 1, contactEmail: 1, contactMobile: 1 }, sess()).lean()
-    const r = await esignProvider().request({ documentRef: d.docId, fileId: d.versions.at(-1)?.fileId, signer: { name: fr?.name ? `${fr.name} (authorised signatory)` : d.frId, email: fr?.contactEmail, mobile: fr?.contactMobile }, reason: `Franchise agreement ${d.version}` })
+    const fr = await Franchise.findOne({ frId: d.frId }, { name: 1, owner: 1, contactEmail: 1, contactMobile: 1 }, sess()).lean()
+    const sig = (await LegalSiteProfile.findOne({ siteId: d.siteId }, { signatory: 1 }, sess()).lean())?.signatory
+    const signer = sig?.name ? { name: sig.name, email: sig.email || fr?.contactEmail, mobile: sig.mobile || fr?.contactMobile } : { name: derivedSignatory(fr?.name) ?? d.frId, email: fr?.contactEmail, mobile: fr?.contactMobile }
+    const r = await esignProvider().request({ documentRef: d.docId, fileId: d.versions.at(-1)?.fileId, signer, reason: `Franchise agreement ${d.version}` })
     if (!r.ok) throw badRequest(r.error ?? 'e-Sign request failed', undefined, 'ESIGN_FAILED')
     d.esign = { requestId: r.requestId, status: r.status, requestedAt: new Date(), requestedBy: currentActor().name }
     await d.save(sess())
@@ -308,12 +337,66 @@ export async function refreshESign(docId: string) {
   })
 }
 
+/** Fallback signatory text when none is recorded for the site (labelled "Derived" in responses). */
+const derivedSignatory = (frName?: string) => (frName ? `${frName} (authorised signatory)` : undefined)
+
+/**
+ * Signatory of a site: the recorded authorised signatory, else the derived "<franchise> (authorised signatory)".
+ * `signatory` stays a display string (v1 compatible); `signatoryDetails` carries the recorded fields.
+ */
+export async function signatoryOf(siteId: string, frName?: string) {
+  const p = await LegalSiteProfile.findOne({ siteId }, { signatory: 1 }, sess()).lean()
+  const s = p?.signatory?.name ? p.signatory : undefined
+  return {
+    signatory: s ? s.name : derivedSignatory(frName),
+    signatorySource: s ? ('Recorded' as const) : frName ? ('Derived' as const) : null,
+    signatoryDetails: s ? { name: s.name, designation: s.designation, mobile: s.mobile, email: s.email, updatedAt: s.updatedAt, updatedBy: s.updatedBy } : null,
+  }
+}
+
+/**
+ * Franchise name + signatory display for a page of documents, in two batched reads (franchises by frId, signatory
+ * profiles by siteId) instead of one site lookup per row. Same rule as `signatoryOf`: the recorded signatory, else the
+ * derived "<franchise> (authorised signatory)".
+ */
+export async function withDocNames<T extends { siteId: string; frId?: string }>(docs: T[]) {
+  const frIds = [...new Set(docs.map((d) => d.frId).filter((x): x is string => !!x))]
+  const siteIds = [...new Set(docs.map((d) => d.siteId))]
+  const [frs, profiles] = await Promise.all([
+    frIds.length ? Franchise.find({ frId: { $in: frIds } }, { frId: 1, name: 1 }).lean() : [],
+    siteIds.length ? LegalSiteProfile.find({ siteId: { $in: siteIds }, 'signatory.name': { $nin: [null, ''] } }, { siteId: 1, 'signatory.name': 1 }).lean() : [],
+  ])
+  const names = new Map(frs.map((f) => [f.frId, f.name]))
+  const sigs = new Map(profiles.map((p) => [p.siteId, p.signatory!.name]))
+  return docs.map((d) => {
+    const franchiseName = d.frId ? names.get(d.frId) : undefined
+    const recorded = sigs.get(d.siteId)
+    return { ...d, franchiseName: franchiseName ?? null, signatory: recorded ?? derivedSignatory(franchiseName) ?? null, signatorySource: recorded ? ('Recorded' as const) : franchiseName ? ('Derived' as const) : null }
+  })
+}
+
+/** Record / change the authorised signatory of a franchise site (Legal Edit). Audited and logged on the site. */
+export async function setSignatory(ref: string, input: Signatory) {
+  return withTransaction(async () => {
+    const site = await resolveSite(ref)
+    const a = currentActor()
+    const before = await LegalSiteProfile.findOne({ siteId: site.siteId }, null, sess()).lean()
+    const sig = { name: input.name.trim(), designation: input.designation.trim(), mobile: input.mobile.trim(), email: input.email.trim().toLowerCase(), updatedAt: new Date(), updatedBy: a.name, updatedByUserId: a.userId }
+    const p = await LegalSiteProfile.findOneAndUpdate({ siteId: site.siteId }, { $set: { frId: site.frId, signatory: sig } }, { upsert: true, new: true, ...sess() }).lean()
+    const prev = before?.signatory
+    await logEvent({ ref: `SITE-${site.siteId}`, siteId: site.siteId, event: prev ? 'Signatory changed' : 'Signatory recorded', outcome: 'Recorded', context: `${sig.name}${sig.designation ? `, ${sig.designation}` : ''}`, note: prev ? `Was ${prev.name}${prev.designation ? `, ${prev.designation}` : ''}` : undefined })
+    await audit({ entity: 'LegalSiteProfile', ref: site.siteId, action: prev ? 'Authorised signatory changed' : 'Authorised signatory recorded', before: prev ? { signatory: { name: prev.name, designation: prev.designation, mobile: prev.mobile, email: prev.email } } : undefined, after: { signatory: input } })
+    return { siteId: site.siteId, ...(await signatoryOf(site.siteId, await franchiseName(site.frId))), profile: p }
+  })
+}
+
 export async function siteRecord(ref: string) {
   const site = await resolveSite(ref)
+  await withAtmMapping([site])
   const docs = await LegalDocument.find({ siteId: site.siteId }).lean()
   const fr = await Franchise.findOne({ frId: site.frId }, { name: 1, tier: 1, owner: 1, atms: 1, contactEmail: 1, contactMobile: 1 }).lean()
   return {
-    site: { siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName: fr?.name, signatory: fr?.name ? `${fr.name} (authorised signatory)` : undefined, relationshipManager: fr?.owner, contact: { phone: fr?.contactMobile ?? null, email: fr?.contactEmail ?? null }, location: site.location, address: site.address, state: site.state, district: site.district, pin: site.pin, model: site.siteType, legal: site.legal },
+    site: { siteId: site.siteId, atmId: site.atmId, atmMappedAt: site.atmMappedAt ?? null, atmMappedBy: site.atmMappedBy ?? null, frId: site.frId, franchiseName: fr?.name, ...(await signatoryOf(site.siteId, fr?.name)), relationshipManager: fr?.owner, contact: { phone: fr?.contactMobile ?? null, email: fr?.contactEmail ?? null }, location: site.location, address: site.address, state: site.state, district: site.district, pin: site.pin, model: site.siteType, legal: site.legal },
     docs: docs.sort((a, b) => DOC_SEQUENCE.indexOf(a.kind) - DOC_SEQUENCE.indexOf(b.kind)),
     readiness: readiness(docs),
     cheques: await LegalCheque.find({ siteId: site.siteId, deleted: false }).lean(),
@@ -427,16 +510,49 @@ export async function createOtherDoc(input: Omit<OtherDocDoc, 'otherId' | 'siteI
     return doc!.toObject()
   })
 }
-export async function updateOtherDoc(otherId: string, patch: Partial<OtherDocDoc>) {
+/**
+ * Update an other-document record. Field edits need Legal Edit and are refused once Verified (locked); saving a
+ * Returned record sends it back to Pending Review. `status` (+ `statusReason`) sets the status by hand:
+ * Legal Edit or Approve; Verified needs Approve and keeps maker-checker (not the person who recorded / edited it);
+ * Returned ('Action Required') and Archived need a reason. Every status change is audited and logged.
+ */
+export async function updateOtherDoc(otherId: string, patch: Partial<OtherDocDoc> & { statusReason?: string }, rights: { edit: boolean; approve: boolean } = { edit: true, approve: false }) {
   return withTransaction(async () => {
     const d = await LegalOtherDoc.findOne({ otherId, deleted: false }, null, sess())
     if (!d) throw notFound('Document')
-    if (d.status === 'Verified') throw conflict('Verified documents are locked', 'LOCKED')
+    const a = currentActor()
+    const { otherId: _o, siteId: _s, atmId: _a, frId: _f, deleted: _d, createdBy: _cb, status: wanted, statusReason, verifiedBy: _vb, verificationDate: _vd, statusChangedAt: _sca, statusChangedBy: _scb, ...rest } = patch
+    const fields = Object.keys(rest).filter((k) => (rest as Record<string, unknown>)[k] !== undefined)
+    if (fields.length && !rights.edit) throw forbidden('Your role can change the status only; editing the details needs the Legal Edit right.', 'FORBIDDEN')
+    if (fields.length && d.status === 'Verified') throw conflict('Verified documents are locked', 'LOCKED')
+    const statusChange = wanted !== undefined && wanted !== d.status
     const before = d.toObject()
-    const { otherId: _o, siteId: _s, atmId: _a, frId: _f, deleted: _d, createdBy: _cb, status: _st, verifiedBy: _vb, verificationDate: _vd, ...rest } = patch
-    Object.assign(d, rest, { updatedBy: currentActor().userId, status: d.status === 'Action Required' ? 'Pending Review' : d.status })
+    if (statusChange) {
+      if (wanted === 'Verified') {
+        if (!rights.approve) throw forbidden('Verifying a document needs the Legal Approve right.', 'FORBIDDEN')
+        if (d.createdBy === a.userId || d.updatedBy === a.userId) throw forbidden('Maker-checker: you cannot verify a document you recorded.', 'MAKER_CHECKER')
+      }
+      if (OTHER_REASON_STATUSES.includes(wanted) && !statusReason?.trim()) throw badRequest(`A reason is required to set the status to ${wanted === 'Action Required' ? 'Returned' : wanted}`, undefined, 'REASON_REQUIRED')
+    }
+    if (fields.length) Object.assign(d, rest, { updatedBy: a.userId })
+    if (statusChange) {
+      d.status = wanted!
+      d.statusReason = statusReason?.trim() || undefined
+      d.statusChangedAt = new Date()
+      d.statusChangedBy = a.name
+      if (wanted === 'Verified') {
+        d.verifiedBy = a.name
+        d.verificationDate = isoDay()
+      }
+      if (wanted === 'Action Required' && statusReason?.trim()) d.remark = statusReason.trim()
+    } else if (fields.length && d.status === 'Action Required') d.status = 'Pending Review'
     await d.save(sess())
-    await audit({ entity: 'LegalOtherDoc', ref: otherId, action: 'Document updated', before, after: d.toObject() })
+    if (statusChange) {
+      const label = (s: OtherStatus) => (s === 'Action Required' ? 'Returned' : s)
+      await logEvent({ ref: otherId, siteId: d.siteId, event: 'Status changed', outcome: wanted!, context: `${label(before.status)} → ${label(wanted!)} · ${d.category} · ${d.docTitle}`, note: statusReason?.trim() || undefined })
+      await audit({ entity: 'LegalOtherDoc', ref: otherId, action: `Document status set to ${label(wanted!)}`, detail: statusReason?.trim() || undefined, before: { status: before.status }, after: { status: d.status } })
+    }
+    if (fields.length) await audit({ entity: 'LegalOtherDoc', ref: otherId, action: 'Document updated', before, after: d.toObject() })
     return d.toObject()
   })
 }
@@ -463,8 +579,29 @@ export async function verifyOtherDoc(otherId: string, decision: 'Verified' | 'Ac
   })
 }
 
-/** Daily sweep: other documents past expiry → Expired. */
+/** Daily sweep: other documents past expiry → Expired (archived records are left as they are). */
 export async function expireOtherDocs(today = isoDay()) {
-  const r = await LegalOtherDoc.updateMany({ deleted: false, status: { $ne: 'Expired' }, expiryDate: { $ne: '', $lt: today } }, { status: 'Expired' })
+  const r = await LegalOtherDoc.updateMany({ deleted: false, status: { $nin: ['Expired', 'Archived'] }, expiryDate: { $ne: '', $lt: today } }, { status: 'Expired' })
   return { expired: r.modifiedCount }
+}
+
+/**
+ * Free-text search for the legal documents list: document / site / ATM / franchise / LOI ids, plus sites whose
+ * location / district / state / address match, franchises whose name matches, and sites whose recorded signatory
+ * matches (name, designation, mobile, email). The derived signatory is the franchise name, so it is covered too.
+ */
+export async function docSearchFilter(q?: string): Promise<Record<string, unknown>> {
+  const text = q?.trim()
+  if (!text) return {}
+  const rx = new RegExp(escapeRegex(text), 'i')
+  const [sites, frs, sigs] = await Promise.all([
+    Site.find({ $or: [{ location: rx }, { district: rx }, { state: rx }, { address: rx }, { pin: rx }] }, { siteId: 1 }).limit(5000).lean(),
+    Franchise.find({ name: rx }, { frId: 1 }).limit(2000).lean(),
+    LegalSiteProfile.find({ $or: [{ 'signatory.name': rx }, { 'signatory.designation': rx }, { 'signatory.mobile': rx }, { 'signatory.email': rx }] }, { siteId: 1 }).limit(5000).lean(),
+  ])
+  const siteIds = [...new Set([...sites, ...sigs].map((s) => s.siteId))]
+  const or: Record<string, unknown>[] = ['docId', 'siteId', 'atmId', 'frId', 'siteLoi'].map((f) => ({ [f]: rx }))
+  if (siteIds.length) or.push({ siteId: { $in: siteIds } })
+  if (frs.length) or.push({ frId: { $in: frs.map((f) => f.frId) } })
+  return { $or: or }
 }

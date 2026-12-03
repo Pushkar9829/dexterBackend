@@ -6,6 +6,7 @@ import { AppError, badRequest } from '../../../lib/errors.js'
 import { GSTIN_RE, gsp } from '../../../providers/gsp.js'
 import { pctOf, requireFranchise, zDate, zPaise } from '../../payout/common.js'
 import { financeModel, financeModule } from '../engine.js'
+import { getCompanySettings } from '../../settings/service.js'
 import { DEXTER_GSTIN, requireFiles, zFy, zMobile, zPan, zText, zUtr } from '../shared.js'
 
 // ── franchise GST mapping ────────────────────────────────────────────────
@@ -127,6 +128,7 @@ export const gstInvoices = financeModule({
   site: 'required',
   body: invoiceBody,
   computed: ['cgst', 'sgst', 'igst', 'invoiceAmount', 'totalDeductions', 'netAmount'],
+  overridable: ['cgst', 'sgst', 'igst', 'invoiceAmount', 'totalDeductions', 'netAmount'],
   searchFields: ['invoiceNumber', 'franchiseeName', 'gstNumber', 'sapCode'],
   filterFields: ['fYear', 'month', 'invoiceStatus', 'paymentStatus'],
   unique: [{ fields: ['gstNumber', 'fYear', 'invoiceNumber'], message: 'This invoice number is already recorded for this GSTIN and financial year' }],
@@ -148,14 +150,17 @@ export const gstInvoices = financeModule({
         panNumber: md?.panNumber ?? d.panNumber,
         address: d.address ?? md?.registeredAddress,
       }
-      const maths = gstMaths(filled)
-      if (filled.paidAmount > maths.netAmount) throw badRequest(`Paid amount exceeds the net payable (${maths.netAmount} paise)`, undefined, 'OVERPAID')
-      return { ...filled, ...maths }
+      return { ...filled, ...gstMaths(filled) }
+    },
+    // runs on the effective values: an overridden net payable is the one the paid amount is checked against
+    check(d) {
+      const net = d.netAmount ?? 0
+      if (d.paidAmount > net) throw badRequest(`Paid amount exceeds the net payable (${net} paise)`, undefined, 'OVERPAID')
     },
     async onApprove(rec) {
       const d = rec.data
       if (!d.gstNumber) return { irnStatus: 'Not applicable (unregistered supplier)' }
-      const r = await gsp().generateIrn({ supplierGstin: d.gstNumber, buyerGstin: DEXTER_GSTIN, invoiceNo: d.invoiceNumber, invoiceDate: d.invoiceDate, taxablePaise: d.basicAmount, cgstPaise: d.cgst ?? 0, sgstPaise: d.sgst ?? 0, igstPaise: d.igst ?? 0, totalPaise: d.invoiceAmount ?? 0 })
+      const r = await gsp().generateIrn({ supplierGstin: d.gstNumber, buyerGstin: (await getCompanySettings()).gstin || DEXTER_GSTIN, invoiceNo: d.invoiceNumber, invoiceDate: d.invoiceDate, taxablePaise: d.basicAmount, cgstPaise: d.cgst ?? 0, sgstPaise: d.sgst ?? 0, igstPaise: d.igst ?? 0, totalPaise: d.invoiceAmount ?? 0 })
       if (!r.ok) throw new AppError(422, 'GSP_ERROR', `E-invoice (IRN) generation failed: ${r.error}`, { code: r.code })
       return { irnStatus: 'Generated', irn: r.irn, ackNo: r.ackNo, ackDate: r.ackDate, signedQr: r.signedQr, gsp: gsp().name }
     },

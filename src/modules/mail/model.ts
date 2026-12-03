@@ -33,6 +33,17 @@ export type MailDoc = {
   /** Case email: the record this mail belongs to (e.g. { module: 'Complaint', refId: 'CMP-0012' }). */
   link?: { module: string; refId: string }
   externalRecipients: string[]
+  /** Groups the copies of one delivered message (the sender copy's mailId). Missing on mail delivered before it existed. */
+  msgId?: string
+  /** Per-copy follow-up flag (the owner's own reminder). */
+  followUp: boolean
+  followUpAt?: Date
+  /** Explicit assignee (userId), shared by every copy of the message; set with PATCH /mail/:id. */
+  assignedTo?: string
+  assignedToName?: string
+  /** Users mentioned in the subject / body (@first-name or full name), computed at delivery; backfilled lazily. */
+  mentions: string[]
+  mentionsScanned?: boolean
   createdAt: Date
   updatedAt: Date
 }
@@ -63,6 +74,13 @@ const MailSchema = new Schema<MailDoc>(
     replyTo: String,
     link: new Schema({ module: String, refId: String }, { _id: false }),
     externalRecipients: [String],
+    msgId: { type: String, index: true },
+    followUp: { type: Boolean, default: false },
+    followUpAt: Date,
+    assignedTo: { type: String, index: true },
+    assignedToName: String,
+    mentions: { type: [String], index: true },
+    mentionsScanned: Boolean,
   },
   { versionKey: false, timestamps: true },
 )

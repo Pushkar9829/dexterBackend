@@ -3,10 +3,13 @@ import { env } from './config/env.js'
 import { connectDb, disconnectDb, isReplicaSet } from './db/connection.js'
 import { startJobs, stopJobs } from './jobs/index.js'
 import { logger } from './lib/logger.js'
+import { ensureDefaultsOnStartup } from './seed/ensureDefaults.js'
 
 async function main() {
   await connectDb()
   if (!(await isReplicaSet())) logger.warn('MongoDB is not a replica set — transactions will fail. Start mongod with --replSet (see README).')
+  // default records older databases may lack (insert-only, idempotent; see seed/ensureDefaults.ts)
+  await ensureDefaultsOnStartup()
   const app = createApp()
   const server = app.listen(env.PORT, () => logger.info({ port: env.PORT, prefix: env.API_PREFIX }, 'Dexter ERP API listening'))
   startJobs()

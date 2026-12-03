@@ -10,6 +10,7 @@ import { env } from '../../../config/env.js'
 import { logger } from '../../../lib/logger.js'
 import { bankPayout } from '../../../providers/bankpayout.js'
 import { audit } from '../../audit/service.js'
+import { accountLabel, getCompanySettings } from '../../settings/service.js'
 import { txnForMonth } from '../../txndata/lookup.js'
 import { emitWorkflow } from '../../workflow/service.js'
 import { BeneficiaryAccount } from '../accounts/model.js'
@@ -681,6 +682,13 @@ export async function releaseBatch(batchId: string, input: { paymentMode: 'NEFT'
     const me = currentActor().userId
     // segregation of duties: the releaser is never the batch maker / submitter
     if ([b.maker, b.submittedBy].includes(me)) throw forbidden('Maker-checker: the user who created or submitted this batch cannot release it.', 'MAKER_CHECKER')
+    // the debit account must be one of the company's own bank accounts (Company settings) — matched on its release
+    // label ("Name - number") or the bare account number, and always recorded as the label
+    const want = input.debitAccount.trim()
+    const company = await getCompanySettings()
+    const debit = company.bankAccounts.find((x) => x.accountNo && (accountLabel(x) === want || x.accountNo === want))
+    if (!debit) throw badRequest(`Debit account "${want}" is not one of the company bank accounts in Company settings`, { allowed: company.bankAccounts.map(accountLabel) }, 'UNKNOWN_DEBIT_ACCOUNT')
+    input = { ...input, debitAccount: accountLabel(debit) }
     const rules = await getRules()
     // Failed lines are re-sent only when the failure came from the bank (provider sync / signed webhook) or a manual
     // failure was confirmed by a second user — a manual "Failed" alone never triggers a second payment.

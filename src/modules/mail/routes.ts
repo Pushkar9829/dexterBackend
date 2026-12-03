@@ -1,8 +1,8 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
-import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
-import { validate } from '../../lib/validate.js'
+import { paginationQuery } from '../../lib/pagination.js'
+import { validate, zIsoDate } from '../../lib/validate.js'
 import { requireRight, requireRole } from '../../middleware/rbac.js'
 import { MAIL_PRIORITIES, MAIL_STATUSES, MailMessage } from './model.js'
 import * as svc from './service.js'
@@ -11,12 +11,20 @@ import * as svc from './service.js'
 export const mailRouter = Router()
 const p = (v: unknown) => String(v)
 
-const listQ = paginationQuery.extend({ folder: z.enum(['inbox', 'sent', 'drafts', 'archived', 'starred', 'scheduled']).default('inbox'), status: z.enum(MAIL_STATUSES).optional(), priority: z.enum(MAIL_PRIORITIES).optional(), department: z.string().optional(), unread: z.enum(['true', 'false']).optional(), refId: z.string().optional() })
+/** A record a mail is linked to: the composer's link (compose / drafts / send) and the after-send re-link (PATCH /mail/:id). */
+const zLink = z.object({ module: z.string().trim().min(1).max(60), refId: z.string().trim().min(1).max(80) })
+const listQ = paginationQuery.extend({
+  folder: z.enum(['inbox', 'sent', 'drafts', 'archived', 'starred', 'scheduled']).default('inbox'), status: z.enum(MAIL_STATUSES).optional(), priority: z.enum(MAIL_PRIORITIES).optional(), department: z.string().optional(), unread: z.enum(['true', 'false']).optional(), refId: z.string().optional(),
+  // assigned=me: To includes me or explicitly assigned to me; mentions=me: @first-name / full name in subject or body
+  assigned: z.literal('me').optional(), mentions: z.literal('me').optional(), followUp: z.enum(['true', 'false']).optional(), att: z.enum(['true', 'false']).optional(), tracker: z.enum(['ATM', 'FIN', 'LEG']).optional(),
+  // date range on the mail date, IST days inclusive
+  from: zIsoDate.optional(), to: zIsoDate.optional(),
+  // also: sort=unread (unread first) and sort=priority (High → Low)
+  sort: z.string().regex(/^-?[A-Za-z0-9_.]+$/).optional(),
+})
 mailRouter.get('/', requireRight('Email', 'View'), validate({ query: listQ }), async (req, res) => {
   const q = req.valid.query
-  const base: Record<string, unknown> = { ownerUserId: req.auth!.userId, deleted: false, ...pickFilters(q, ['status', 'priority', 'department']), ...(q.unread === 'true' ? { read: false } : {}), ...(q.refId ? { 'link.refId': q.refId } : {}), ...textFilter(q.q, ['subject', 'fromName', 'fromEmail', 'to', 'body']) }
-  const folder = q.folder === 'archived' ? { archived: true } : q.folder === 'starred' ? { starred: true } : q.folder === 'scheduled' ? { folder: 'sent', sendState: 'Scheduled' } : { folder: q.folder, archived: false }
-  const page = await paginate(MailMessage, { ...base, ...folder }, q, { defaultSort: '-at' })
+  const page = await svc.listPage(await svc.listFilter(req.auth!.userId, q), q)
   const unread = await MailMessage.countDocuments({ ownerUserId: req.auth!.userId, deleted: false, folder: 'inbox', archived: false, read: false })
   res.json({ ...page, unread })
 })
@@ -35,7 +43,7 @@ const compose = z.object({
   to: z.array(z.string().max(200)).max(100).optional(), cc: z.array(z.string().max(200)).max(100).optional(), bcc: z.array(z.string().max(200)).max(100).optional(),
   subject: z.string().max(300).optional(), body: z.string().max(100_000).optional(), priority: z.enum(MAIL_PRIORITIES).optional(), department: z.string().max(60).optional(),
   attachments: z.array(z.object({ fileId: z.string().max(40).optional(), name: z.string().max(200), size: z.number().int().min(0) })).max(20).optional(), replyTo: z.string().max(40).optional(),
-  link: z.object({ module: z.string().max(60), refId: z.string().max(80) }).optional(),
+  link: zLink.optional(),
 })
 mailRouter.post('/drafts', requireRight('Email', 'Create'), validate({ body: compose }), async (req, res) => {
   res.status(201).json(await svc.saveDraft(null, req.valid.body))
@@ -53,7 +61,7 @@ mailRouter.post('/send', requireRight('Email', 'Create'), validate({ body: compo
 mailRouter.post('/run-scheduler', requireRole('Super Admin', 'Admin'), async (_req, res) => {
   res.json(await svc.deliverDue())
 })
-mailRouter.patch('/:id', requireRight('Email', 'Edit'), validate({ body: z.object({ read: z.boolean(), starred: z.boolean(), archived: z.boolean(), status: z.enum(MAIL_STATUSES), priority: z.enum(MAIL_PRIORITIES) }).partial().strict() }), async (req, res) => {
+mailRouter.patch('/:id', requireRight('Email', 'Edit'), validate({ body: z.object({ read: z.boolean(), starred: z.boolean(), archived: z.boolean(), status: z.enum(MAIL_STATUSES), priority: z.enum(MAIL_PRIORITIES), link: zLink.nullable(), followUp: z.boolean(), followUpAt: z.string().datetime({ offset: true }).nullable(), assignedTo: z.string().trim().min(1).max(40).nullable() }).partial().strict() }), async (req, res) => {
   res.json(await svc.updateFlags(p(req.params.id), req.valid.body))
 })
 mailRouter.delete('/:id', requireRight('Email', 'Delete'), async (req, res) => {

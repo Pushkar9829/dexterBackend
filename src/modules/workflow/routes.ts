@@ -8,6 +8,7 @@ import { Employee } from '../employees/model.js'
 import { User } from '../users/model.js'
 import { EmailLog, EmailTemplate, Notification, PRIORITIES, Task, TASK_STATUSES, TEMPLATE_TIMING, TEMPLATE_TO, TEMPLATE_VARS, WF_EVENTS, WF_MODULES } from './model.js'
 import * as svc from './service.js'
+import { escalateTask } from './escalate.js'
 
 export const workflowRouter = Router()
 
@@ -108,8 +109,13 @@ workflowRouter.patch(
     res.json(await svc.updateTask(String(req.params.taskId), req.valid.body))
   },
 )
-workflowRouter.post('/tasks/:taskId/assign', requireRight('Tasks', 'Assign'), validate({ body: z.object({ assignedTo: z.string().min(1) }) }), async (req, res) => {
-  res.json(await svc.updateTask(String(req.params.taskId), { assignedTo: req.valid.body.assignedTo }))
+// reason is optional for the v1 app; v2 always sends one
+workflowRouter.post('/tasks/:taskId/assign', requireRight('Tasks', 'Assign'), validate({ body: z.object({ assignedTo: z.string().min(1), reason: z.string().trim().min(3, 'Give a reason for the reassignment (at least 3 characters)').max(500).optional() }) }), async (req, res) => {
+  res.json(await svc.updateTask(String(req.params.taskId), { assignedTo: req.valid.body.assignedTo, reason: req.valid.body.reason }))
+})
+/** Manual escalation one level up the escalation matrix (reason mandatory; history + audit + email to the next level). */
+workflowRouter.post('/tasks/:taskId/escalate', requireRight('Tasks', 'Assign'), validate({ body: z.object({ reason: z.string().trim().min(3, 'Give a reason for the escalation (at least 3 characters)').max(500) }).strict() }), async (req, res) => {
+  res.json(await escalateTask(String(req.params.taskId), req.valid.body.reason))
 })
 workflowRouter.post('/tasks/:taskId/complete', requireRight('Tasks', 'Close'), validate({ body: z.object({ remarks: z.string().max(1000).optional() }) }), async (req, res) => {
   res.json(await svc.updateTask(String(req.params.taskId), { status: 'Completed', remarks: req.valid.body.remarks }))

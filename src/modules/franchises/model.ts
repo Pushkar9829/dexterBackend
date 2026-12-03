@@ -38,6 +38,12 @@ export type FranchiseDoc = {
   assignedTeam?: string
   contactEmail?: string
   contactMobile?: string
+  /** Profile extras (Network profile): validated formats; bank.accountNo is select:false and returned masked except to Finance / Admin. */
+  pan?: string
+  gstin?: string
+  registeredAddress?: string
+  pin?: string
+  bank?: { name?: string; ifsc?: string; accountNo?: string }
   mappingHistory: MappingHistory[]
   entityHistory: { at: Date; from: EntityType; to: EntityType; by: string }[]
   statusHistory: { at: Date; from: NetworkStatus; to: NetworkStatus; by: string; reason?: string }[]
@@ -71,6 +77,11 @@ const FranchiseSchema = new Schema<FranchiseDoc>(
     assignedTeam: String,
     contactEmail: String,
     contactMobile: String,
+    pan: String,
+    gstin: String,
+    registeredAddress: String,
+    pin: String,
+    bank: { name: String, ifsc: String, accountNo: { type: String, select: false } },
     mappingHistory: [{ _id: false, id: String, from: ParentSchema, to: ParentSchema, at: Date, by: String, approvedBy: String, reason: String, transferId: String }],
     entityHistory: [{ _id: false, at: Date, from: String, to: String, by: String }],
     statusHistory: [{ _id: false, at: Date, from: String, to: String, by: String, reason: String }],

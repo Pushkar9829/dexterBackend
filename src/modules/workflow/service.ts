@@ -15,6 +15,7 @@ import {
   type EmailTemplateDoc, type Priority, type TaskDoc, type WfEvent, type WfModule,
 } from './model.js'
 import { DEFAULT_MODULE_OWNERS, ESCALATION_LEVELS, seedTemplateList } from './templates.js'
+import { moduleEscalationContacts, slaHoursFor } from '../setupcfg/service.js'
 
 // ── Hierarchy ───────────────────────────────────────────────────────────
 export async function getConfig() {
@@ -66,7 +67,8 @@ const fmtDate = (d: Date) => d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata
 
 async function pickTemplate(module: string, event: WfEvent) {
   return (
-    (await EmailTemplate.findOne({ module, event, status: 'Active', code: { $not: /^GENERIC_/ } }, null, sess()).lean()) ??
+    // GENERIC_* are the fallbacks below; TASK_ESCALATION_MANUAL is read directly by the manual escalation (workflow/escalate.ts).
+    (await EmailTemplate.findOne({ module, event, status: 'Active', code: { $not: /^(GENERIC_|TASK_ESCALATION_MANUAL$)/ } }, null, sess()).lean()) ??
     (await EmailTemplate.findOne({ code: `GENERIC_${event.toUpperCase()}`, status: 'Active' }, null, sess()).lean())
   )
 }
@@ -138,12 +140,14 @@ export async function emitWorkflow(input: EmitInput) {
     const cfg = await getConfig()
     let task: TaskDoc | undefined
     if (input.nextAction) {
+      // due time: the caller's, else the active SLA rule linked to this module (Setup › SLA rules), else 24 h
+      const dueHours = input.nextAction.dueHours ?? (await slaHoursFor(module)) ?? 24
       const ownerId = input.nextAction.ownerId ?? cfg.moduleOwners[module] ?? cfg.approverEmployeeId
       const owner = await activeEmployee(ownerId)
       const [created] = await Task.create(
         [{
           taskId: await nextId('TSK', 6), module, refId, siteId: vars.Site_ID, atmId: vars.ATM_ID, frId: input.frId, title: input.nextAction.title,
-          assignedTo: owner?.employeeId ?? ownerId, assignedBy: actor.name, createdAt: now, dueAt: new Date(now.getTime() + (input.nextAction.dueHours ?? 24) * HOUR),
+          assignedTo: owner?.employeeId ?? ownerId, assignedBy: actor.name, createdAt: now, dueAt: new Date(now.getTime() + dueHours * HOUR),
           priority: input.nextAction.priority ?? 'Medium', status: 'Pending', escalationLevel: 1, emailRefs: [], history: [{ at: now, by: actor.name, text: `Created on ${event}` }],
         }],
         sess(),
@@ -180,10 +184,18 @@ export async function emitWorkflow(input: EmitInput) {
   })
 }
 
-/** Scan open tasks: mark overdue, escalate up the hierarchy and send reminder emails (§14.4). */
+/**
+ * Scan open tasks: mark overdue, escalate up the hierarchy and send reminder emails (§14.4).
+ * Reads the stored settings on every run: the per-module ladder (level / designation / afterHours) from
+ * WorkflowConfig.escalation (Setup › Hierarchy & escalation › Escalation Matrix, PATCH /workflow/config; seeded from
+ * ESCALATION_LEVELS, which is only used for a module with no stored rows), and the escalation contacts linked to the
+ * task's module at the reached level (Setup › Escalation matrix › Hierarchy, /setup-config/escalation-contacts),
+ * who are added to the overdue email.
+ */
 export async function runEscalations(nowMs = Date.now()) {
   const due = await Task.find({ status: { $in: ['Pending', 'In Progress', 'Overdue'] }, dueAt: { $lte: new Date(nowMs) } }).lean()
   const cfg = await getConfig()
+  const contacts = due.length ? await moduleEscalationContacts() : []
   const tpl = await EmailTemplate.findOne({ code: 'TASK_OVERDUE', status: 'Active' }).lean()
   let escalated = 0
   for (const t of due) {
@@ -203,10 +215,12 @@ export async function runEscalations(nowMs = Date.now()) {
         }
         const subject = tpl ? fillTemplate(tpl.subject, vars) : `Overdue: ${t.taskId} ${t.title} – escalation L${level}`
         const body = tpl ? fillTemplate(tpl.body, vars) : `Task ${t.taskId} is overdue.`
-        const emailId = await queueEmail({ tpl: tpl ?? { code: 'TASK_OVERDUE', version: 1, cc: [], bcc: [] }, module: t.module, refId: t.refId, event: 'Overdue', subject, body, recipients: rcpt ? [rcpt] : [], taskId: t.taskId })
+        const extra = contacts.filter((c) => c.level === level && c.modules.includes(t.module) && c.email.toLowerCase() !== rcpt?.email?.toLowerCase()).map((c) => c.email)
+        const recipients: (EmployeeDoc | string)[] = [...(rcpt ? [rcpt] : []), ...new Set(extra)]
+        const emailId = await queueEmail({ tpl: tpl ?? { code: 'TASK_OVERDUE', version: 1, cc: [], bcc: [] }, module: t.module, refId: t.refId, event: 'Overdue', subject, body, recipients, taskId: t.taskId })
         await Task.updateOne(
           { taskId: t.taskId },
-          { status: 'Overdue', escalationLevel: level, $push: { emailRefs: emailId, history: { at: new Date(), by: 'System', text: `Overdue → escalated to L${level}${rcpt ? ` (${rcpt.name})` : ''}` } } },
+          { status: 'Overdue', escalationLevel: level, $push: { emailRefs: emailId, history: { at: new Date(), by: 'System', text: `Overdue → escalated to L${level}${rcpt ? ` (${rcpt.name})` : ''}${extra.length ? ` + ${extra.length} escalation contact(s)` : ''}` } } },
           sess(),
         )
         await audit({ category: 'workflow', entity: t.module, ref: t.refId, action: 'Task escalated', detail: `${t.taskId} → L${level}${rcpt ? ` (${rcpt.employeeId})` : ''}`, actor: { userId: 'SYSTEM', name: 'System', role: 'System' } })
@@ -220,7 +234,7 @@ export async function runEscalations(nowMs = Date.now()) {
 }
 
 // ── Tasks ───────────────────────────────────────────────────────────────
-export async function updateTask(taskId: string, patch: { status?: 'In Progress' | 'Completed' | 'Cancelled'; remarks?: string; assignedTo?: string; dueAt?: Date; priority?: Priority }) {
+export async function updateTask(taskId: string, patch: { status?: 'In Progress' | 'Completed' | 'Cancelled'; remarks?: string; assignedTo?: string; reason?: string; dueAt?: Date; priority?: Priority }) {
   return withTransaction(async () => {
     const t = await Task.findOne({ taskId }, null, sess())
     if (!t) throw notFound('Task')
@@ -230,7 +244,8 @@ export async function updateTask(taskId: string, patch: { status?: 'In Progress'
     if (patch.assignedTo) {
       const e = await activeEmployee(patch.assignedTo)
       if (!e) throw badRequest('Assignee is not an active employee', undefined, 'INVALID_ASSIGNEE')
-      t.history.push({ at: new Date(), by: actor.name, text: `Reassigned ${t.assignedTo} → ${e.employeeId}` })
+      const why = patch.reason?.trim()
+      t.history.push({ at: new Date(), by: actor.name, text: `Reassigned ${t.assignedTo} → ${e.employeeId}${why ? `: ${why}` : ''}` })
       t.assignedTo = e.employeeId
     }
     if (patch.status) {
@@ -242,7 +257,11 @@ export async function updateTask(taskId: string, patch: { status?: 'In Progress'
     if (patch.dueAt) t.dueAt = patch.dueAt
     if (patch.priority) t.priority = patch.priority
     await t.save(sess())
-    await audit({ category: 'workflow', entity: 'Task', ref: taskId, action: 'Task updated', before, after: t.toObject() })
+    const reassigned = !!patch.assignedTo && before.assignedTo !== t.assignedTo
+    await audit({
+      category: 'workflow', entity: 'Task', ref: taskId, action: reassigned ? 'Task reassigned' : 'Task updated', before, after: t.toObject(),
+      ...(reassigned ? { detail: `${before.assignedTo} → ${t.assignedTo}${patch.reason?.trim() ? `: ${patch.reason.trim()}` : ''}` } : {}),
+    })
     return t.toObject()
   })
 }

@@ -8,7 +8,7 @@ export const PRIORITIES = ['Low', 'Medium', 'High', 'Critical'] as const
 export type Priority = (typeof PRIORITIES)[number]
 export const TEMPLATE_TO = ['Assigned Employee', 'Hierarchy L1', 'Hierarchy L2', 'Hierarchy L3', 'Approver', 'Franchise'] as const
 export const TEMPLATE_TIMING = ['Immediate', 'Before due date', 'On due date', 'After overdue', 'Scheduled'] as const
-export const TEMPLATE_VARS = ['{Module_Name}', '{Record_ID}', '{Site_ID}', '{ATM_ID}', '{Site_LOI_Number}', '{Franchise_Name}', '{Employee_Name}', '{Assigned_To}', '{Approver_Name}', '{Submission_Date}', '{Due_Date}', '{Pending_Days}', '{Current_Status}', '{Pending_Action}', '{Escalation_Level}', '{Portal_Link}', '{Task_ID}']
+export const TEMPLATE_VARS = ['{Module_Name}', '{Record_ID}', '{Site_ID}', '{ATM_ID}', '{Site_LOI_Number}', '{Franchise_Name}', '{Employee_Name}', '{Assigned_To}', '{Approver_Name}', '{Submission_Date}', '{Due_Date}', '{Pending_Days}', '{Current_Status}', '{Pending_Action}', '{Escalation_Level}', '{Portal_Link}', '{Task_ID}', '{Task_Title}', '{Escalation_Designation}', '{Escalated_By}', '{Escalation_Reason}']
 
 // ── Email templates (versioned) ──
 export type TemplateVersion = { version: number; at: Date; by: string; subject: string; body: string; to: string; cc: string[]; bcc: string[]; note?: string }

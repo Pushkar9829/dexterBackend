@@ -6,6 +6,7 @@ import { KycCase, OnboardingApplication } from '../src/modules/onboarding/model.
 import { Site } from '../src/modules/sites/model.js'
 import { Task } from '../src/modules/workflow/model.js'
 import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
+import { MASTER_FORM } from './onboarding.fixtures.js'
 
 useSeededDb()
 
@@ -64,7 +65,9 @@ describe('onboarding: approval provisions the network', () => {
   it('invalid / taken site details are skipped (approval still goes through); MF application → Master tier', async () => {
     const taken = (await Site.findOne().lean())!
     const form = { siteName: 'Agra MF', state: 'Uttar Pradesh', city: 'Agra', franchiseName: 'Agra Master Partners', contactNumber: '9876500012', email: 'agra.mf@example.com', shopOwnerName: 'Ravi Gupta', panNumber: 'ABCPG1234K', siteNumber: taken.siteId, existingAtmId: taken.atmId, pinCode: '282001' }
-    const c = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ form, submit: true, type: 'Master Franchise' })
+    // a Master application carries the master form's mandatory fields (category-aware submit check)
+    const c = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ form: { ...MASTER_FORM, ...form }, submit: true, type: 'Master Franchise' })
+    expect(c.status, JSON.stringify(c.body)).toBe(201)
     const id = c.body.appId
     const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(sub)).send({ status: 'KYC pending' })
     await KycCase.updateOne({ caseId: k.body.kycCaseId }, { status: 'Approved' })

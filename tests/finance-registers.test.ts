@@ -114,6 +114,20 @@ describe('GST', () => {
     expect(c.body.ext.irnStatus).toBe('Cancelled')
     expect(c.body.data.invoiceAmount).toBe(1180000)
   })
+  it('paid amount is checked against the overridden net payable, not the calculated one', async () => {
+    const base = { atmId: site.atmId, fYear: '2026-27', month: '2026-10', invoiceDate: '2026-11-02', basicAmount: 50000 } // net calculated 59000
+    const under = await api().post(`${P}/finance/gst-invoices`).set(auth(fin)).send({ ...base, invoiceNumber: 'TT/26-27/OV1', paidAmount: 50000, overrides: { netAmount: 40000 }, overrideReason: 'Agreed short payment' })
+    expect(under.status).toBe(400)
+    expect(under.body.error.code).toBe('OVERPAID')
+    expect(under.body.error.message).toContain('40000')
+    const over = await api().post(`${P}/finance/gst-invoices`).set(auth(fin)).send({ ...base, invoiceNumber: 'TT/26-27/OV2', paidAmount: 65000, overrides: { netAmount: 70000 }, overrideReason: 'Arrears added to net' })
+    expect(over.status).toBe(201)
+    expect(over.body.data).toMatchObject({ netAmount: 70000, paidAmount: 65000 })
+    expect(over.body.overrides.netAmount).toMatchObject({ value: 70000, computed: 59000 })
+    // an edit re-checks against the kept override
+    expect((await api().patch(`${P}/finance/gst-invoices/${over.body.recordId}`).set(auth(fin)).send({ paidAmount: 70001 })).body.error.code).toBe('OVERPAID')
+    expect((await api().patch(`${P}/finance/gst-invoices/${over.body.recordId}`).set(auth(fin)).send({ paidAmount: 70000 })).status).toBe(200)
+  })
   it('a failed IRN keeps the invoice Submitted (transaction rolled back)', async () => {
     setGsp({ name: 'down', generateIrn: async () => ({ ok: false, code: 'GSP_DOWN', error: 'IRP unavailable' }), cancelIrn: async () => ({ ok: true }) })
     const inv = await api().post(`${P}/finance/gst-invoices`).set(auth(fin)).send({ atmId: site.atmId, fYear: '2026-27', month: '2026-10', invoiceNumber: 'TT/26-27/009', invoiceDate: '2026-11-02', basicAmount: 50000, submit: true })

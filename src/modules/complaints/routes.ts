@@ -13,6 +13,9 @@ import type { OpsAction } from '../rbac/defaults.js'
 import { Site } from '../sites/model.js'
 import { assertVisible, frScope, hist, isFranchisee, opsAllowed, resolveSite, sendCsv } from '../opsintel/shared.js'
 import { CATEGORIES, COMPONENTS, Complaint, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, IMPACTS, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
+import { complaintSlaHours, complaintSlaHoursFor } from './sla.js'
+import { COMPLAINT_SLA_CATEGORY } from '../setupcfg/model.js'
+import { complaintExtrasRouter } from './extras.js'
 import { addUpdate, assignComplaint, closeComplaint, createComplaint, createMaintenance, loadComplaint, reopenComplaint, resolveComplaint } from './service.js'
 
 export const complaintsRouter = Router()
@@ -35,8 +38,9 @@ const AT_RISK_HOURS = 12
 const slaState = (c: { status: string; slaDueAt: Date; slaMet?: boolean; slaBreached: boolean }, now = Date.now()) =>
   c.status === 'Open' ? (c.slaDueAt.getTime() < now ? 'Breached' : c.slaDueAt.getTime() - now < AT_RISK_HOURS * HOUR ? 'At risk' : 'Within SLA') : c.slaMet === false ? 'Missed' : 'Met'
 
-complaintsRouter.get('/meta', VIEW, (_req, res) => {
-  res.json({ priorities: PRIORITIES, slaHours: SLA_HOURS, departments: DEPARTMENTS, escalationMatrix: ESCALATION_MATRIX, categories: CATEGORIES, components: COMPONENTS, reportingAuthorities: REPORTING_AUTHORITIES, subStatuses: SUB_STATUSES, outcomes: OUTCOMES, impacts: IMPACTS, updateKinds: UPDATE_KINDS })
+complaintsRouter.get('/meta', VIEW, async (_req, res) => {
+  // slaHours: Setup › SLA rules (Complaint Resolution) over the built-in defaults; defaultSlaHours = the built-in values.
+  res.json({ priorities: PRIORITIES, slaHours: await complaintSlaHours(), defaultSlaHours: SLA_HOURS, slaRuleCategory: COMPLAINT_SLA_CATEGORY, departments: DEPARTMENTS, escalationMatrix: ESCALATION_MATRIX, categories: CATEGORIES, components: COMPONENTS, reportingAuthorities: REPORTING_AUTHORITIES, subStatuses: SUB_STATUSES, outcomes: OUTCOMES, impacts: IMPACTS, updateKinds: UPDATE_KINDS })
 })
 
 const listQuery = paginationQuery.extend({
@@ -165,7 +169,7 @@ complaintsRouter.patch('/:id', guard('Edit'), validate({ body: z.object({ priori
     const before = { ...Object.fromEntries(keys.map((k) => [k, (c as any)[k]])), slaDueAt: c.slaDueAt }
     for (const k of keys) (c as any)[k] = patch[k]
     if (keys.includes('priority')) {
-      c.slaHours = SLA_HOURS[patch.priority as keyof typeof SLA_HOURS]
+      c.slaHours = await complaintSlaHoursFor(patch.priority as keyof typeof SLA_HOURS)
       c.slaDueAt = new Date(c.slaStartAt.getTime() + c.slaHours * HOUR)
     }
     c.history.push(hist(`Changed ${keys.join(', ')} — ${reason}`, diff))
@@ -193,3 +197,6 @@ complaintsRouter.post('/:id/close', guard('Close'), validate({ body: z.object({ 
 complaintsRouter.post('/:id/reopen', guard('Edit', ['Raise']), validate({ body: z.object({ reason: z.string().trim().min(3).max(1000) }) }), async (req, res) => {
   res.json(await reopenComplaint(String(req.params.id), req.valid.body.reason, req))
 })
+
+// Record state kept for the complaint record (notes, email log, AI review, manual escalation): see extras.ts.
+complaintsRouter.use(complaintExtrasRouter)

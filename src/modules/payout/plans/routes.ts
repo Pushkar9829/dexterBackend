@@ -50,12 +50,24 @@ const txnBody = z.object({ cash: count, nonCash: count, postCash: count, postNon
 const dedBody = z.object({ fixedFee: zPaise, negativeFixedFee: zPaise, iciciSr: zPaise, ntPenalty: zPaise, alf: zPaise, recovery: zPaise, waiver: zPaise, additionalRecovery: zPaise, credit: zPaise }).partial()
 
 export const plansRouter = Router()
-plansRouter.get('/', canView, validate({ query: paginationQuery.extend({ status: z.enum(PLAN_STATUSES).optional(), vertical: z.enum(VERTICALS).optional(), allVersions: z.enum(['true', 'false']).optional() }) }), async (req, res) => {
+/**
+ * Each listed row carries `pendingReactivation`: the re-activation request waiting on ANY version of that plan code
+ * ({ version, reason, requestedBy, requestedByName, requestedAt }) or null, so the list can badge it and refuse a second request.
+ */
+async function withPendingReactivation(items: PlanDoc[]) {
+  const codes = [...new Set(items.map((p) => p.code))]
+  const pending = codes.length ? await PayoutPlan.find({ code: { $in: codes }, reactivation: { $ne: null } }, { code: 1, version: 1, reactivation: 1 }).lean<PlanDoc[]>() : []
+  const byCode = new Map(pending.map((p) => [p.code, { version: p.version, ...p.reactivation! }]))
+  return items.map((p) => ({ ...svc.planView(p), pendingReactivation: byCode.get(p.code) ?? null }))
+}
+plansRouter.get('/', canView, validate({ query: paginationQuery.extend({ status: z.enum(PLAN_STATUSES).optional(), vertical: z.enum(VERTICALS).optional(), allVersions: z.enum(['true', 'false']).optional(), reactivationPending: z.enum(['true', 'false']).optional() }) }), async (req, res) => {
   const q = req.valid.query
-  const filter = { ...pickFilters(q, ['status', 'vertical']), ...textFilter(q.q, ['code', 'name', 'siteCategory']) }
-  if (q.allVersions === 'true') {
+  const filter: Record<string, unknown> = { ...pickFilters(q, ['status', 'vertical']), ...textFilter(q.q, ['code', 'name', 'siteCategory']) }
+  // only versions with a re-activation awaiting approval (always version rows, not latest-per-code)
+  if (q.reactivationPending === 'true') filter.reactivation = { $ne: null }
+  if (q.allVersions === 'true' || q.reactivationPending === 'true') {
     const page = await paginate(PayoutPlan, filter, q, { defaultSort: '-code' })
-    return res.json({ ...page, items: page.items.map((p) => svc.planView(p as PlanDoc)) })
+    return res.json({ ...page, items: await withPendingReactivation(page.items as PlanDoc[]) })
   }
   // latest version per code
   const all = await PayoutPlan.find(filter).sort({ code: -1, version: -1 }).lean<PlanDoc[]>()
@@ -63,7 +75,7 @@ plansRouter.get('/', canView, validate({ query: paginationQuery.extend({ status:
   for (const p of all) if (!latest.has(p.code)) latest.set(p.code, p) // sorted version desc → first is latest
   const items = [...latest.values()]
   const start = (q.page - 1) * q.limit
-  res.json({ items: items.slice(start, start + q.limit).map(svc.planView), page: q.page, limit: q.limit, total: items.length, pages: Math.max(1, Math.ceil(items.length / q.limit)) })
+  res.json({ items: await withPendingReactivation(items.slice(start, start + q.limit)), page: q.page, limit: q.limit, total: items.length, pages: Math.max(1, Math.ceil(items.length / q.limit)) })
 })
 /** Plan resolution for a site (mapping → fallback). */
 plansRouter.get('/resolve', canView, validate({ query: z.object({ atmId: z.string().min(3), month: zMonth }) }), async (req, res) => {

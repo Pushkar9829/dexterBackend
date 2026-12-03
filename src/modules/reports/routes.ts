@@ -9,6 +9,7 @@ import { audit } from '../audit/service.js'
 import { franchiseeSummary, noticesFor, staffSummary } from './dashboard.js'
 import { ReportSavedView, ReportSchedule, ReportSheetRow, SHEETS, SHEET_NAMES, type SheetId } from './model.js'
 import * as svc from './service.js'
+import * as mis from './mis.js'
 
 /** Reports hub, financial sheets, monthly MIS, saved views and schedules. Rights: right(Reports, …). */
 export const reportsRouter = Router()
@@ -73,6 +74,34 @@ reportsRouter.get('/monthly/txns/export.csv', requireRight('Reports', 'Export'),
   const out = await svc.txnsMonthly(req.valid.query.month)
   await svc.logExport(`txns/${out.month}`, out.rows.length)
   sendCsv(res, `monthly-txns-${out.month}`, ['ATM ID', 'Site ID', 'Franchise', 'State', 'Model', 'Financial', 'Non-financial', 'Total', 'Cash withdrawal (INR)'], out.rows.map((r) => [r.atmId, r.siteId, r.frId, r.state, r.model, r.financial, r.nonFinancial, r.total, (r.cashWithdrawalAmountPaise / 100).toFixed(2)]))
+})
+
+// ── Monthly MIS computed from Transaction Data / daily CBR + EOD (v2 screens /reports/monthly-txns, /reports/monthly-cbr-mis) ──
+const misText = (max: number) => z.string().trim().max(max).optional().transform((v) => v || undefined)
+reportsRouter.get('/monthly/txns-daily', requireRight('Reports', 'View'), validate({ query: z.object({ month, siteId: misText(60), atmId: misText(40).transform((v) => v?.toUpperCase()), model: misText(60), frId: misText(40) }) }), async (req, res) => {
+  const { month: m, ...f } = req.valid.query
+  res.json(await mis.txnsDaily(m, f))
+})
+reportsRouter.get('/monthly/cbr-mis/detail', requireRight('Reports', 'View'), validate({
+  query: z.object({
+    month, from: zIsoDate.optional(), to: zIsoDate.optional(), siteId: misText(60), atmId: misText(40).transform((v) => v?.toUpperCase()), frId: misText(40), status: misText(40), eod: misText(40),
+    deno: z.coerce.number().int().refine((d) => [100, 200, 500, 1000, 2000].includes(d), 'Unknown denomination').optional(), minDispense: z.coerce.number().min(0).optional(),
+  }),
+}), async (req, res) => {
+  const { month: m, ...f } = req.valid.query
+  res.json(await mis.cbrMisDetail(m, f))
+})
+
+// ── DLR2 / DLR3 sheets (per ATM; rows in report_sheet_rows) ──
+const dlrKind = z.object({ kind: z.enum(['dlr2', 'dlr3']) })
+reportsRouter.get('/dlr/:kind', requireRight('Reports', 'View'), validate({ params: dlrKind }), async (req, res) => {
+  res.json(await mis.dlrSummary(req.valid.params.kind))
+})
+reportsRouter.get('/dlr/:kind/:atmId', requireRight('Reports', 'View'), validate({ params: dlrKind.extend({ atmId: z.string().trim().min(1).max(40) }) }), async (req, res) => {
+  res.json(await mis.dlrSheet(req.valid.params.kind, req.valid.params.atmId))
+})
+reportsRouter.put('/dlr/:kind/:atmId', sheetEditor, validate({ params: dlrKind.extend({ atmId: z.string().trim().min(1).max(40) }), body: z.object({ rows: z.array(cells).max(2000) }).strict() }), async (req, res) => {
+  res.json(await mis.saveDlrSheet(req.valid.params.kind, req.valid.params.atmId, req.valid.body.rows))
 })
 
 // ── Saved views ──

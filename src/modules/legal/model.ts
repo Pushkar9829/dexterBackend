@@ -32,7 +32,8 @@ export type SignedUpload = {
   by: string
   byUserId: string
   source: AuditSource
-  decision?: 'Approved' | 'Rejected'
+  /** Superseded = a revision was shared while this upload was still under review (never decided). */
+  decision?: 'Approved' | 'Rejected' | 'Superseded'
   reason?: string
   reviewer?: string
   reviewerUserId?: string
@@ -66,7 +67,7 @@ export type LegalDocDoc = {
 }
 
 const VersionSchema = new Schema({ version: String, fileId: String, file: String, pages: Number, createdAt: Date, createdBy: String, sharedAt: Date, superseded: new Schema({ on: Date, reason: String }, { _id: false }) }, { _id: false })
-const UploadSchema = new Schema({ uploadId: String, version: String, fileId: String, file: String, sizeKb: Number, uploadedAt: Date, by: String, byUserId: String, source: { type: String, enum: AUDIT_SOURCES }, decision: { type: String, enum: ['Approved', 'Rejected'] }, reason: String, reviewer: String, reviewerUserId: String, reviewedAt: Date }, { _id: false })
+const UploadSchema = new Schema({ uploadId: String, version: String, fileId: String, file: String, sizeKb: Number, uploadedAt: Date, by: String, byUserId: String, source: { type: String, enum: AUDIT_SOURCES }, decision: { type: String, enum: ['Approved', 'Rejected', 'Superseded'] }, reason: String, reviewer: String, reviewerUserId: String, reviewedAt: Date }, { _id: false })
 const CourierSchema = new Schema({ courierId: String, direction: { type: String, enum: ['To Franchise', 'From Franchise', 'To Bank'] }, courier: String, awb: String, dispatchedAt: Date, status: { type: String, enum: COURIER_STATUSES }, deliveredAt: Date, receivedBy: String, remark: String, by: String }, { _id: false })
 
 const LegalDocSchema = new Schema<LegalDocDoc>(
@@ -224,7 +225,11 @@ export const LegalPvc = mongoose.model<PvcDoc>('LegalPvc', PvcSchema, 'legal_pvc
 
 // ── Other legal documents ──
 export const OTHER_CATEGORIES = ['Bank Mandate', 'Power of Attorney', 'NOC Clearance', 'Indemnity Bond', 'Rent Agreement', 'Board Resolution', 'Property Deed', 'Other'] as const
-export const OTHER_STATUSES = ['Verified', 'Pending Review', 'Action Required', 'Expired'] as const
+/** 'Action Required' is shown as "Returned" in the UI. Archived = kept for the record, no longer in use. */
+export const OTHER_STATUSES = ['Verified', 'Pending Review', 'Action Required', 'Expired', 'Archived'] as const
+export type OtherStatus = (typeof OTHER_STATUSES)[number]
+/** Statuses that need a reason when set by hand. */
+export const OTHER_REASON_STATUSES: OtherStatus[] = ['Action Required', 'Archived']
 export type OtherDocDoc = {
   otherId: string
   siteId: string
@@ -242,6 +247,10 @@ export type OtherDocDoc = {
   status: (typeof OTHER_STATUSES)[number]
   verifiedBy?: string
   verificationDate?: string
+  /** Reason given with the last manual status change (Returned / Archived …). */
+  statusReason?: string
+  statusChangedAt?: Date
+  statusChangedBy?: string
   documents: FileRef[]
   remark: string
   deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string
@@ -268,6 +277,9 @@ const OtherSchema = new Schema<OtherDocDoc>(
     status: { type: String, enum: OTHER_STATUSES, default: 'Pending Review' },
     verifiedBy: String,
     verificationDate: String,
+    statusReason: String,
+    statusChangedAt: Date,
+    statusChangedBy: String,
     documents: [FileRefSchema],
     remark: String,
     deleted: { type: Boolean, default: false },
@@ -280,3 +292,17 @@ const OtherSchema = new Schema<OtherDocDoc>(
   { versionKey: false, timestamps: true },
 )
 export const LegalOtherDoc = mongoose.model<OtherDocDoc>('LegalOtherDoc', OtherSchema, 'legal_other_docs')
+
+// ── Legal profile of a franchise site: the authorised signatory who signs the site's legal documents ──
+export type Signatory = { name: string; designation: string; mobile: string; email: string }
+export type LegalSiteProfileDoc = { siteId: string; frId: string; signatory?: Signatory & { updatedAt: Date; updatedBy: string; updatedByUserId: string }; createdAt: Date; updatedAt: Date }
+const LegalSiteProfileSchema = new Schema<LegalSiteProfileDoc>(
+  {
+    siteId: { type: String, required: true, unique: true },
+    frId: { type: String, required: true, index: true },
+    signatory: new Schema({ name: String, designation: String, mobile: String, email: String, updatedAt: Date, updatedBy: String, updatedByUserId: String }, { _id: false }),
+  },
+  { versionKey: false, timestamps: true },
+)
+LegalSiteProfileSchema.index({ 'signatory.name': 1 })
+export const LegalSiteProfile = mongoose.model<LegalSiteProfileDoc>('LegalSiteProfile', LegalSiteProfileSchema, 'legal_site_profiles')

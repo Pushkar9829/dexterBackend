@@ -37,8 +37,15 @@ describe('line-level hold before release', () => {
     expect((await api().post(`${P}/payout/batches/${id}/lines/${held.lineId}/hold`).set(auth(fin)).send({ reason: 'again again' })).body.error.code).toBe('INVALID_STATE')
     await api().post(`${P}/payout/batches/${id}/submit`).set(auth(sub)).expect(200)
     await api().post(`${P}/payout/batches/${id}/approve`).set(auth(adm)).send({}).expect(200)
-    const rel = await api().post(`${P}/payout/batches/${id}/release`).set(auth(adm)).send({ paymentMode: 'NEFT', debitAccount: 'Dexter Payout Account - 5012004471' })
+    // the debit account must be a company bank account from Company settings
+    const bad = await api().post(`${P}/payout/batches/${id}/release`).set(auth(adm)).send({ paymentMode: 'NEFT', debitAccount: 'Somebody Else - 9999999999' })
+    expect(bad.status).toBe(400)
+    expect(bad.body.error.code).toBe('UNKNOWN_DEBIT_ACCOUNT')
+    expect(await PayoutLine.countDocuments({ batchId: id, pay: 'Released' })).toBe(0)
+    // the bare account number is accepted and recorded as the account's label
+    const rel = await api().post(`${P}/payout/batches/${id}/release`).set(auth(adm)).send({ paymentMode: 'NEFT', debitAccount: '5012004471' })
     expect(rel.status).toBe(200)
+    expect((await PayoutBatch.findOne({ batchId: id }).lean())!.releases.at(-1)!.debitAccount).toBe('Dexter Payout Account - 5012004471')
     expect(rel.body.count).toBe(1)
     expect(rel.body.held).toBe(1)
     expect((await PayoutLine.findOne({ lineId: held.lineId }).lean())!.pay).toBe('On Hold')

@@ -9,7 +9,7 @@ export const LEGAL_VERIFICATION = ['Pending', 'Verified', 'Rejected', 'Re-upload
 export const LEGAL_FINAL = ['Complete', 'Pending'] as const
 export type Department = 'Project' | 'Legal' | 'Finance' | 'Operations' | 'Technical'
 
-/** Completion pipeline (§10.1) with the owning department (§11.1). */
+/** Completion pipeline (Â§10.1) with the owning department (Â§11.1). */
 export const COMPLETION_STEPS: { key: string; label: string; dept: Department }[] = [
   { key: 'onboarding', label: 'Franchise Onboarding (Registration, KYC, Basic info)', dept: 'Project' },
   { key: 'projectMapping', label: 'Project Mapping (Project ID, Site ID, Type, Plan)', dept: 'Project' },
@@ -34,11 +34,15 @@ export type EngineerAssignment = { engineerId: string; name: string; mobile: str
 export type ManagerAssignment = { managerId: string; name: string; empCode: string; mobile: string; email: string; department: string; reportingManager: string; mappedOn: string }
 export type TisDetails = { createdBy: string; otherName?: string; responsible: string; createdOn: string; photos: number; verification: 'Pending' | 'Verified' | 'Rejected'; verifiedBy?: string; remarks?: string }
 export type StepState = { status: StepStatus; assignedTo: string; since: Date; remark?: string; updatedAt?: Date; updatedBy?: string }
-export type LegalTrack = { upload: (typeof LEGAL_UPLOAD)[number]; verification: (typeof LEGAL_VERIFICATION)[number]; final: (typeof LEGAL_FINAL)[number]; fileId?: string; remark?: string; uploadedBy?: string; verifiedBy?: string; updatedAt?: Date; updatedBy?: string }
+export type LegalTrack = { upload: (typeof LEGAL_UPLOAD)[number]; verification: (typeof LEGAL_VERIFICATION)[number]; final: (typeof LEGAL_FINAL)[number]; fileId?: string; /** Original name of the stored file (from /files), shown on the Legal tab. */ fileName?: string; remark?: string; uploadedBy?: string; verifiedBy?: string; updatedAt?: Date; updatedBy?: string }
 
 export type SiteDoc = {
   siteId: string
   atmId: string
+  /** When the current ATM ID was mapped to the site (set on create / ATM ID change; lazily backfilled for older sites). */
+  atmMappedAt?: Date
+  /** Who mapped it (actor name; "System" for a backfill from createdAt). */
+  atmMappedBy?: string
   projectId: string
   frId: string
   projectType: string
@@ -85,6 +89,8 @@ const SiteSchema = new Schema<SiteDoc>(
   {
     siteId: { type: String, required: true, unique: true, trim: true },
     atmId: { type: String, required: true, unique: true, trim: true, uppercase: true },
+    atmMappedAt: Date,
+    atmMappedBy: String,
     projectId: { type: String, index: true },
     frId: { type: String, required: true, index: true },
     projectType: String,

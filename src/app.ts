@@ -19,14 +19,21 @@ import { categoriesRouter } from './modules/categories/routes.js'
 import { employeesRouter } from './modules/employees/routes.js'
 import { filesRouter } from './modules/files/routes.js'
 import { franchisesRouter } from './modules/franchises/routes.js'
+import { netregRouter } from './modules/netreg/routes.js'
+import { apnaAppRouter } from './modules/apnaapp/routes.js'
 import { myDevicesRouter } from './modules/devices/push.js'
 import { myRouter } from './modules/me/routes.js'
 import { rbacRouter } from './modules/rbac/routes.js'
 import { securityRouter } from './modules/security/routes.js'
+import { settingsRouter } from './modules/settings/routes.js'
 import { sitesRouter } from './modules/sites/routes.js'
+import { supportRouter } from './modules/support/routes.js'
 import { exitsRouter, transfersRouter } from './modules/transfers/routes.js'
 import { usersRouter } from './modules/users/routes.js'
 import { notificationsRouter, workflowRouter } from './modules/workflow/routes.js'
+import { setupConfigRouter } from './modules/setupcfg/routes.js'
+import { opsDashRouter } from './modules/opsdash/routes.js'
+import { siteMetaRouter } from './modules/sitemeta/routes.js'
 import * as opsA from './modules/phases/operations.js'
 import * as opsB from './modules/phases/operations2.js'
 import * as business from './modules/phases/business.js'
@@ -62,6 +69,7 @@ export function createApp() {
   })
   api.use('/webhooks', bankWebhookRouter) // HMAC-signed, no user session
   api.use('/auth', authRouter)
+  api.use('/netreg', netregRouter) // network registrations: public activation-link routes, the rest authenticate + staff-only inside
 
   // everything below requires a live session
   api.use(authenticate)
@@ -71,6 +79,7 @@ export function createApp() {
   api.use('/notifications', notificationsRouter)
   api.use('/my/devices', myDevicesRouter) // any signed-in user (before the franchise-only /my router)
   api.use('/my', myRouter)
+  api.use('/support', supportRouter) // support tickets: any signed-in user (own tickets); desk = Super Admin / Admin / Sub-Admin
 
   // staff-only (Franchise users use the mobile app / self-service routes — routeBlock)
   api.use('/security', blockFranchisee, securityRouter)
@@ -78,10 +87,16 @@ export function createApp() {
   api.use('/users', blockFranchisee, usersRouter)
   api.use('/employees', blockFranchisee, employeesRouter)
   api.use('/franchises', blockFranchisee, franchisesRouter)
+  api.use('/apna-app', blockFranchisee, apnaAppRouter) // Franchise View / Create / Edit / Delete
+  api.use('/settings', blockFranchisee, settingsRouter) // company settings: GET any staff, PUT Super Admin / Admin
   api.use('/sites', blockFranchisee, sitesRouter)
   api.use('/transfers', blockFranchisee, transfersRouter)
   api.use('/exits', blockFranchisee, exitsRouter)
   api.use('/workflow', blockFranchisee, workflowRouter)
+  api.use('/setup-config', blockFranchisee, setupConfigRouter) // Setup SLA rules / escalation contacts / org units / schedules: GET staff, writes Super Admin / Admin
+
+  api.use('/ops-dash', blockFranchisee, opsDashRouter) // Complaints › Operations dashboard work items: GET Complaints View, writes Complaints Edit
+  api.use('/site-meta', blockFranchisee, siteMetaRouter) // Master Data custom fields / column prefs / reminders / per-user drafts
 
   // Phase 2-4 modules (each mounts its own routers with its own guards)
   opsA.mount(api)

@@ -9,9 +9,10 @@ import { audit } from '../audit/service.js'
 import { activeEmployee, emitWorkflow } from '../workflow/service.js'
 import { assertOwnSite, assertVisible, franchiseName, hist, isFranchisee, resolveSite } from '../opsintel/shared.js'
 import {
-  CATEGORIES, channelFor, Complaint, DEFAULT_COMPONENT, DEPARTMENT_FOR, ESCALATION_MATRIX, MaintenanceTask, RESPONSE_MIN, SLA_HOURS,
+  CATEGORIES, channelFor, Complaint, DEFAULT_COMPONENT, DEPARTMENT_FOR, ESCALATION_MATRIX, MaintenanceTask, RESPONSE_MIN,
   type ComplaintDoc, type Department, type Priority,
 } from './model.js'
+import { complaintSlaHoursFor } from './sla.js'
 
 export type ComplaintInput = {
   atmOrSite: string; category: string; subcategory: string; priority: Priority; title: string; details: string; reportingAuthority?: string; component?: string; department?: Department
@@ -39,7 +40,7 @@ export async function createComplaint(input: ComplaintInput, req: Request) {
     const receivedAt = input.receivedAt && !fr ? input.receivedAt : new Date()
     if (receivedAt.getTime() > Date.now() + MIN) throw badRequest('Received time cannot be in the future', undefined, 'INVALID_DATE')
     const authority = fr ? 'Franchise representative (FR)' : (input.reportingAuthority ?? 'Internal monitoring (NOC)')
-    const slaHours = SLA_HOURS[input.priority]
+    const slaHours = await complaintSlaHoursFor(input.priority)
     const complaintId = await nextId('CMP', 6)
     const [c] = await Complaint.create(
       [{
@@ -157,6 +158,7 @@ export async function reopenComplaint(id: string, reason: string, req: Request) 
     c.hdValidation = false
     c.frSignOff = false
     c.slaStartAt = now
+    c.slaHours = await complaintSlaHoursFor(c.priority) // a reopen restarts the clock on the current rule
     c.slaDueAt = new Date(now.getTime() + c.slaHours * HOUR)
     c.slaBreached = false
     c.escalationLevel = 1

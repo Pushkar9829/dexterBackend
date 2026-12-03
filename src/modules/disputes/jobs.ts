@@ -12,10 +12,12 @@ import { User } from '../users/model.js'
 import { Task } from '../workflow/model.js'
 import { activeEmployee, emitWorkflow, getConfig, queueEmail } from '../workflow/service.js'
 import { runComplaintSla } from '../complaints/service.js'
+import { storedReminderPlan } from '../setupcfg/service.js'
 import { Chargeback, RESPONSE_WINDOW_HOURS, type ChargebackDoc } from './model.js'
 
 // ── Response-window reminders ────────────────────────────────────────────
 export type ReminderPlan = { franchise: number; crm: number }
+/** Env defaults — the seed of Setup › Notifications › Schedules (chargeback_franchise / chargeback_crm). */
 export const reminderPlan = (): ReminderPlan => ({ franchise: env.CHARGEBACK_REMINDERS_FRANCHISE, crm: env.CHARGEBACK_REMINDERS_CRM })
 
 /**
@@ -80,8 +82,12 @@ async function sendOne(cb: ChargebackDoc, audience: 'Franchise' | 'CRM', seq: nu
   return sent
 }
 
-/** Sends due reminders for chargebacks still awaiting the franchise response (inside the 24-hour window). */
-export async function sendChargebackReminders(nowMs = Date.now(), plan: ReminderPlan = reminderPlan()) {
+/**
+ * Sends due reminders for chargebacks still awaiting the franchise response (inside the 24-hour window).
+ * Per-day counts come from the stored notification schedules (Setup › Notifications › Schedules) unless a plan is given.
+ */
+export async function sendChargebackReminders(nowMs = Date.now(), given?: ReminderPlan) {
+  const plan = given ?? (await storedReminderPlan())
   if (!plan.franchise && !plan.crm) return { scanned: 0, sent: 0 }
   const open = await Chargeback.find({ status: 'Awaiting Franchise Response', responseDueAt: { $gt: new Date(nowMs) } }).lean()
   let sent = 0

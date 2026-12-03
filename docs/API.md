@@ -211,7 +211,7 @@ Stages: 0 Transfer Request → 1 NOC Submission → 2 New Parent Acceptance → 
 | GET | `/workflow/tasks` | right(Tasks, View) | filters `status`, `module`, `assignedTo`, `refId`, `mine` |
 | GET | `/workflow/tasks/:taskId` | right(Tasks, View) | |
 | PATCH | `/workflow/tasks/:taskId` | right(Tasks, Edit) | status In Progress / Cancelled, remarks, dueAt, priority |
-| POST | `/workflow/tasks/:taskId/assign` | right(Tasks, Assign) | `{assignedTo}` |
+| POST | `/workflow/tasks/:taskId/assign` | right(Tasks, Assign) | `{assignedTo, reason}` (reason 3–500 chars; optional for v1 compatibility, the v2 dialog always sends it) |
 | POST | `/workflow/tasks/:taskId/complete` | right(Tasks, Close) | |
 | GET | `/workflow/emails` | right(Email, View) | email log |
 | GET | `/workflow/config` | right(Setup, View) | escalation ladder, module owners, approver |

@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { badRequest } from '../../../lib/errors.js'
 import { zDate, zPaise } from '../../payout/common.js'
 import { financeModule } from '../engine.js'
-import { requireEmployee, zAcc, zIfsc, zText, zUtr } from '../shared.js'
+import { requireEmployee, zAcc, zEmail, zIfsc, zMobile, zText, zUtr } from '../shared.js'
 
 export const SALARY_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'] as const
 const body = z.object({
@@ -31,6 +31,10 @@ const body = z.object({
   paymentDate: zDate.optional(),
   utrNumber: zUtr.optional(),
   remarks: zText(500).optional(),
+  // contact for this payment (who to call about it)
+  contactPerson: zText(120).optional(),
+  contactMobile: zMobile.or(z.literal('')).optional(), // '' clears it
+  contactEmail: zEmail.or(z.literal('')).optional(),
   grossSalary: zPaise.optional(),
   totalDeductions: zPaise.optional(),
   netSalary: zPaise.optional(),
@@ -48,6 +52,7 @@ export const salaries = financeModule({
   site: 'none',
   body,
   computed: ['grossSalary', 'totalDeductions', 'netSalary'],
+  overridable: ['grossSalary', 'totalDeductions', 'netSalary'],
   searchFields: ['empId', 'empName', 'department'],
   filterFields: ['fYear', 'month', 'paymentStatus', 'department'],
   unique: [{ fields: ['empId', 'fYear', 'month'], message: 'A salary record for this employee and month already exists' }],

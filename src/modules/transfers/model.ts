@@ -19,6 +19,8 @@ export type TransferDoc = {
   requestedByUserId?: string
   subjectIds: string[]
   siteIds: string[]
+  /** SMF subject with scope "MF": only these MFs of the SMF move (empty = the SMF's whole network). */
+  memberIds: string[]
   targetFrId?: string
   scope: (typeof TRANSFER_SCOPES)[number]
   current: ParentRef
@@ -52,6 +54,7 @@ const TransferSchema = new Schema<TransferDoc>(
     requestedByUserId: { type: String, index: true },
     subjectIds: { type: [String], index: true },
     siteIds: { type: [String], default: [] },
+    memberIds: { type: [String], default: [] },
     targetFrId: String,
     scope: { type: String, enum: TRANSFER_SCOPES, required: true },
     current: Parent,
@@ -85,6 +88,9 @@ export type ExitDoc = {
   requestedBy: string
   requestedByUserId?: string
   reason: string
+  /** Requested effective date (YYYY-MM-DD) and remark, as entered on the exit form. */
+  effectiveDate?: string
+  remark?: string
   networkTo?: ParentRef
   settlementCleared: boolean
   documentsReturned: boolean
@@ -105,6 +111,8 @@ const ExitSchema = new Schema<ExitDoc>(
     requestedBy: String,
     requestedByUserId: String,
     reason: String,
+    effectiveDate: String,
+    remark: String,
     networkTo: Parent,
     settlementCleared: { type: Boolean, default: false },
     documentsReturned: { type: Boolean, default: false },

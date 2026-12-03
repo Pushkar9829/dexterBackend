@@ -1,7 +1,9 @@
+import { StoredFile } from '../files/model.js'
 import type { MasterAccess } from '../../config/constants.js'
 import { afterCommit, sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { AuditLog } from '../audit/model.js'
 import { audit } from '../audit/service.js'
 import { Franchise } from '../franchises/model.js'
 import { raiseAlert } from '../security/service.js'
@@ -38,7 +40,7 @@ export async function createSite(input: CreateSiteInput) {
     const steps = Object.fromEntries(COMPLETION_STEPS.map((c, i) => [c.key, { status: (i === 0 ? 'Pending' : 'Not Started') as StepStatus, assignedTo: '', since: now }]))
     const legal = Object.fromEntries(LEGAL_DOCS.map((d) => [d, { upload: 'Pending', verification: 'Pending', final: 'Pending' }])) as Record<LegalDocKey, LegalTrack>
     const [site] = await Site.create(
-      [{ ...input, atmId, projectId: input.projectId ?? `PRJ-${now.getFullYear()}-${input.siteId}`, investment: input.investment ?? 0, operational: false, monthlyTxns: 0, steps, legal, installation: 'Not Started', accountHistory: [], payoutHistory: [], engineerHistory: [], managerHistory: [], franchiseHistory: [], createdBy: actor.userId }],
+      [{ ...input, atmId, atmMappedAt: now, atmMappedBy: actor.name, projectId: input.projectId ?? `PRJ-${now.getFullYear()}-${input.siteId}`, investment: input.investment ?? 0, operational: false, monthlyTxns: 0, steps, legal, installation: 'Not Started', accountHistory: [], payoutHistory: [], engineerHistory: [], managerHistory: [], franchiseHistory: [], createdBy: actor.userId }],
       sess(),
     )
     await audit({ entity: 'Site', ref: site!.siteId, action: 'Site created', after: site!.toObject() })
@@ -56,12 +58,46 @@ export async function updateSiteBase(siteId: string, patch: Partial<Pick<SiteDoc
       const atmId = patch.atmId.toUpperCase()
       if (await Site.findOne({ atmId }, { _id: 1 }, sess())) throw conflict(`ATM ID ${atmId} is already mapped to another site`, 'ATM_ID_TAKEN')
       s.atmId = atmId
+      s.atmMappedAt = new Date()
+      s.atmMappedBy = currentActor().name
     }
     for (const k of BASE_EDITABLE) if (patch[k] !== undefined) (s as any)[k] = patch[k]
     await s.save(sess())
     await audit({ entity: 'Site', ref: siteId, action: 'Site details updated', before, after: s.toObject() })
     return s.toObject()
   })
+}
+
+type AtmMappable = { siteId: string; atmId?: string; atmMappedAt?: Date; atmMappedBy?: string; createdAt?: Date }
+/**
+ * "ATM mapped on" for sites saved before atmMappedAt existed: the latest audited change of the ATM ID (the
+ * "Site created" entry counts), else the site's createdAt. Filled in on the given objects and persisted once
+ * (only while still missing, without touching updatedAt).
+ */
+export async function withAtmMapping<T extends AtmMappable>(sites: T[]): Promise<T[]> {
+  const missing = sites.filter((s) => !s.atmMappedAt && s.atmId)
+  if (!missing.length) return sites
+  const ids = missing.map((s) => s.siteId)
+  const changes: { _id: string; at: Date; by?: string }[] = await AuditLog.aggregate([
+    { $match: { entity: 'Site', ref: { $in: ids }, outcome: 'success', 'diff.path': 'atmId' } },
+    { $sort: { at: -1 } },
+    { $group: { _id: '$ref', at: { $first: '$at' }, by: { $first: '$actor.name' } } },
+  ])
+  const audited = new Map(changes.map((c) => [c._id, c]))
+  const noDate = missing.filter((s) => !audited.has(s.siteId) && !s.createdAt).map((s) => s.siteId)
+  const created = new Map(noDate.length ? (await Site.find({ siteId: { $in: noDate } }, { siteId: 1, createdAt: 1 }).lean()).map((x) => [x.siteId, x.createdAt]) : [])
+  const ops: Parameters<typeof Site.bulkWrite>[0] = []
+  for (const s of missing) {
+    const c = audited.get(s.siteId)
+    const at = c?.at ?? s.createdAt ?? created.get(s.siteId)
+    if (!at) continue
+    const by = c?.by ?? 'System (site created)'
+    s.atmMappedAt = at
+    s.atmMappedBy = by
+    ops.push({ updateOne: { filter: { siteId: s.siteId, atmMappedAt: { $exists: false } }, update: { $set: { atmMappedAt: at, atmMappedBy: by } }, timestamps: false } })
+  }
+  if (ops.length) await Site.bulkWrite(ops, { ordered: false })
+  return sites
 }
 
 /** Account mapping (§9.1): the previous mapping is moved to accountHistory, never overwritten. */
@@ -261,6 +297,12 @@ export async function updateLegal(siteId: string, doc: LegalDocKey, patch: Parti
     const actor = currentActor()
     const prev = s.legal[doc] ?? { upload: 'Pending', verification: 'Pending', final: 'Pending' }
     const next: LegalTrack = { ...prev, ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)), updatedAt: new Date(), updatedBy: actor.name }
+    if (patch.fileId) {
+      // the file must exist in /files; its original name is kept on the track (Legal tab "File" column)
+      const file = await StoredFile.findOne({ fileId: patch.fileId }, { _id: 0, originalName: 1 }).lean()
+      if (!file) throw badRequest('The uploaded file was not found. Upload it again.', undefined, 'FILE_NOT_FOUND')
+      next.fileName = file.originalName
+    }
     if (next.final === 'Complete' && (next.upload !== 'Uploaded' || next.verification !== 'Verified')) throw badRequest('A document can be marked complete only after it is uploaded and verified', undefined, 'LEGAL_SEQUENCE')
     if (patch.upload === 'Uploaded' && prev.upload !== 'Uploaded') next.uploadedBy = actor.userId
     if (patch.verification && patch.verification !== 'Pending') {

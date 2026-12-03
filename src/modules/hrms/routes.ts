@@ -7,6 +7,7 @@ import { requireRight } from '../../middleware/rbac.js'
 import { canIn } from '../rbac/service.js'
 import { sendCsv } from '../projects/common.js'
 import { APPROVAL_STAGES, ATTENDANCE_STATUSES, CLAIM_STATUSES, EXPENSE_SEGMENTS, EXPENSE_SOURCES, HrmsAttendance, HrmsExpenseClaim, PAYMENT_MODES } from './model.js'
+import * as heads from './heads.js'
 import * as leave from './leave.js'
 import * as svc from './service.js'
 
@@ -84,6 +85,26 @@ hrmsRouter.patch('/expenses/:claimNo', requireRight('HRMS', 'Create'), validate(
 })
 hrmsRouter.post('/expenses/:claimNo/decision', requireRight('HRMS', 'Approve'), validate({ body: z.object({ decision: z.enum(['Approved', 'Rejected']), remark: z.string().max(500).optional() }) }), async (req, res) => {
   res.json(await svc.decideClaim(p(req.params.claimNo), req.valid.body.decision, req.valid.body.remark))
+})
+
+// ── Expense heads master ── read: every HRMS user (claim form); write: HRMS Edit (HR / Admin).
+const zMoney = z.number().int().positive().max(100_000_000).nullable()
+const headBody = z.object({ name: z.string().trim().min(2).max(80), category: z.enum(heads.HEAD_CATEGORIES), singleLimitPaise: zMoney, monthlyCapPaise: zMoney, receiptMandatory: z.boolean(), active: z.boolean(), applicableTo: z.enum(heads.APPLICABLE_TO), notes: z.string().trim().max(300) })
+hrmsRouter.get('/expense-heads', requireRight('HRMS', 'View'), validate({ query: z.object({ active: z.enum(['true', 'false']).optional(), category: z.enum(heads.HEAD_CATEGORIES).optional(), q: z.string().trim().max(80).optional() }) }), async (req, res) => {
+  const q = req.valid.query
+  res.json({ items: await heads.listHeads({ active: q.active === undefined ? undefined : q.active === 'true', category: q.category, q: q.q }) })
+})
+hrmsRouter.post('/expense-heads', requireRight('HRMS', 'Edit'), validate({ body: headBody.partial().required({ name: true }) }), async (req, res) => {
+  res.status(201).json(await heads.createHead(req.valid.body))
+})
+hrmsRouter.post('/expense-heads/restore-standard', requireRight('HRMS', 'Edit'), async (_req, res) => {
+  res.json(await heads.restoreStandardHeads())
+})
+hrmsRouter.patch('/expense-heads/:headId', requireRight('HRMS', 'Edit'), validate({ body: headBody.partial().strict() }), async (req, res) => {
+  res.json(await heads.updateHead(p(req.params.headId), req.valid.body))
+})
+hrmsRouter.delete('/expense-heads/:headId', requireRight('HRMS', 'Edit'), async (req, res) => {
+  res.json(await heads.deleteHead(p(req.params.headId)))
 })
 
 // ── Leave requests ──

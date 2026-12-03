@@ -5,6 +5,7 @@ import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
 import { COMPANY, Franchise, TIER_CODE, type EntityType, type FranchiseDoc, type NetworkStatus, type ParentRef, type Tier } from './model.js'
 import { STATE_CODE, TEAM_LEADERS } from '../../seed/frontendData.js'
+import { applyProfile, auditView, type ProfilePatch } from './profile.js'
 
 export const ALLOWED_PARENT: Record<Tier, ParentRef['kind'][]> = {
   'Super Master': ['Company'],
@@ -57,18 +58,21 @@ export async function createFranchise(input: CreateFranchiseInput) {
 }
 
 const EDITABLE = ['name', 'city', 'state', 'atms', 'entity', 'agreementNo', 'agreementDate', 'agreementValidTill', 'nocPending', 'reportingManager', 'assignedTeam', 'contactEmail', 'contactMobile', 'kyc'] as const
-export type UpdateFranchiseInput = Partial<Pick<FranchiseDoc, (typeof EDITABLE)[number]>>
+export type UpdateFranchiseInput = Partial<Pick<FranchiseDoc, (typeof EDITABLE)[number]>> & ProfilePatch
 
+/** Edit a franchise (plus the profile extras PAN / GSTIN / address / PIN / bank). The result includes the full account
+ * number — routes pass it through viewFranchise(); the audit snapshot is always masked. */
 export async function updateFranchise(frId: string, patch: UpdateFranchiseInput) {
   return withTransaction(async () => {
-    const f = await Franchise.findOne({ frId }, null, sess())
+    const f = await Franchise.findOne({ frId }, null, sess()).select('+bank.accountNo')
     if (!f) throw notFound('Franchise')
     if (f.status === 'Exited') throw conflict('An exited franchise cannot be edited', 'FRANCHISE_EXITED')
     const before = f.toObject()
     if (patch.entity && patch.entity !== f.entity) f.entityHistory.push({ at: new Date(), from: f.entity, to: patch.entity, by: currentActor().name })
     for (const k of EDITABLE) if (patch[k] !== undefined) (f as any)[k] = patch[k]
+    const profileChanged = applyProfile(f, patch)
     await f.save(sess())
-    await audit({ entity: 'Franchise', ref: frId, action: 'Franchise updated', before, after: f.toObject() })
+    await audit({ entity: 'Franchise', ref: frId, action: 'Franchise updated', detail: profileChanged.length ? `Profile: ${profileChanged.join(', ')}` : undefined, before: auditView(before), after: auditView(f.toObject()) })
     return f.toObject()
   })
 }

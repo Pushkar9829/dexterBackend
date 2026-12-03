@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
-import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
+import { escapeRegex, paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { requireAnyRight, sendCsv } from '../projects/common.js'
@@ -15,11 +15,13 @@ const reviewer = requireAnyRight(['Onboarding', 'Edit'], ['Onboarding', 'Approve
 const form = z.record(z.string().max(60), z.unknown()).refine((o) => JSON.stringify(o).length <= 100_000, 'Form too large')
 
 // ── Applications ──
-onboardingRouter.get('/applications', requireRight('Onboarding', 'View'), validate({ query: paginationQuery.extend({ status: z.enum(APP_STATUSES).optional(), type: z.enum(APPLICANT_TYPES).optional(), state: z.string().optional() }) }), async (req, res) => {
+/** `frId`: the application whose approval created this franchise (network.frId) — the franchise dossier reads it. */
+onboardingRouter.get('/applications', requireRight('Onboarding', 'View'), validate({ query: paginationQuery.extend({ status: z.enum(APP_STATUSES).optional(), type: z.enum(APPLICANT_TYPES).optional(), state: z.string().optional(), frId: z.string().trim().min(1).max(40).optional() }) }), async (req, res) => {
   const q = req.valid.query
-  const page = await paginate(OnboardingApplication, { ...pickFilters(q, ['status', 'type', 'state']), ...textFilter(q.q, ['appId', 'applicantName', 'applicantEmail', 'city']) }, q, { defaultSort: '-updatedAt' })
+  const page = await paginate(OnboardingApplication, { ...pickFilters(q, ['status', 'type', 'state']), ...(q.frId ? { 'network.frId': q.frId } : {}), ...textFilter(q.q, ['appId', 'applicantName', 'applicantEmail', 'city']) }, q, { defaultSort: '-updatedAt' })
   const counts = Object.fromEntries(await Promise.all(APP_STATUSES.map(async (s) => [s, await OnboardingApplication.countDocuments({ status: s })])))
-  res.json({ ...page, counts })
+  // Bank account numbers masked in the list as on GET /applications/:id.
+  res.json({ ...page, items: page.items.map((a) => ({ ...a, form: { ...(a.form ?? {}), ...('accountNumber' in (a.form ?? {}) ? { accountNumber: svc.maskAccount(a.form.accountNumber) } : {}) } })), counts })
 })
 onboardingRouter.get('/applications/export.csv', requireRight('Onboarding', 'Export'), async (_req, res) => {
   const rows = await OnboardingApplication.find().sort('appId').lean()
@@ -53,9 +55,19 @@ onboardingRouter.post('/applications/:id/provision', requireRight('Onboarding', 
 })
 
 // ── KYC ──
-onboardingRouter.get('/kyc', requireRight('Onboarding', 'View'), validate({ query: paginationQuery.extend({ status: z.enum(KYC_CASE_STATUSES).optional(), franchiseId: z.string().optional() }) }), async (req, res) => {
+/**
+ * `region`: the queue region, i.e. the part of the case region after the last comma ("Pune, Maharashtra" → "Maharashtra"),
+ * or the whole region when it has no comma (case-insensitive). The list of regions is GET /kyc/regions.
+ */
+const regionFilter = (region?: string) => (region ? { region: new RegExp(`(^|,)\\s*${escapeRegex(region)}\\s*$`, 'i') } : {})
+onboardingRouter.get('/kyc', requireRight('Onboarding', 'View'), validate({ query: paginationQuery.extend({ status: z.enum(KYC_CASE_STATUSES).optional(), franchiseId: z.string().optional(), region: z.string().trim().max(100).optional() }) }), async (req, res) => {
   const q = req.valid.query
-  res.json(await paginate(KycCase, { ...pickFilters(q, ['status', 'franchiseId']), ...textFilter(q.q, ['caseId', 'applicant', 'loi', 'region', 'franchiseId']) }, q, { defaultSort: '-submittedAt' }))
+  res.json(await paginate(KycCase, { ...pickFilters(q, ['status', 'franchiseId']), ...regionFilter(q.region), ...textFilter(q.q, ['caseId', 'applicant', 'loi', 'region', 'franchiseId']) }, q, { defaultSort: '-submittedAt' }))
+})
+/** Distinct queue regions with case counts, for the region filter (no need to load every case). */
+onboardingRouter.get('/kyc/regions', requireRight('Onboarding', 'View'), async (_req, res) => {
+  const items = await svc.kycRegions()
+  res.json({ items, regions: items.map((r) => r.region) })
 })
 onboardingRouter.get('/kyc/:id', requireRight('Onboarding', 'View'), async (req, res) => {
   const k = await KycCase.findOne({ caseId: p(req.params.id) }).lean()
@@ -69,7 +81,24 @@ onboardingRouter.post('/kyc', requireRight('Onboarding', 'Create'), validate({ b
 onboardingRouter.post('/kyc/:id/documents', requireRight('Onboarding', 'Edit'), validate({ body: z.object({ type: z.enum(KYC_DOCS), fileId: z.string().max(40).optional(), name: z.string().trim().min(1).max(200) }) }), async (req, res) => {
   res.json(await svc.addKycDocVersion(p(req.params.id), req.valid.body.type, req.valid.body))
 })
-onboardingRouter.patch('/kyc/:id', reviewer, validate({ body: z.object({ note: z.string().max(1000).optional(), checklist: z.object({ panActive: z.boolean(), aadhaarConsent: z.boolean(), addressLegible: z.boolean(), rentValid: z.boolean() }).partial().optional(), checkedDocs: z.array(z.enum(KYC_DOCS)).optional() }).strict() }), async (req, res) => {
+/**
+ * Case details a reviewer may correct while the case is open (not Approved). Formats as on opening a case; Aadhaar is
+ * the last 4 digits only (a full number is refused); DOB is YYYY-MM-DD, not in the future. Changing PAN, name on PAN
+ * or DOB clears the provider check (and "PAN active"), so the PAN check must be run again.
+ */
+const kycFieldsPatch = z
+  .object({
+    pan: z.string().trim().regex(/^[A-Za-z]{5}\d{4}[A-Za-z]$/, 'Invalid PAN'),
+    entityType: z.string().trim().min(2).max(40),
+    nameOnPan: z.string().trim().min(2).max(150),
+    fatherName: z.string().trim().max(150),
+    dob: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date of birth must be YYYY-MM-DD').refine((d) => !Number.isNaN(Date.parse(d)) && d <= new Date().toISOString().slice(0, 10), 'Date of birth cannot be in the future'),
+    aadhaarLast4: z.string().regex(/^\d{4}$/, 'Last 4 digits of Aadhaar only'),
+    address: z.string().trim().min(3).max(300),
+  })
+  .partial()
+  .strict()
+onboardingRouter.patch('/kyc/:id', reviewer, validate({ body: z.object({ note: z.string().max(1000).optional(), checklist: z.object({ panActive: z.boolean(), aadhaarConsent: z.boolean(), addressLegible: z.boolean(), rentValid: z.boolean() }).partial().optional(), checkedDocs: z.array(z.enum(KYC_DOCS)).optional(), fields: kycFieldsPatch.optional() }).strict() }), async (req, res) => {
   res.json(await svc.updateKycReview(p(req.params.id), req.valid.body))
 })
 onboardingRouter.post('/kyc/:id/verify', reviewer, async (req, res) => {

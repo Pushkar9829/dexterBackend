@@ -4,6 +4,7 @@ import { notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
+import { canIn } from '../rbac/service.js'
 import { franchiseeOnly, requireAnyRight, sendCsv } from '../projects/common.js'
 import {
   AUDIT_SOURCES, CHEQUE_ACK, CHEQUE_ALLOTTED, CHEQUE_TYPES, COURIER_STATUSES, DOC_KINDS, DOC_META, LEGAL_STATUSES, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc,
@@ -24,16 +25,28 @@ legalRouter.get('/overview', requireRight('Legal', 'View'), async (_req, res) =>
 })
 
 // ── Sequence documents ──
-const docList = paginationQuery.extend({ siteId: z.string().optional(), frId: z.string().optional(), kind: z.enum(DOC_KINDS).optional(), status: z.enum(LEGAL_STATUSES).optional(), overdue: z.enum(['true', 'false']).optional() })
+const docList = paginationQuery.extend({ siteId: z.string().optional(), frId: z.string().optional(), kind: z.enum(DOC_KINDS).optional(), status: z.enum(LEGAL_STATUSES).optional(), needsAction: z.enum(['true', 'false']).optional(), overdue: z.enum(['true', 'false']).optional() })
+const PENDING_WITH_FRANCHISE = ['Action Required', 'Resubmission Required']
+/**
+ * List / export filter. `q` searches ids plus franchise name, site location / district / state and signatory (server
+ * side). `needsAction` = Action Required or Resubmission Required. `overdue` narrows (never replaces) the status filter.
+ */
+async function docFilter(q: z.infer<typeof docList>) {
+  let statuses: string[] | null = q.status ? [q.status] : q.needsAction === 'true' ? PENDING_WITH_FRANCHISE : null
+  const overdue = q.overdue === 'true' ? { dueDate: { $lt: new Date().toISOString().slice(0, 10) } } : {}
+  if (q.overdue === 'true') statuses = (statuses ?? PENDING_WITH_FRANCHISE).filter((s) => PENDING_WITH_FRANCHISE.includes(s))
+  return { ...pickFilters(q, ['siteId', 'frId', 'kind']), ...(statuses ? { status: { $in: statuses } } : {}), ...overdue, ...(await svc.docSearchFilter(q.q)) }
+}
 legalRouter.get('/docs', requireRight('Legal', 'View'), validate({ query: docList }), async (req, res) => {
   const q = req.valid.query
-  const filter = { ...pickFilters(q, ['siteId', 'frId', 'kind', 'status']), ...(q.overdue === 'true' ? { status: { $in: ['Action Required', 'Resubmission Required'] }, dueDate: { $lt: new Date().toISOString().slice(0, 10) } } : {}), ...textFilter(q.q, ['docId', 'siteId', 'atmId', 'frId', 'siteLoi']) }
-  res.json(await paginate(LegalDocument, filter, q, { defaultSort: '-updatedAt' }))
+  const page = await paginate(LegalDocument, await docFilter(q), q, { defaultSort: '-updatedAt' })
+  // franchise name + signatory per row (batched), so the list needs no per-site lookups
+  res.json({ ...page, items: await svc.withDocNames(page.items) })
 })
 legalRouter.get('/docs/export.csv', requireRight('Legal', 'Export'), validate({ query: docList }), async (req, res) => {
   const q = req.valid.query
-  const rows = await LegalDocument.find(pickFilters(q, ['siteId', 'frId', 'kind', 'status'])).sort('siteId').limit(20000).lean()
-  sendCsv(res, 'legal-documents', ['Document ID', 'Site ID', 'ATM ID', 'Franchise', 'Document', 'Version', 'Status', 'Due date', 'Uploads', 'Approved at'], rows.map((d) => [d.docId, d.siteId, d.atmId, d.frId, DOC_META[d.kind].title, d.version, d.status, d.dueDate, d.uploads.length, d.approvedAt]))
+  const rows = await svc.withDocNames(await LegalDocument.find(await docFilter(q)).sort('siteId').limit(20000).lean())
+  sendCsv(res, 'legal-documents', ['Document ID', 'Site ID', 'ATM ID', 'Franchise', 'Franchise name', 'Signatory', 'Document', 'Version', 'Status', 'Due date', 'Uploads', 'Approved at'], rows.map((d) => [d.docId, d.siteId, d.atmId, d.frId, d.franchiseName, d.signatory, DOC_META[d.kind].title, d.version, d.status, d.dueDate, d.uploads.length, d.approvedAt]))
 })
 legalRouter.get('/docs/:docId', requireRight('Legal', 'View'), async (req, res) => {
   const d = await LegalDocument.findOne({ docId: p(req.params.docId) }).lean()
@@ -77,6 +90,16 @@ legalRouter.post('/docs/:docId/esign/refresh', requireRight('Legal', 'View'), as
 
 legalRouter.get('/sites/:ref', requireRight('Legal', 'View'), async (req, res) => {
   res.json(await svc.siteRecord(p(req.params.ref)))
+})
+/** Authorised signatory of a franchise site (Legal Edit; audited). */
+const signatoryBody = z.object({
+  name: z.string().trim().min(2).max(120),
+  designation: z.string().trim().max(80).default(''),
+  mobile: z.string().trim().regex(/^[6-9]\d{9}$/, 'Mobile: 10 digits starting 6-9').or(z.literal('')).default(''),
+  email: z.string().trim().email().or(z.literal('')).default(''),
+}).strict()
+legalRouter.put('/sites/:ref/signatory', requireRight('Legal', 'Edit'), validate({ body: signatoryBody }), async (req, res) => {
+  res.json(await svc.setSignatory(p(req.params.ref), req.valid.body))
 })
 legalRouter.get('/audit', requireRight('Legal', 'View'), validate({ query: paginationQuery.extend({ ref: z.string().optional(), siteId: z.string().optional(), event: z.string().optional() }) }), async (req, res) => {
   const q = req.valid.query
@@ -167,8 +190,12 @@ legalRouter.get('/other-docs/:id', requireRight('Legal', 'View'), async (req, re
 legalRouter.post('/other-docs', requireRight('Legal', 'Create'), validate({ body: otherBase.refine(needSite, 'siteId or atmId is required') }), async (req, res) => {
   res.status(201).json(await svc.createOtherDoc(req.valid.body))
 })
-legalRouter.patch('/other-docs/:id', requireRight('Legal', 'Edit'), validate({ body: otherBase.omit({ siteId: true, atmId: true }).partial().strict() }), async (req, res) => {
-  res.json(await svc.updateOtherDoc(p(req.params.id), req.valid.body))
+/** Edit details (Legal Edit) and / or set the status (Legal Edit or Approve; Verified needs Approve; reason for Returned / Archived). */
+const otherPatch = otherBase.omit({ siteId: true, atmId: true }).partial().extend({ status: z.enum(OTHER_STATUSES).optional(), statusReason: z.string().trim().max(500).optional() }).strict()
+legalRouter.patch('/other-docs/:id', requireAnyRight(['Legal', 'Edit'], ['Legal', 'Approve']), validate({ body: otherPatch }), async (req, res) => {
+  const role = req.auth!.role
+  const [edit, approve] = await Promise.all([canIn('Legal', 'Edit', role), canIn('Legal', 'Approve', role)])
+  res.json(await svc.updateOtherDoc(p(req.params.id), req.valid.body, { edit, approve }))
 })
 legalRouter.delete('/other-docs/:id', softDeleter, deleteBody, async (req, res) => {
   res.json(await svc.deleteOtherDoc(p(req.params.id), req.valid.body.reason))

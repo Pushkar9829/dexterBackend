@@ -14,6 +14,7 @@ export const zIfsc = z.string().trim().toUpperCase().regex(IFSC_RE, 'IFSC format
 export const zAcc = z.string().trim().regex(ACC_RE, 'Account number: 9-18 digits')
 export const zUtr = z.string().trim().toUpperCase().regex(UTR_RE, 'UTR: 8-22 letters / digits')
 export const zMobile = z.string().trim().regex(/^[6-9]\d{9}$/, 'Mobile: 10 digits')
+export const zEmail = z.string().trim().toLowerCase().email('Enter a valid e-mail').max(120)
 export const zText = (max = 200) => z.string().trim().max(max)
 export const zFy = z.string().regex(/^\d{4}-\d{2}$|^\d{2}-\d{2}$/, 'Financial year like 2026-27')
 export const zFileIds = z.array(z.string()).max(20).default([])

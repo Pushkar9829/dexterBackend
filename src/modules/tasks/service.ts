@@ -22,7 +22,99 @@ export function slaOf(t: Pick<WorkTaskDoc, 'createdAt' | 'closedAt' | 'tatHours'
   const tone = closed ? (overdue ? 'red' : 'green') : overdue ? 'red' : remainingMin <= 240 ? 'red' : remainingMin <= 720 ? 'amber' : 'blue'
   return { elapsedMin, targetMin, remainingMin, pct: targetMin ? elapsedMin / targetMin : 0, due: new Date(created + targetMin * MIN), overdue, closed, breached: overdue, tone }
 }
-export const withSla = <T extends WorkTaskDoc>(t: T) => ({ ...t, sla: slaOf(t) })
+export const withSla = <T extends WorkTaskDoc>(t: T) => ({ ...t, sla: slaOf(t), risk: riskOf(t) })
+
+// ── Rule-based risk (same formula as the v2 list, people/tasks/taskExtras.ts riskOf; no AI, nothing stored) ──
+export const PRIORITY_POINTS = { Critical: 18, High: 10, Medium: 4, Low: 0 } as const
+/** 0 for closed tasks, otherwise 5-97: 62 × share of SLA used + priority points + waiting (12) / awaiting approval (8). */
+export function riskOf(t: Pick<WorkTaskDoc, 'createdAt' | 'closedAt' | 'tatHours' | 'status' | 'priority'>, now = Date.now()) {
+  if (t.status === 'Closed') return 0
+  const st = t.status === 'Waiting/Blocked' ? 12 : t.status === 'Pending Approval' ? 8 : 0
+  return Math.max(5, Math.min(97, Math.round(slaOf(t, now).pct * 62 + (PRIORITY_POINTS[t.priority] ?? 0) + st)))
+}
+/** The same score as an aggregation expression (so `sort=risk` pages on the server). JS Math.round = floor(x + 0.5). */
+export function riskExpr(now = Date.now()) {
+  const round = (x: unknown) => ({ $floor: { $add: [x, 0.5] } })
+  const targetMin = { $multiply: [{ $ifNull: ['$tatHours', 0] }, 60] }
+  const elapsedMin = { $max: [0, round({ $divide: [{ $subtract: [{ $ifNull: ['$closedAt', new Date(now)] }, '$createdAt'] }, MIN] })] }
+  const pct = { $cond: [{ $gt: [targetMin, 0] }, { $divide: [elapsedMin, targetMin] }, 0] }
+  const prio = { $switch: { branches: Object.entries(PRIORITY_POINTS).map(([k, v]) => ({ case: { $eq: ['$priority', k] }, then: v })), default: 0 } }
+  const st = { $switch: { branches: [{ case: { $eq: ['$status', 'Waiting/Blocked'] }, then: 12 }, { case: { $eq: ['$status', 'Pending Approval'] }, then: 8 }], default: 0 } }
+  return { $cond: [{ $eq: ['$status', 'Closed'] }, 0, { $max: [5, { $min: [97, round({ $add: [{ $multiply: [pct, 62] }, prio, st] })] }] }] }
+}
+
+// ── List filters (shared by GET /tasks and /tasks/export.csv) ──
+export const DUE_BUCKETS = ['today', 'next48h', 'week', 'overdue'] as const
+export type DueBucket = (typeof DUE_BUCKETS)[number]
+const istDay = (ms: number) => new Date(ms + 330 * MIN).toISOString().slice(0, 10)
+/**
+ * Due-date bucket, as the v2 list computes it (taskExtras matchesDue): open tasks only; "today" = due on today's IST
+ * calendar day; "next48h" / "week" = due within 48 hours / 7 days (overdue ones count as due soon); "overdue" = past due.
+ */
+export function dueFilter(due: DueBucket, now = Date.now()): Record<string, unknown> {
+  const open = { status: { $ne: 'Closed' } }
+  if (due === 'overdue') return { ...open, dueAt: { $lt: new Date(now) } }
+  if (due === 'today') {
+    const start = Date.parse(`${istDay(now)}T00:00:00+05:30`)
+    return { ...open, dueAt: { $gte: new Date(start), $lt: new Date(start + 24 * HOUR) } }
+  }
+  return { ...open, dueAt: { $lte: new Date(now + (due === 'next48h' ? 48 : 7 * 24) * HOUR) } }
+}
+
+export type TaskListQuery = {
+  view: 'all' | 'mine' | 'approvals' | 'created'; status?: string; priority?: string; department?: string; region?: string; kind?: string; entityId?: string; parentId?: string
+  overdue?: 'true' | 'false'; open?: 'true' | 'false'; slaRisk?: 'true' | 'false'; due?: DueBucket; assignee?: string; q?: string
+}
+/** "SLA risk" window: an open task not yet overdue with under this many minutes left to its due time. */
+export const SLA_RISK_MIN = 120
+export function listFilter(q: TaskListQuery, a: { employeeId?: string; userId: string }, now = Date.now()) {
+  const pick: Record<string, unknown> = {}
+  for (const k of ['status', 'priority', 'department', 'region', 'kind', 'entityId', 'parentId'] as const) if (q[k]) pick[k] = q[k]
+  const filter: Record<string, unknown> = { ...pick }
+  const and: Record<string, unknown>[] = []
+  if (q.q) {
+    const rx = new RegExp(q.q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+    and.push({ $or: ['taskId', 'title', 'entityLabel', 'entityId', 'assignee.name'].map((f) => ({ [f]: rx })) })
+  }
+  if (q.view === 'mine') filter['assignee.employeeId'] = a.employeeId ?? '__none__'
+  if (q.view === 'approvals') Object.assign(filter, { 'approver.employeeId': a.employeeId ?? '__none__', status: 'Pending Approval' })
+  if (q.view === 'created') filter['owner.userId'] = a.userId
+  if (q.assignee) and.push({ 'assignee.employeeId': q.assignee === 'none' ? null : q.assignee }) // "none" = unassigned
+  if (q.open === 'true') filter.status = filter.status ?? { $ne: 'Closed' }
+  if (q.overdue === 'true') Object.assign(filter, { status: { $ne: 'Closed' }, dueAt: { $lt: new Date(now) } })
+  if (q.slaRisk === 'true') and.push({ status: { $ne: 'Closed' }, dueAt: { $gte: new Date(now), $lt: new Date(now + SLA_RISK_MIN * MIN) } })
+  if (q.due) and.push(dueFilter(q.due, now))
+  if (and.length) filter.$and = and
+  return filter
+}
+
+/** Paged list; `sort=risk` (highest first, then soonest due) is computed by the database for the current time. */
+export async function listTasks(filter: Record<string, unknown>, p: { page: number; limit: number; sort?: string }, now = Date.now()) {
+  const sortKey = p.sort ?? 'dueAt'
+  const total = await WorkTask.countDocuments(filter)
+  let items: WorkTaskDoc[]
+  if (sortKey === 'risk' || sortKey === '-risk') {
+    items = await WorkTask.aggregate<WorkTaskDoc>([
+      { $match: filter },
+      { $addFields: { _risk: riskExpr(now) } },
+      { $sort: { _risk: sortKey === 'risk' ? -1 : 1, dueAt: 1, taskId: 1 } },
+      { $skip: (p.page - 1) * p.limit },
+      { $limit: p.limit },
+      { $project: { audit: 0, comments: 0, _risk: 0 } },
+    ])
+  } else items = await WorkTask.find(filter, { audit: 0, comments: 0 }).sort(sortKey).skip((p.page - 1) * p.limit).limit(p.limit).lean<WorkTaskDoc[]>()
+  return { items: items.map((t) => withSla(t)), page: p.page, limit: p.limit, total, pages: Math.max(1, Math.ceil(total / p.limit)) }
+}
+
+/** Every task matching the list filters, in list order (export). */
+export async function exportRows(filter: Record<string, unknown>, sort?: string, now = Date.now()) {
+  const rows = await WorkTask.find(filter, { audit: 0, comments: 0, evidence: 0 }).sort(sort && sort !== 'risk' && sort !== '-risk' ? sort : 'taskId').lean<WorkTaskDoc[]>()
+  if (sort === 'risk' || sort === '-risk') {
+    const dir = sort === 'risk' ? 1 : -1
+    rows.sort((x, y) => dir * (riskOf(y, now) - riskOf(x, now)) || x.dueAt.getTime() - y.dueAt.getTime() || x.taskId.localeCompare(y.taskId))
+  }
+  return rows
+}
 
 async function person(employeeId?: string): Promise<PersonRef | undefined> {
   if (!employeeId) return undefined

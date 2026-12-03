@@ -36,6 +36,7 @@ transfersRouter.post(
       scope: z.enum(TRANSFER_SCOPES),
       next: z.object({ kind: z.enum(PARENT_KINDS), id: z.string().max(40).optional() }),
       siteIds: z.array(z.string().max(40)).max(200).optional(),
+      memberIds: z.array(z.string().trim().min(2).max(40)).max(200).optional(),
       targetFrId: z.string().max(40).optional(),
       reason: z.string().trim().min(3).max(500),
       effectiveDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -81,7 +82,15 @@ exitsRouter.get('/:exitId', requireRight('Franchise', 'View'), async (req, res) 
 exitsRouter.post(
   '/',
   requireRight('Franchise', 'Create'),
-  validate({ body: z.object({ frId: z.string().trim().min(3).max(40), reason: z.string().trim().min(3).max(500), networkTo: z.object({ kind: z.enum(PARENT_KINDS), id: z.string().max(40).optional() }).optional() }) }),
+  validate({
+    body: z.object({
+      frId: z.string().trim().min(3).max(40),
+      reason: z.string().trim().min(3).max(500),
+      networkTo: z.object({ kind: z.enum(PARENT_KINDS), id: z.string().max(40).optional() }).optional(),
+      effectiveDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      remark: z.string().trim().max(300).optional(),
+    }),
+  }),
   async (req, res) => {
     res.status(201).json(await svc.requestExit(req.valid.body))
   },

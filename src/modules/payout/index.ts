@@ -6,6 +6,7 @@ import { validate } from '../../lib/validate.js'
 import { AuditLog } from '../audit/model.js'
 import { beneficiariesRouter, tlRouter } from './accounts/routes.js'
 import { BeneficiaryAccount, TlRule, TlShare } from './accounts/model.js'
+import { alertReviewsRouter } from './alerts/routes.js'
 import { businessRouter } from './business/routes.js'
 import { BmExpense, BmSite } from './business/model.js'
 import { canView, sumP, zMonth } from './common.js'
@@ -85,5 +86,6 @@ export function payoutRouter() {
   r.use('/batches', monthlyRouter)
   r.use('/history', historyRouter)
   r.use('/bm', businessRouter)
+  r.use('/alert-reviews', alertReviewsRouter) // Finance View to read; Finance Approve or Edit to review
   return r
 }

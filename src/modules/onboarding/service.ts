@@ -45,6 +45,83 @@ export function mergeKeepingMasked(prev: Record<string, unknown> | undefined, ne
   return out
 }
 
+/** Master / Super Master applications use the 12-section master form (A–L); unit (Franchise) applications the site form. */
+export const isMasterType = (type: ApplicationDoc['type'] | undefined) => type === 'Master Franchise' || type === 'Super Master Franchise'
+
+const txt = (v: unknown) => (typeof v === 'string' ? v.trim() : v === undefined || v === null ? '' : String(v).trim())
+const MOBILE_10 = /^[6-9]\d{9}$/
+const EMAIL_RX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
+const PIN_RX = /^\d{6}$/
+const IFSC_RX = /^[A-Z]{4}0[A-Z0-9]{6}$/
+
+/**
+ * Fields an application must have before it can be submitted, by category. Unit (Franchise): site name, state, city,
+ * franchise name, contact number, email. Master / Super Master: the master form's mandatory fields (frontend
+ * wizard validateMasterSection, sections A, B, C, D, E, G, I — F has no mandatory field). Returns field → message.
+ */
+export function submitErrors(type: ApplicationDoc['type'] | undefined, form: Record<string, unknown>): Record<string, string> {
+  const e: Record<string, string> = {}
+  const need = (k: string, label: string) => {
+    if (!txt(form[k])) e[k] = `${label} is required`
+  }
+  if (!isMasterType(type)) {
+    for (const [k, label] of [['siteName', 'Site name'], ['state', 'State'], ['city', 'City'], ['franchiseName', 'Franchise name'], ['contactNumber', 'Contact number'], ['email', 'Email']] as const) need(k, label)
+    return e
+  }
+  // A · Franchise & territory
+  need('franchiseName', 'Franchise Name')
+  need('territoryType', 'Territory Type')
+  need('state', 'State')
+  need('district', 'District')
+  need('proposedOperationalTerritory', 'Proposed Operational Territory')
+  need('applicationSource', 'Application Source')
+  if (['Employee', 'Vendor', 'Referral'].includes(txt(form.applicationSource)) && !txt(form.referredBy)) e.referredBy = 'Referral source details required'
+  // B · Applicant entity
+  need('applicantType', 'Applicant Type')
+  if (txt(form.applicantType) && txt(form.applicantType) !== 'Individual' && !txt(form.legalBusinessName)) e.legalBusinessName = 'Legal Business Name is required for business entities'
+  need('businessTypeNature', 'Business nature')
+  if (txt(form.pan) && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(txt(form.pan).toUpperCase())) e.pan = 'Enter valid 10-character PAN (e.g. ABCDE1234F)'
+  if (txt(form.gstin) && !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(txt(form.gstin).toUpperCase())) e.gstin = 'Enter valid 15-character GSTIN'
+  if (!txt(form.businessEmail)) e.businessEmail = 'Business Email is required'
+  else if (!EMAIL_RX.test(txt(form.businessEmail))) e.businessEmail = 'Enter a valid business email'
+  if (!txt(form.businessMobile)) e.businessMobile = 'Business Mobile is required'
+  else if (!MOBILE_10.test(txt(form.businessMobile).replace(/\D/g, ''))) e.businessMobile = 'Enter a valid 10-digit mobile number'
+  // C · Applicant / authorised person
+  need('applicantAuthorizedPersonName', 'Applicant Name')
+  if (!txt(form.personalMobile)) e.personalMobile = 'Personal Mobile is required'
+  else if (!MOBILE_10.test(txt(form.personalMobile).replace(/\D/g, ''))) e.personalMobile = 'Enter a valid 10-digit mobile number'
+  // D · Address
+  need('registeredPermanentAddress', 'Permanent Address')
+  if (txt(form.commSameAsPermanent) === 'No' && !txt(form.communicationAddress)) e.communicationAddress = 'Communication address is required'
+  need('cityDistrict', 'City / District')
+  need('addressState', 'State')
+  if (!txt(form.pinCode)) e.pinCode = 'PIN code is required'
+  else if (!PIN_RX.test(txt(form.pinCode))) e.pinCode = 'Enter a valid 6-digit PIN code'
+  // E · Office & business profile
+  need('officeOwnership', 'Office Ownership')
+  need('officeAddress', 'Office Address')
+  need('investmentCapacity', 'Investment Capacity')
+  need('existingBusinessOccupation', 'Current Business / Occupation')
+  // G · Bank
+  need('bankName', 'Bank Name')
+  need('branchName', 'Branch Name')
+  need('beneficiaryName', 'Beneficiary Name')
+  need('bankAccountNumber', 'Bank Account Number')
+  if (!txt(form.confirmBankAccountNumber)) e.confirmBankAccountNumber = 'Please confirm account number'
+  else if (txt(form.bankAccountNumber) && !isMaskedValue(form.confirmBankAccountNumber) && !isMaskedValue(form.bankAccountNumber) && txt(form.bankAccountNumber) !== txt(form.confirmBankAccountNumber)) e.confirmBankAccountNumber = 'Account numbers do not match'
+  if (!txt(form.ifscCode)) e.ifscCode = 'IFSC Code is required'
+  else if (!IFSC_RX.test(txt(form.ifscCode).toUpperCase())) e.ifscCode = 'IFSC format is HDFC0001234'
+  need('accountType', 'Account Type')
+  // I · Declarations
+  if (!form.declarationInfoAccuracy) e.declarationInfoAccuracy = 'Accuracy declaration is mandatory'
+  if (!form.declarationKycConsent) e.declarationKycConsent = 'KYC verification consent is mandatory'
+  if (!form.agreementTermsAccepted) e.agreementTermsAccepted = 'Terms acceptance is mandatory before execution'
+  need('declarationPlace', 'Declaration place')
+  need('declarationDate', 'Declaration date')
+  need('signatoryName', 'Authorized Signatory Name')
+  return e
+}
+
 const TRANSITIONS: Record<AppStatus, AppStatus[]> = {
   Draft: ['Under review'],
   'Under review': ['KYC pending', 'Rejected'],
@@ -65,8 +142,12 @@ export async function saveApplication(appId: string | null, input: { applicantNa
     let app = appId ? await loadApp(appId) : null
     const before = app?.toObject()
     const form = before ? mergeKeepingMasked(before.form as Record<string, unknown>, minimise(input.form)) : minimise(input.form)
-    const name = input.applicantName || String(form.franchiseName || form.shopOwnerName || 'Untitled applicant')
-    const email = input.applicantEmail || String(form.email || '')
+    const type: ApplicationDoc['type'] = input.type ?? app?.type ?? 'Franchise'
+    const master = isMasterType(type)
+    // master form: name / e-mail / city come from its own fields (franchiseName or legal name, businessEmail, cityDistrict)
+    const name = input.applicantName || String(form.franchiseName || (master ? form.legalBusinessName || form.applicantAuthorizedPersonName : form.shopOwnerName) || 'Untitled applicant')
+    const email = input.applicantEmail || String(form.email || (master ? form.businessEmail || form.personalEmail : '') || '')
+    const city = txt(form.city) || (master ? txt(form.cityDistrict) || txt(form.district) : '')
     if (app) {
       if (!['Draft', 'Rejected', 'Under review'].includes(app.status)) throw conflict(`Application is ${app.status} and can no longer be edited`, 'LOCKED')
       app.form = form
@@ -74,17 +155,19 @@ export async function saveApplication(appId: string | null, input: { applicantNa
       app.applicantEmail = email
       if (input.type) app.type = input.type
       app.state = String(form.state ?? app.state ?? '')
-      app.city = String(form.city ?? app.city ?? '')
+      app.city = city || String(app.city ?? '')
       app.markModified('form')
     } else {
       const n = await nextSeq('ONBAPP')
-      app = (await OnboardingApplication.create([{ appId: `APP-${new Date().getFullYear()}-${String(n).padStart(4, '0')}`, applicantName: name, applicantEmail: email, type: input.type ?? 'Franchise', status: 'Draft', form, state: String(form.state ?? ''), city: String(form.city ?? ''), source: input.source, history: [{ at: new Date(), by: actor.name, byUserId: actor.userId, to: 'Draft', note: 'Created' }], createdBy: actor.userId }], sess()))[0]!
+      app = (await OnboardingApplication.create([{ appId: `APP-${new Date().getFullYear()}-${String(n).padStart(4, '0')}`, applicantName: name, applicantEmail: email, type, status: 'Draft', form, state: String(form.state ?? ''), city, source: input.source, history: [{ at: new Date(), by: actor.name, byUserId: actor.userId, to: 'Draft', note: 'Created' }], createdBy: actor.userId }], sess()))[0]!
     }
     const doc = app!
     if (input.submit && doc.status !== 'Under review') {
       if (!TRANSITIONS[doc.status].includes('Under review')) throw conflict(`Cannot submit an application that is ${doc.status}`, 'INVALID_STATE')
-      const missing = ['siteName', 'state', 'city', 'franchiseName', 'contactNumber', 'email'].filter((k) => !String(form[k] ?? '').trim())
-      if (missing.length) throw badRequest('Complete the mandatory fields before submitting', { missing }, 'INCOMPLETE_APPLICATION')
+      // category-aware: unit applications need the site form's fields, master / super master the master form's
+      const errors = submitErrors(doc.type, form)
+      const missing = Object.keys(errors)
+      if (missing.length) throw badRequest('Complete the mandatory fields before submitting', { missing, errors, category: master ? 'master' : 'unit' }, 'INCOMPLETE_APPLICATION')
       doc.history.push({ at: new Date(), by: actor.name, byUserId: actor.userId, from: doc.status, to: 'Under review', note: 'Submitted' })
       doc.status = 'Under review'
       doc.submittedAt = new Date()
@@ -156,7 +239,7 @@ export async function provisionNetwork(app: HydratedDocument<ApplicationDoc>) {
   if (!state || !city) throw badRequest('The application has no state / city — complete the form before approval', undefined, 'INCOMPLETE_APPLICATION')
   const fr = await createFranchise({
     name: s(form.franchiseName) || app.applicantName, tier, state, city, parent: await parentFromForm(tier, form),
-    contactEmail: s(form.email) || app.applicantEmail || undefined, contactMobile: /^[6-9]\d{9}$/.test(s(form.contactNumber)) ? s(form.contactNumber) : undefined,
+    contactEmail: s(form.email) || app.applicantEmail || undefined, contactMobile: [s(form.contactNumber), s(form.businessMobile)].find((m) => /^[6-9]\d{9}$/.test(m)) || undefined,
   })
   const siteIds: string[] = []
   const skipped: { reason: string }[] = []
@@ -261,7 +344,12 @@ export async function addKycDocVersion(caseId: string, type: (typeof KYC_DOCS)[n
   })
 }
 
-export async function updateKycReview(caseId: string, patch: { note?: string; checklist?: Partial<KycCaseDoc['checklist']>; checkedDocs?: string[] }) {
+/** Case details the reviewer may correct while the case is open (Aadhaar: last 4 digits only). */
+export const KYC_FIELD_KEYS = ['pan', 'entityType', 'nameOnPan', 'fatherName', 'dob', 'aadhaarLast4', 'address'] as const
+/** Inputs of the provider PAN check: changing any of them makes the stored check result stale. */
+const PAN_CHECK_INPUTS: (typeof KYC_FIELD_KEYS)[number][] = ['pan', 'nameOnPan', 'dob']
+
+export async function updateKycReview(caseId: string, patch: { note?: string; checklist?: Partial<KycCaseDoc['checklist']>; checkedDocs?: string[]; fields?: Partial<KycCaseDoc['fields']> }) {
   return withTransaction(async () => {
     const k = await loadCase(caseId)
     if (k.status === 'Approved') throw conflict('KYC is approved and locked', 'LOCKED')
@@ -269,11 +357,61 @@ export async function updateKycReview(caseId: string, patch: { note?: string; ch
     if (patch.note !== undefined) k.note = patch.note
     if (patch.checklist) k.checklist = { ...k.checklist, ...patch.checklist }
     if (patch.checkedDocs) for (const d of k.docs) d.checked = patch.checkedDocs.includes(d.type)
+    // Case details: only keys actually sent and actually different are changed (PAN upper-cased, text trimmed).
+    const changed: (typeof KYC_FIELD_KEYS)[number][] = []
+    if (patch.fields) {
+      const cur = { ...(before.fields ?? {}) } as Record<string, string | undefined>
+      const next = { ...cur }
+      for (const key of KYC_FIELD_KEYS) {
+        const raw = patch.fields[key]
+        if (raw === undefined) continue
+        const v = key === 'pan' ? raw.trim().toUpperCase() : raw.trim()
+        if ((cur[key] ?? '') === v) continue
+        next[key] = key === 'fatherName' && !v ? undefined : v
+        changed.push(key)
+      }
+      if (changed.length) {
+        k.fields = next as KycCaseDoc['fields']
+        k.markModified('fields')
+      }
+    }
+    // A PAN / name / DOB change invalidates the provider check: the PAN check must be run again before approval.
+    const panReset = changed.some((c) => PAN_CHECK_INPUTS.includes(c)) && (!!before.api || !!before.checklist?.panActive)
+    if (panReset) {
+      k.set('api', undefined)
+      k.checklist = { ...k.checklist, panActive: false }
+    }
+    if (changed.length) k.history.push({ at: new Date(), by: currentActor().name, action: 'KYC details updated', detail: `${changed.join(', ')}${panReset ? ' · PAN check reset' : ''}` })
     k.markModified('docs')
     await k.save(sess())
     await audit({ entity: 'KycCase', ref: caseId, action: 'KYC review updated', before: { note: before.note, checklist: before.checklist }, after: { note: k.note, checklist: k.checklist } })
+    if (changed.length) {
+      const pick = (o: Record<string, unknown> | undefined) => Object.fromEntries(changed.map((c) => [c, o?.[c] ?? null]))
+      await audit({
+        entity: 'KycCase', ref: caseId, action: 'KYC details updated', detail: panReset ? `${changed.join(', ')} · PAN check reset` : changed.join(', '),
+        before: { fields: pick(before.fields as Record<string, unknown>), ...(panReset ? { api: before.api ?? null, panActive: !!before.checklist?.panActive } : {}) },
+        after: { fields: pick(k.fields as Record<string, unknown>), ...(panReset ? { api: null, panActive: false } : {}) },
+      })
+    }
     return k.toObject()
   })
+}
+
+/** Region as the queue offers it: the part after the city ("Pune, Maharashtra" → "Maharashtra"); the whole value when there is no comma. */
+export const regionKey = (region: string | undefined | null) => {
+  const r = (region ?? '').trim()
+  const i = r.lastIndexOf(',')
+  return (i >= 0 ? r.slice(i + 1) : r).trim()
+}
+/** Distinct queue regions (sorted) with the number of cases in each. */
+export async function kycRegions() {
+  const rows = await KycCase.aggregate<{ _id: string; n: number }>([{ $group: { _id: '$region', n: { $sum: 1 } } }])
+  const by = new Map<string, number>()
+  for (const r of rows) {
+    const key = regionKey(r._id)
+    if (key) by.set(key, (by.get(key) ?? 0) + r.n)
+  }
+  return [...by.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([region, count]) => ({ region, count }))
 }
 
 /** Run the PAN check through the KYC provider (name-match score stored on the case). */
