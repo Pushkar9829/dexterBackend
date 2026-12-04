@@ -14,11 +14,13 @@ import { courierRouter } from '../courier/routes.js'
 import { addressSnapshot, DakAddress, InwardDak, OutwardDak } from '../courier/model.js'
 import { addHrmsExpense } from '../hrms/api.js'
 import { chargebackRouter } from '../disputes/chargeback.js'
+import { mailboxRouter } from '../disputes/mailbox.js'
 import { ftdRouter } from '../disputes/ftd.js'
 import { startOpsBJobs } from '../disputes/jobs.js'
 import { Chargeback, FailedTxnDispute } from '../disputes/model.js'
 import { HampRow, RpRoll } from '../opsintel/model.js'
 import { opsIntelRouter } from '../opsintel/routes.js'
+import { aiRunsRouter } from '../opsintel/aiRuns.js'
 import { fundingOf, maskTail } from '../opsintel/shared.js'
 import { tdsRouter } from '../tds/routes.js'
 import { TdsDoc } from '../tds/model.js'
@@ -35,10 +37,12 @@ export function mount(api: Router): void {
   api.use('/wla-statements', wlaRouter)
   api.use('/tds-letters', tdsRouter)
   api.use('/disputes/failed-txns', ftdRouter)
+  api.use('/disputes/chargebacks/mailbox', blockFranchisee, mailboxRouter) // raw email ingest + mailbox settings (disabled by default)
   api.use('/disputes/chargebacks', chargebackRouter)
   api.use('/complaints', complaintsRouter)
   api.use('/franchise-uploads', franchiseUploadsRouter) // franchise submits (own scope); CRM / Operations verify
   api.use('/courier', blockFranchisee, courierRouter)
+  api.use('/ops-intel/ai-runs', blockFranchisee, aiRunsRouter) // §15.3 AI audit trail (AI Overview View)
   api.use('/ops-intel', blockFranchisee, opsIntelRouter)
   startOpsBJobs()
 }

@@ -11,6 +11,7 @@ import { mailRouter } from '../mail/routes.js'
 import { dashboardRouter, reportsRouter } from '../reports/routes.js'
 import { myPrivacyRouter, privacyRouter } from '../privacy/routes.js'
 import { seedBusiness } from '../projects/businessSeed.js'
+import { seedPvcCompliance } from '../legal/pvcSeed.js'
 
 export function mount(api: Router): void {
   // staff
@@ -37,5 +38,5 @@ export function mount(api: Router): void {
 
 /** Deterministic demo data from the seeded sites / franchises / employees (each block only fills an empty collection). */
 export async function seed(_opts: { reset?: boolean } = {}): Promise<Record<string, number>> {
-  return seedBusiness()
+  return { ...(await seedBusiness()), ...(await seedPvcCompliance()) }
 }

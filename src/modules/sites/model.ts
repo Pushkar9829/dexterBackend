@@ -53,6 +53,8 @@ export type SiteDoc = {
   address: string
   state: string
   district: string
+  /** City (Site spec §4.4 site details); optional for sites created before it existed. */
+  city?: string
   pin: string
   investment: number
   operational: boolean
@@ -101,6 +103,7 @@ const SiteSchema = new Schema<SiteDoc>(
     address: String,
     state: { type: String, index: true },
     district: String,
+    city: { type: String, trim: true },
     pin: String,
     investment: { type: Number, default: 0 },
     operational: { type: Boolean, default: false },

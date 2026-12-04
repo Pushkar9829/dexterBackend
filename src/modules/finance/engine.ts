@@ -2,6 +2,9 @@
 // expenses, TDS compliance). Each module gets its own collection and routes with the same lifecycle:
 //
 //   Draft ──submit──▶ Submitted ──approve──▶ Approved (locked)
+//   two-stage registers (def.twoStage: SD, CLF, GST invoices — Finance spec §3.4 / §4.4):
+//   Draft ──submit──▶ Submitted (pending at Finance) ──verify──▶ Verified (pending at Admin) ──approve──▶ Approved
+//   The roles per stage come from the approval chain (approvalChain.ts); maker, verifier and approver differ.
 //     ▲                  │ reject                │ correct (reason; snapshot → versions[], version + 1)
 //     └──── edit ◀── Rejected ◀──────────────────┘ (back to Draft, re-submit, re-approve)
 //
@@ -22,8 +25,11 @@ import { audit } from '../audit/service.js'
 import { canIn } from '../rbac/service.js'
 import { emitWorkflow } from '../workflow/service.js'
 import { requireSiteRef, trail, type SiteLite, type Trail } from '../payout/common.js'
+import { assertStageRole } from './approvalChain.js'
+import { assertPeriodOpen } from './periodLock.js'
+import { scopeOfReq } from './scope.js'
 
-export const FIN_STATUSES = ['Draft', 'Submitted', 'Approved', 'Rejected'] as const
+export const FIN_STATUSES = ['Draft', 'Submitted', 'Verified', 'Approved', 'Rejected'] as const
 export type FinStatus = (typeof FIN_STATUSES)[number]
 
 export type FinRecord<D = Record<string, any>> = {
@@ -45,6 +51,9 @@ export type FinRecord<D = Record<string, any>> = {
   createdBy: string
   createdByName: string
   submittedBy?: string
+  verifiedBy?: string
+  verifiedByName?: string
+  verifiedAt?: Date
   approvedBy?: string
   approvedByName?: string
   approvedAt?: Date
@@ -78,6 +87,10 @@ export type Hooks<D> = {
 export type FinModuleDef<S extends ZodRawShape> = {
   key: string // route segment
   label: string // human label for messages / workflow
+  /** Finance verifies, then Admin approves (roles per stage from the approval chain). */
+  twoStage?: boolean
+  /** data field holding the record's business date (YYYY-MM-DD): edits inside a closed period are refused. */
+  periodField?: string
   prefix: string // id prefix
   pad?: number
   site: 'required' | 'optional' | 'none'
@@ -119,6 +132,9 @@ function modelFor(key: string) {
       createdBy: String,
       createdByName: String,
       submittedBy: String,
+      verifiedBy: String,
+      verifiedByName: String,
+      verifiedAt: Date,
       approvedBy: String,
       approvedByName: String,
       approvedAt: Date,
@@ -226,6 +242,11 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
       if (await model.exists(q).session(sess().session ?? null)) throw conflict(u.message, 'DUPLICATE', { fields: u.fields })
     }
   }
+  async function periodCheck(data: D) {
+    if (!def.periodField) return
+    const v = (data as any)?.[def.periodField]
+    if (typeof v === 'string' && v) await assertPeriodOpen(v, def.label)
+  }
   function rejectComputed(input: Record<string, unknown>) {
     const sent = (def.computed ?? []).filter((k) => input[k] !== undefined)
     if (sent.length) throw badRequest(`Server-calculated fields cannot be sent: ${sent.join(', ')}`, { fields: sent }, 'COMPUTED_FIELD')
@@ -240,6 +261,7 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
       const ov = applyOverrides(prepared, undefined, { overrides: ovr, overrideReason })
       const data = ov.data
       if (hooks.check) await hooks.check(data, { site })
+      await periodCheck(data)
       await checkUnique(data)
       const a = currentActor()
       const [doc] = await model.create(
@@ -256,7 +278,7 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
     return withTransaction(async () => {
       const doc = await load(id)
       if (doc.locked || doc.status === 'Approved') throw conflict(`${def.label} ${id} is approved and locked — request a correction`, 'LOCKED')
-      if (doc.status === 'Submitted') throw conflict(`${def.label} ${id} is awaiting approval — it cannot be edited now`, 'INVALID_STATE')
+      if (doc.status === 'Submitted' || doc.status === 'Verified') throw conflict(`${def.label} ${id} is awaiting approval — it cannot be edited now`, 'INVALID_STATE')
       const { atmId, siteId, overrides: ovr, overrideReason, ...raw } = patch as any
       rejectComputed(raw)
       const before = doc.toObject()
@@ -266,6 +288,8 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
       const ov = applyOverrides(prepared, before.overrides, { overrides: ovr, overrideReason })
       const data = ov.data
       if (hooks.check) await hooks.check(data, { site, existing: before })
+      await periodCheck(before.data)
+      await periodCheck(data)
       await checkUnique(data, id)
       doc.data = data
       doc.markModified('data')
@@ -287,7 +311,7 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
       if (!['Draft', 'Rejected'].includes(doc.status)) throw conflict(`${def.label} ${id} is ${doc.status}`, 'INVALID_STATE')
       doc.status = 'Submitted'
       doc.submittedBy = currentActor().userId
-      doc.trail.push(trail('Submitted for approval'))
+      doc.trail.push(trail(def.twoStage ? 'Submitted for Finance verification' : 'Submitted for approval'))
       await doc.save(sess())
       await audit({ entity: `Finance:${def.key}`, ref: id, action: `${def.label} submitted`, after: { status: 'Submitted' } })
       await emit(doc.toObject(), 'Submit')
@@ -298,11 +322,44 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
     const me = currentActor().userId
     if ([doc.createdBy, doc.submittedBy, doc.correctedBy].includes(me)) throw forbidden(`Maker-checker: you cannot approve or reject a ${def.label} you created, corrected or submitted.`, 'MAKER_CHECKER')
   }
+  /** Finance verification (two-stage registers): Submitted → Verified, then an Admin gives the final approval. */
+  async function verify(id: string, note?: string) {
+    return withTransaction(async () => {
+      if (!def.twoStage) throw conflict(`${def.label} has a single approval step`, 'INVALID_STATE')
+      const doc = await load(id)
+      if (doc.status !== 'Submitted') throw conflict(`${def.label} ${id} is ${doc.status}, not waiting for Finance verification`, 'INVALID_STATE')
+      assertChecker(doc.toObject())
+      await assertStageRole(def.key, 'verify', def.label)
+      await checkUnique(doc.toObject().data, id)
+      const a = currentActor()
+      doc.status = 'Verified'
+      doc.verifiedBy = a.userId
+      doc.verifiedByName = a.name
+      doc.verifiedAt = new Date()
+      doc.trail.push(trail('Verified by Finance', note))
+      await doc.save(sess())
+      await audit({ entity: `Finance:${def.key}`, ref: id, action: `${def.label} verified by Finance`, detail: note, after: { status: 'Verified' } })
+      await emitWorkflow({
+        module: 'Finance', event: 'Submit', refId: doc.recordId, frId: doc.frId,
+        vars: { Site_ID: doc.siteId, ATM_ID: doc.atmId, Current_Status: 'Verified — pending at Admin' },
+        nextAction: { title: `Approve ${def.label} ${doc.recordId}`, dueHours: 24 },
+      })
+      return doc.toObject()
+    })
+  }
   async function approve(id: string, note?: string) {
     return withTransaction(async () => {
       const doc = await load(id)
-      if (doc.status !== 'Submitted') throw conflict(`${def.label} ${id} is ${doc.status}, not Submitted`, 'INVALID_STATE')
-      assertChecker(doc.toObject())
+      if (def.twoStage) {
+        if (doc.status === 'Submitted') throw conflict(`${def.label} ${id} must be verified by Finance before the final approval`, 'NOT_VERIFIED')
+        if (doc.status !== 'Verified') throw conflict(`${def.label} ${id} is ${doc.status}, not waiting for approval`, 'INVALID_STATE')
+        assertChecker(doc.toObject())
+        if (doc.verifiedBy === currentActor().userId) throw forbidden(`Maker-checker: the person who verified a ${def.label} cannot also approve it.`, 'MAKER_CHECKER')
+        await assertStageRole(def.key, 'approve', def.label)
+      } else {
+        if (doc.status !== 'Submitted') throw conflict(`${def.label} ${id} is ${doc.status}, not Submitted`, 'INVALID_STATE')
+        assertChecker(doc.toObject())
+      }
       await checkUnique(doc.toObject().data, id)
       if (hooks.beforeApprove) await hooks.beforeApprove(doc.toObject())
       const a = currentActor()
@@ -333,9 +390,17 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
   async function reject(id: string, reason: string) {
     return withTransaction(async () => {
       const doc = await load(id)
-      if (doc.status !== 'Submitted') throw conflict(`${def.label} ${id} is ${doc.status}, not Submitted`, 'INVALID_STATE')
+      const stage = doc.status === 'Verified' && def.twoStage ? 'approve' : 'verify'
+      if (doc.status !== 'Submitted' && !(def.twoStage && doc.status === 'Verified')) throw conflict(`${def.label} ${id} is ${doc.status}, not waiting for a decision`, 'INVALID_STATE')
       assertChecker(doc.toObject())
+      if (def.twoStage) {
+        if (stage === 'approve' && doc.verifiedBy === currentActor().userId) throw forbidden(`Maker-checker: the person who verified a ${def.label} cannot also reject it at the approval stage.`, 'MAKER_CHECKER')
+        await assertStageRole(def.key, stage, def.label)
+      }
       doc.status = 'Rejected'
+      doc.verifiedBy = undefined
+      doc.verifiedByName = undefined
+      doc.verifiedAt = undefined
       doc.rejectedBy = currentActor().userId
       doc.rejectReason = reason
       doc.trail.push(trail('Rejected', reason))
@@ -367,13 +432,15 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
       // the correction reason stands in for the override reason when none is given
       const ov = applyOverrides(prepared, before.overrides, { overrides: ovr, overrideReason }, reason)
       if (hooks.check) await hooks.check(ov.data, { site, existing: before })
+      await periodCheck(before.data)
+      await periodCheck(ov.data)
       doc.data = ov.data
       doc.markModified('data')
       doc.overrides = ov.overrides
       doc.markModified('overrides')
       if (site) Object.assign(doc, { siteId: site.siteId, atmId: site.atmId, frId: (doc.data as any).franchiseId ?? site.frId })
       const a = currentActor()
-      Object.assign(doc, { status: 'Draft', locked: false, correctionReason: reason, approvedBy: undefined, approvedByName: undefined, approvedAt: undefined, submittedBy: undefined, correctedBy: a.userId })
+      Object.assign(doc, { status: 'Draft', locked: false, correctionReason: reason, approvedBy: undefined, approvedByName: undefined, approvedAt: undefined, submittedBy: undefined, verifiedBy: undefined, verifiedByName: undefined, verifiedAt: undefined, correctedBy: a.userId })
       doc.trail.push(trail(`Correction opened (v${doc.version})`, reason))
       if (ov.changed) doc.trail.push(overrideTrail(ov.overrides, overrideReason ?? reason))
       await doc.save(sess())
@@ -396,7 +463,9 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
   const listQuery = paginationQuery.extend({ status: z.enum(FIN_STATUSES).optional(), atmId: z.string().optional(), siteId: z.string().optional(), frId: z.string().optional() }).passthrough()
   r.get('/', requireRight('Finance', 'View'), validate({ query: listQuery }), async (req, res) => {
     const q = req.valid.query as Record<string, any>
-    const filter: Record<string, unknown> = { ...textFilter(q.q, ['recordId', 'atmId', 'siteId', ...(def.searchFields ?? []).map((f) => `data.${f}`)]) }
+    const scope = await scopeOfReq(req)
+    const text = textFilter(q.q, ['recordId', 'atmId', 'siteId', ...(def.searchFields ?? []).map((f) => `data.${f}`)])
+    const filter: Record<string, unknown> = Object.keys(scope).length ? { $and: [scope, text] } : { ...text }
     for (const k of ['status', 'siteId', 'frId'] as const) if (q[k]) filter[k] = q[k]
     if (q.atmId) filter.atmId = String(q.atmId).toUpperCase()
     for (const f of def.filterFields ?? []) if (typeof q[f] === 'string' && q[f]) filter[`data.${f}`] = q[f]
@@ -405,7 +474,8 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
     res.json({ ...page, items: page.items.map(view), counts })
   })
   r.get('/:id', requireRight('Finance', 'View'), async (req, res) => {
-    const d = await anyModel.findOne({ recordId: String(req.params.id) }).lean()
+    const scope = await scopeOfReq(req)
+    const d = await anyModel.findOne({ recordId: String(req.params.id), ...scope }).lean()
     if (!d) throw notFound(def.label)
     res.json(view(d))
   })
@@ -425,6 +495,9 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
   r.post('/:id/submit', requireRight('Finance', 'Create'), async (req, res) => {
     res.json(view(await submitRec(String(req.params.id))))
   })
+  r.post('/:id/verify', canDecide, validate({ body: z.object({ note: z.string().max(500).optional() }) }), async (req, res) => {
+    res.json(view(await verify(String(req.params.id), req.valid.body.note)))
+  })
   r.post('/:id/approve', canApproveFin, validate({ body: z.object({ note: z.string().max(500).optional() }) }), async (req, res) => {
     res.json(view(await approve(String(req.params.id), req.valid.body.note)))
   })
@@ -440,5 +513,5 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
     res.json({ recordId: d.recordId, current: { version: d.version, status: d.status, data: d.data }, versions: d.versions, trail: d.trail })
   })
   def.extend?.(r, { model, load, snapshotAndBump, emit })
-  return { key: def.key, router: r, model, create, update, submit: submitRec, approve, reject, correct }
+  return { key: def.key, label: def.label, twoStage: !!def.twoStage, router: r, model, create, update, submit: submitRec, verify, approve, reject, correct }
 }

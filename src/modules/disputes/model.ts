@@ -3,7 +3,7 @@ import { HistSchema, VersionSchema, type FundingModel, type Hist, type VersionEn
 import type { CashSource } from '../cbr/lookup.js'
 
 /** How a chargeback reached Dexter: pasted email, uploaded file, manual entry, a bank's dispute file or the NPCI DMS portal. */
-export const INTAKE_KINDS = ['Email', 'File', 'Manual', 'Bank File', 'NPCI'] as const
+export const INTAKE_KINDS = ['Email', 'File', 'Manual', 'Bank File', 'NPCI', 'Mailbox'] as const
 export type IntakeKind = (typeof INTAKE_KINDS)[number]
 const CashSourceSchema = new Schema({ kind: String, refId: String, atmId: String, date: String, funding: String, status: String }, { _id: false })
 const FileRefSchema = new Schema({ fileId: String, name: String, kind: String, at: Date, by: String }, { _id: false })
@@ -112,7 +112,7 @@ export type ChargebackDoc = {
   caseRef: string
   receivedAt: Date
   responseDueAt: Date
-  intake: { kind: IntakeKind; fileName?: string; raw: string; importedBy: string; importedByName: string; row?: number }
+  intake: { kind: IntakeKind; fileName?: string; raw: string; importedBy: string; importedByName: string; row?: number; extractor?: string; messageId?: string; from?: string; subject?: string }
   extracted: Record<string, string>
   atmId: string
   siteId: string
@@ -133,7 +133,9 @@ export type ChargebackDoc = {
   evidence?: CbEvidence
   priorEvidence: (CbEvidence & { returnedReason: string })[]
   cashSource?: CashSource | null
-  evidenceCheck?: { against: string; result: 'Matched' | 'Mismatch'; note: string; by: string; byName: string; at: Date }
+  /** §11.3: the EOD of the transaction date, checked together with the CBR / Cash Loading record. */
+  eodSource?: CashSource | null
+  evidenceCheck?: { against: string; result: 'Matched' | 'Mismatch'; note: string; by: string; byName: string; at: Date; cashRef?: string; eodRef?: string; sourcesComplete?: boolean }
   review?: { decision: string; summary: string; recoveryPaise: number; by: string; byName: string; at: Date }
   approval?: { by: string; byName: string; at: Date; note?: string }
   submission?: { at: Date; by: string; channel: string; reference: string; withinSla: boolean }
@@ -153,7 +155,7 @@ const CbSchema = new Schema<ChargebackDoc>(
     caseRef: { type: String, index: true },
     receivedAt: Date,
     responseDueAt: { type: Date, index: true },
-    intake: { kind: { type: String }, fileName: String, raw: String, importedBy: String, importedByName: String, row: Number },
+    intake: { kind: { type: String }, fileName: String, raw: String, importedBy: String, importedByName: String, row: Number, extractor: String, messageId: String, from: String, subject: String },
     extracted: { type: Schema.Types.Mixed, default: {} },
     atmId: { type: String, required: true, index: true },
     siteId: { type: String, required: true },
@@ -174,7 +176,8 @@ const CbSchema = new Schema<ChargebackDoc>(
     evidence: EvidenceSchema,
     priorEvidence: [EvidenceSchema],
     cashSource: CashSourceSchema,
-    evidenceCheck: new Schema({ against: String, result: String, note: String, by: String, byName: String, at: Date }, { _id: false }),
+    eodSource: CashSourceSchema,
+    evidenceCheck: new Schema({ against: String, result: String, note: String, by: String, byName: String, at: Date, cashRef: String, eodRef: String, sourcesComplete: Boolean }, { _id: false }),
     review: new Schema({ decision: String, summary: String, recoveryPaise: Number, by: String, byName: String, at: Date }, { _id: false }),
     approval: new Schema({ by: String, byName: String, at: Date, note: String }, { _id: false }),
     submission: new Schema({ at: Date, by: String, channel: String, reference: String, withinSla: Boolean }, { _id: false }),
@@ -188,4 +191,5 @@ const CbSchema = new Schema<ChargebackDoc>(
   { versionKey: false, timestamps: true, minimize: false },
 )
 CbSchema.index({ rrn: 1, atmId: 1, caseRef: 1 })
+CbSchema.index({ 'intake.messageId': 1 }, { sparse: true })
 export const Chargeback = mongoose.model<ChargebackDoc>('Chargeback', CbSchema, 'disputes_chargeback')

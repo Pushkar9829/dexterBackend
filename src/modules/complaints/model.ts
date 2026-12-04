@@ -75,7 +75,9 @@ export type ComplaintDoc = {
   impact: (typeof IMPACTS)[number]
   updates: ComplaintUpdate[]
   proposedFix: string
-  resolution?: { outcome: (typeof OUTCOMES)[number]; note: string; at: Date; by: string; replacement?: string; downtimeH?: number }
+  resolution?: { outcome: (typeof OUTCOMES)[number]; note: string; at: Date; by: string; byId?: string; replacement?: string; downtimeH?: number }
+  /** CRM verification returns (§12: Resolved → CRM verify → Closed, or returned to Operations). */
+  crmReturns?: { at: Date; by: string; byId: string; reason: string; resolution?: unknown }[]
   frSignOff: boolean
   hdValidation: boolean
   closedAt?: Date
@@ -123,7 +125,8 @@ const ComplaintSchema = new Schema<ComplaintDoc>(
     impact: { type: String, enum: IMPACTS, default: 'None' },
     updates: [{ _id: false, at: Date, by: String, byRole: String, kind: { type: String }, text: String, subStatus: String, fileIds: [String] }],
     proposedFix: { type: String, default: '' },
-    resolution: new Schema({ outcome: String, note: String, at: Date, by: String, replacement: String, downtimeH: Number }, { _id: false }),
+    resolution: new Schema({ outcome: String, note: String, at: Date, by: String, byId: String, replacement: String, downtimeH: Number }, { _id: false }),
+    crmReturns: [{ _id: false, at: Date, by: String, byId: String, reason: String, resolution: Schema.Types.Mixed }],
     frSignOff: { type: Boolean, default: false },
     hdValidation: { type: Boolean, default: false },
     closedAt: Date,

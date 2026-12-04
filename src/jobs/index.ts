@@ -8,8 +8,16 @@ import { publishDue } from '../modules/broadcast/service.js'
 import { deliverDue } from '../modules/mail/service.js'
 import { escalateOverdue } from '../modules/privacy/service.js'
 import { expireOtherDocs } from '../modules/legal/service.js'
+import { runPvcDaily } from '../modules/legal/pvcService.js'
 import { runDueSchedules } from '../modules/reports/service.js'
 import { archiveOldAuditLogs } from '../modules/audit/retention.js'
+import { runInstallReminders } from '../modules/projects/reminders.js'
+import { backfillExecutiveIds } from '../modules/projects/service.js'
+import { ensureMonthlyTask } from '../modules/finance/gst/monthly.js'
+import { applyDueFundingChanges } from '../modules/sites/fundingChange.js'
+import { monthlyMasterJob } from '../modules/eod/monthly.js'
+import { pollMailbox } from '../modules/disputes/mailbox.js'
+import { overLimitAlerts } from '../modules/finance/clfLimit.js'
 
 /** Run a job body, logging (never throwing). */
 const safe = (name: string, fn: () => Promise<unknown>) => async () => {
@@ -52,6 +60,17 @@ export async function idleSessionSweep() {
   }
 }
 
+/** Site Installation reminders before / on the due date; the first run also links legacy executive names to employee ids. */
+let execBackfilled = false
+export async function installReminderJob(nowMs = Date.now()) {
+  if (!execBackfilled) {
+    execBackfilled = true
+    const b = await backfillExecutiveIds()
+    if (b.projects || b.installs) logger.info(b, 'executive ids backfilled')
+  }
+  return runInstallReminders(nowMs)
+}
+
 export function startJobs() {
   if (!env.JOBS_ENABLED) return
   tasks = [cron.schedule(env.ESCALATION_CRON, () => void escalationJob()), cron.schedule('*/5 * * * *', () => void idleSessionSweep()),
@@ -59,8 +78,19 @@ export function startJobs() {
     cron.schedule('* * * * *', safe('mail.deliverDue', () => deliverDue())),
     cron.schedule('*/15 * * * *', safe('privacy.escalateOverdue', () => escalateOverdue())),
     cron.schedule('*/15 * * * *', safe('reports.runDueSchedules', () => runDueSchedules())),
+    cron.schedule('*/15 * * * *', safe('projects.installReminders', () => installReminderJob())),
+    // Finance spec §6: franchises whose open cash loading exceeds the approved CLF limit get a Finance task (daily).
+    cron.schedule('30 8 * * *', safe('finance.clfOverLimit', () => overLimitAlerts())),
     cron.schedule('30 0 * * *', safe('legal.expireOtherDocs', () => expireOtherDocs()), { timezone: 'Asia/Kolkata' }),
+    cron.schedule('45 0 * * *', safe('legal.pvcDaily', () => runPvcDaily()), { timezone: 'Asia/Kolkata' }), // PVC expiry, 30/15/7/daily reminders, escalation
     cron.schedule(env.AUDIT_RETENTION_CRON, safe('audit.retention', () => archiveOldAuditLogs()), { timezone: 'Asia/Kolkata' }),
+    // GST billing cycle: on the 1st, the Finance executive gets the task to generate the previous month's GST invoices
+    cron.schedule('0 9 1 * *', safe('gst.monthlyTask', () => ensureMonthlyTask()), { timezone: 'Asia/Kolkata' }),
+    // Operations: approved Site Master funding changes take effect on their date; Monthly EOD master refresh after the
+    // 10:30 PM cut-off; chargeback mailbox poll (no-op while the mailbox is disabled — the default)
+    cron.schedule('5 0 * * *', safe('sites.applyFundingChanges', () => applyDueFundingChanges()), { timezone: 'Asia/Kolkata' }),
+    cron.schedule('45 23 * * *', safe('eod.monthlyMaster', () => monthlyMasterJob()), { timezone: 'Asia/Kolkata' }),
+    cron.schedule('*/15 * * * *', safe('disputes.pollMailbox', () => pollMailbox())),
   ]
   logger.info({ escalation: env.ESCALATION_CRON }, 'background jobs started')
 }

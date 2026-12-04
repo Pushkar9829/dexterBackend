@@ -26,6 +26,9 @@ const templateBody = z.object({
   escalationLevel: z.number().int().min(0).max(5).default(1),
   timing: z.enum(TEMPLATE_TIMING).default('Immediate'),
   reminderEveryHours: z.number().int().min(1).max(720).default(24),
+  toList: z.array(z.string().trim().refine((v) => /^EMP-\d{3,}$/.test(v) || z.string().email().safeParse(v).success, 'E-mail address or employee id (EMP-…)')).max(20).default([]),
+  ccRoles: z.array(z.enum(TEMPLATE_TO)).max(6).default([]),
+  push: z.boolean().default(true),
 })
 const templatePatch = templateBody.omit({ code: true, module: true, event: true }).partial().extend({ note: z.string().max(300).optional() }).strict()
 
@@ -57,6 +60,10 @@ workflowRouter.post('/templates/:code/status', requireRight('Setup', 'Edit'), va
 })
 workflowRouter.post('/templates/:code/restore', requireRight('Setup', 'Edit'), validate({ body: z.object({ version: z.number().int().min(1) }) }), async (req, res) => {
   res.json(await svc.restoreTemplateVersion(String(req.params.code).toUpperCase(), req.valid.body.version))
+})
+/** Real test send through the mail queue (email log + provider), to the given addresses only. */
+workflowRouter.post('/templates/:code/test-send', requireRight('Setup', 'Edit'), validate({ body: z.object({ to: z.array(z.string().email()).min(1).max(5), vars: z.record(z.string(), z.string().max(500)).default({}) }) }), async (req, res) => {
+  res.status(201).json(await svc.testSendTemplate(String(req.params.code).toUpperCase(), req.valid.body.to, req.valid.body.vars))
 })
 workflowRouter.post('/templates/:code/preview', requireRight('Setup', 'View'), validate({ body: z.object({ vars: z.record(z.string(), z.string().max(500)).default({}) }) }), async (req, res) => {
   res.json(await svc.previewTemplate(String(req.params.code).toUpperCase(), req.valid.body.vars))

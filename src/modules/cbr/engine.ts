@@ -14,6 +14,7 @@ import { audit } from '../audit/service.js'
 import type { WfModule } from '../workflow/model.js'
 import { assertIndependentApprover, assertNotOwnRecord, emitWorkflow, getConfig } from '../workflow/service.js'
 import { CASH_STATUSES, denominationsPaise, type CashChannel, type CashRecordDoc, type CashStatus, type Denomination } from './schema.js'
+import { findCashSubmission, markSubmissionUsed } from './indentSubmissions.js'
 import { checkSiteFor, docRefs, KIND_META, makeAck, type AckLang, type CashKind } from './shared.js'
 
 export type CashInput = {
@@ -88,6 +89,14 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
       const recordId = await nextId(`${meta.prefix}-${year}`, 4, 1000)
       const docs = await docRefs(input.fileIds ?? [], actor, `${kind.replace(/\s+/g, '')}Record`)
       const { amountPaise, denominations } = resolveAmount(input)
+      // §2.1: daily indent / cash withdrawal come from the franchise app submission for this ATM and date when the
+      // entry leaves them blank (an entered value always wins; the submission is then marked as used by this record)
+      const sub = input.dailyIndentPaise === undefined || input.cashWithdrawalPaise === undefined ? await findCashSubmission(snap.atmId, input.date) : null
+      const fromApp = sub && !sub.usedBy ? sub : null
+      if (fromApp) {
+        input = { ...input, dailyIndentPaise: input.dailyIndentPaise ?? fromApp.dailyIndentPaise, cashWithdrawalPaise: input.cashWithdrawalPaise ?? fromApp.cashWithdrawalPaise }
+        input.remarks = [input.remarks, `Daily indent / cash withdrawal from franchise app submission ${fromApp.submissionId}`].filter(Boolean).join(' · ')
+      }
       const [rec] = await M.create(
         [{
           ...snap, recordId, kind, formName: input.formName ?? meta.formNames[0], date: input.date, lastDate: input.lastDate, amountPaise, denominations,
@@ -99,6 +108,7 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
         }],
         sess(),
       )
+      if (fromApp) await markSubmissionUsed(fromApp.submissionId, recordId)
       await audit({ entity: kind, ref: recordId, action: `${kind} draft created`, after: rec!.toObject() })
       return rec!.toObject()
     })

@@ -11,6 +11,7 @@ import {
   OTHER_CATEGORIES, OTHER_STATUSES, PVC_STATUSES,
 } from './model.js'
 import * as svc from './service.js'
+import { pvcComplianceRouter } from './pvcRoutes.js'
 
 /** Legal workspace (staff). Rights: right(Legal, …). */
 export const legalRouter = Router()
@@ -156,7 +157,9 @@ legalRouter.delete('/cheques/:id', softDeleter, deleteBody, async (req, res) => 
 })
 
 // ── PVC ──
-const pvcBase = z.object({ ...siteRef, siteLoi: z.string().max(60).optional(), franchiseName: z.string().max(150).optional(), mobileNumber: z.string().max(15).default(''), model: z.string().max(20).default(''), email: z.string().email().or(z.literal('')).default(''), pvcDate: z.string().max(10).default(''), expiryDate: z.string().max(10).default(''), status: z.enum(PVC_STATUSES).default('Pending'), fileId: z.string().max(40).optional(), fileName: z.string().max(200).optional(), fileSizeKb: z.number().int().min(0).optional(), remark: z.string().max(500).default('') })
+const pvcBase = z.object({ ...siteRef, siteLoi: z.string().max(60).optional(), franchiseName: z.string().max(150).optional(), mobileNumber: z.string().max(15).default(''), model: z.string().max(20).default(''), email: z.string().email().or(z.literal('')).default(''), pvcDate: z.string().max(10).default(''), expiryDate: z.string().max(10).default(''), status: z.enum(PVC_STATUSES).default('Pending'), fileId: z.string().max(40).optional(), fileName: z.string().max(200).optional(), fileSizeKb: z.number().int().min(0).optional(), remark: z.string().max(500).default(''), personId: z.string().max(40).optional() })
+/** Person-level PVC compliance (persons, versioned certificates, policy, overrides, reminders, reports). */
+legalRouter.use('/pvc-compliance', pvcComplianceRouter)
 legalRouter.get('/pvc', requireRight('Legal', 'View'), validate({ query: paginationQuery.extend({ siteId: z.string().optional(), status: z.enum(PVC_STATUSES).optional(), expiringBefore: zIsoDate.optional() }) }), async (req, res) => {
   const q = req.valid.query
   res.json(await paginate(LegalPvc, { deleted: false, ...pickFilters(q, ['siteId', 'status']), ...(q.expiringBefore ? { expiryDate: { $ne: '', $lte: q.expiringBefore } } : {}), ...textFilter(q.q, ['pvcId', 'siteId', 'atmId', 'franchiseName']) }, q, { defaultSort: '-createdAt' }))
@@ -170,10 +173,16 @@ legalRouter.post('/pvc', requireRight('Legal', 'Create'), validate({ body: pvcBa
   res.status(201).json(await svc.createPvc(req.valid.body))
 })
 legalRouter.patch('/pvc/:id', requireRight('Legal', 'Edit'), validate({ body: pvcBase.omit({ siteId: true, atmId: true }).partial().strict() }), async (req, res) => {
-  res.json(await svc.updatePvc(p(req.params.id), req.valid.body))
+  // only the fields actually sent (partial() still fills the schema defaults, which would overwrite / trip the lock)
+  const sent = new Set(Object.keys((req.body ?? {}) as Record<string, unknown>))
+  res.json(await svc.updatePvc(p(req.params.id), Object.fromEntries(Object.entries(req.valid.body).filter(([k]) => sent.has(k)))))
 })
 legalRouter.delete('/pvc/:id', softDeleter, deleteBody, async (req, res) => {
   res.json(await svc.deletePvc(p(req.params.id), req.valid.body.reason))
+})
+/** Active / Expired site PVCs are locked; this unlocks one for correction and keeps the locked values (Legal Approve). */
+legalRouter.post('/pvc/:id/request-modification', requireRight('Legal', 'Approve'), validate({ body: z.object({ reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
+  res.json(await svc.requestPvcModification(p(req.params.id), req.valid.body.reason))
 })
 
 // ── Other documents ──

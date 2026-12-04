@@ -207,3 +207,35 @@ const MonthlySchema = new Schema<MonthlyMetaDoc>(
   { versionKey: false, timestamps: true },
 )
 export const MonthlyEod = mongoose.model<MonthlyMetaDoc>('MonthlyEod', MonthlySchema, 'eod_monthly')
+
+// ── Monthly EOD master (§5): one stored row per site and month, refreshed on demand and by the daily job ──
+export type MonthlyMoney = { opening: number; loaded: number; dispensed: number; closing: number }
+export type MonthlyRowDoc = {
+  monthlyId: string
+  month: string
+  siteId: string
+  atmId: string
+  frId: string
+  franchiseName: string
+  funding: EodFunding
+  source: 'CBR Master' | 'Cash Loading Master'
+  sourceOrigin: string
+  days: { date: string; source: MonthlyMoney; eod: MonthlyMoney; eodAcknowledged: boolean; mismatch: boolean; afterCutoff: string[] }[]
+  totals: { source: MonthlyMoney; eod: MonthlyMoney }
+  mismatchDays: number
+  afterCutoff: number
+  status: string
+  generatedAt: Date
+  generatedBy: string
+}
+const MoneyDef = { _id: false, opening: Number, loaded: Number, dispensed: Number, closing: Number }
+const MonthlyRowSchema = new Schema<MonthlyRowDoc>(
+  {
+    monthlyId: { type: String, required: true, unique: true }, month: { type: String, index: true }, siteId: String, atmId: { type: String, index: true }, frId: { type: String, index: true }, franchiseName: String,
+    funding: { type: String, index: true }, source: String, sourceOrigin: String,
+    days: [{ _id: false, date: String, source: MoneyDef, eod: MoneyDef, eodAcknowledged: Boolean, mismatch: Boolean, afterCutoff: [String] }],
+    totals: { source: MoneyDef, eod: MoneyDef }, mismatchDays: Number, afterCutoff: { type: Number, default: 0 }, status: { type: String, index: true }, generatedAt: Date, generatedBy: String,
+  },
+  { versionKey: false },
+)
+export const MonthlyEodRow = mongoose.model<MonthlyRowDoc>('MonthlyEodRow', MonthlyRowSchema, 'eod_monthly_rows')

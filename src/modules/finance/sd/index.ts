@@ -7,10 +7,14 @@ import { validate } from '../../../lib/validate.js'
 import { requireRight } from '../../../middleware/rbac.js'
 import { audit } from '../../audit/service.js'
 import { requireFranchise, trail, zDate, zPaise } from '../../payout/common.js'
-import { financeModule } from '../engine.js'
+import { financeModule, financeModel } from '../engine.js'
+import { assertStageRole } from '../approvalChain.js'
+import { groupOf } from '../groups.js'
+import { currentActor } from '../../../lib/context.js'
+import { forbidden } from '../../../lib/errors.js'
 import { requireFiles, zAcc, zIfsc, zText, zUtr } from '../shared.js'
 
-export const SD_PAYMENT_TYPES = ['NEFT', 'RTGS', 'IMPS', 'Cheque', 'UPI', 'Direct Transfer', 'Cash'] as const
+export const SD_PAYMENT_TYPES = ['NEFT', 'RTGS', 'IMPS', 'Cheque', 'UPI', 'Direct Transfer', 'Cash', 'Other'] as const
 export const DEPOSIT_CATEGORIES = ['Security Deposit', 'Refundable Deposit', 'Additional Deposit', 'Top-up Deposit'] as const
 const body = z.object({
   paymentType: z.enum(SD_PAYMENT_TYPES),
@@ -34,6 +38,15 @@ const body = z.object({
   sdStatus: z.enum(['Pending Verification', 'Under Review', 'Verified', 'Refunded', 'Disputed']).optional(),
   refund: z.object({ amount: zPaise, date: zDate, utr: zUtr, reason: zText(300) }).optional(),
   verifierRemarks: zText(500).optional(),
+  /** Required SD for the site (spec §3.3); pending balance = required − approved received − refunded. */
+  requiredSd: zPaise.optional(),
+  /** Maker remarks (spec §3.3). */
+  remarks: zText(500).optional(),
+  /** Auto-fetched: the franchise's PAN group (spec §2.3). */
+  groupId: zText(20).optional(),
+  pan: zText(10).optional(),
+  /** A refund waiting for its second approver (maker-checker on refunds). */
+  refundRequest: z.object({ amount: zPaise, date: zDate, utr: zUtr, reason: zText(300), by: z.string(), byName: z.string(), at: z.string() }).optional(),
 })
 export const sd = financeModule({
   key: 'security-deposits',
@@ -41,7 +54,9 @@ export const sd = financeModule({
   prefix: 'SD',
   site: 'required',
   body,
-  computed: ['receiptNo', 'sdStatus', 'refund'],
+  computed: ['receiptNo', 'sdStatus', 'refund', 'groupId', 'pan', 'refundRequest'],
+  twoStage: true,
+  periodField: 'paymentDate',
   searchFields: ['txnNumber', 'receiptNo', 'franchiseeName'],
   filterFields: ['paymentType', 'depositCategory', 'sdStatus'],
   unique: [{ fields: ['txnNumber'], message: 'This transaction number is already recorded on another deposit' }],
@@ -49,29 +64,76 @@ export const sd = financeModule({
     async prepare(d, { site, existing }) {
       if (d.paymentType === 'Cash' && d.amount > 20_000_000) throw badRequest('Cash deposits above ₹2,00,000 are not accepted (Income Tax s.269ST)', undefined, 'CASH_LIMIT')
       await requireFiles([d.attachmentFileId])
+      if (!existing && !d.attachmentFileId && d.paymentType !== 'Cash') throw badRequest('Attach the deposit proof (bank receipt / UTR screenshot)', { fields: ['attachmentFileId'] }, 'PROOF_REQUIRED')
       const fr = site ? await requireFranchise(site.frId) : null
-      return { ...d, franchiseeName: fr?.name ?? d.franchiseeName, franchiseeNo: site?.frId ?? d.franchiseeNo, receiptNo: existing?.data.receiptNo ?? `RCPT-${String(await nextSeq('SDRCPT', 5000)).padStart(6, '0')}`, sdStatus: existing?.data.sdStatus ?? 'Pending Verification' }
+      const g = await groupOf(site?.frId)
+      return { ...d, groupId: g?.groupId, pan: g?.pan, franchiseeName: fr?.name ?? d.franchiseeName, franchiseeNo: site?.frId ?? d.franchiseeNo, receiptNo: existing?.data.receiptNo ?? `RCPT-${String(await nextSeq('SDRCPT', 5000)).padStart(6, '0')}`, sdStatus: existing?.data.sdStatus ?? 'Pending Verification' }
     },
     approvedData: (d) => ({ ...d, sdStatus: 'Verified' as const }),
   },
   extend(r, h) {
-    /** Refund or dispute an approved (verified) deposit: a new version with the refund details; audited. */
-    r.post('/:id/refund', requireRight('Finance', 'Approve'), validate({ body: z.object({ amount: zPaise, date: zDate, utr: zUtr, reason: zText(300).min(3) }) }), async (req, res) => {
+    /**
+     * Refund of an approved (verified) deposit — maker-checker (spec §3.5): a Finance user requests it, a different
+     * person on the approval chain's final stage approves it; only then the record gets a new version with the refund.
+     */
+    const refundBody = z.object({ amount: zPaise, date: zDate, utr: zUtr, reason: zText(300).min(3) })
+    r.post('/:id/refund', requireRight('Finance', 'Edit'), validate({ body: refundBody }), async (req, res) => {
       const out = await withTransaction(async () => {
         const doc = await h.load(String(req.params.id))
         if (doc.status !== 'Approved' || doc.data.sdStatus !== 'Verified') throw conflict('Only verified (approved) deposits can be refunded', 'INVALID_STATE')
+        if (doc.data.refundRequest) throw conflict('A refund is already waiting for approval on this deposit', 'REFUND_PENDING')
         const b = req.valid.body
         if (b.amount <= 0 || b.amount > doc.data.amount) throw badRequest(`Refund must be between 1 and ${doc.data.amount} paise`, undefined, 'REFUND_AMOUNT')
-        const before = doc.toObject()
-        h.snapshotAndBump(doc, `Refund: ${b.reason}`)
-        doc.data = { ...doc.data, sdStatus: 'Refunded', refund: b }
+        const a = currentActor()
+        doc.data = { ...doc.data, refundRequest: { ...b, by: a.userId, byName: a.name, at: new Date().toISOString() } }
         doc.markModified('data')
-        doc.trail.push(trail('Refunded', `${b.amount} paise · UTR ${b.utr}`))
+        doc.trail.push(trail('Refund requested', `${b.amount} paise · UTR ${b.utr} · ${b.reason}`))
         await doc.save(sess())
-        await audit({ entity: 'Finance:security-deposits', ref: doc.recordId, action: 'Security deposit refunded', detail: b.reason, before: before.data, after: doc.toObject().data })
+        await audit({ entity: 'Finance:security-deposits', ref: doc.recordId, action: 'Security deposit refund requested', detail: b.reason, after: { refundRequest: b } })
+        await h.emit(doc.toObject(), 'Submit', 'Refund requested')
         return doc.toObject()
       })
       res.json(out)
+    })
+    r.post('/:id/refund/approve', requireRight('Finance', 'Approve'), async (req, res) => {
+      const out = await withTransaction(async () => {
+        const doc = await h.load(String(req.params.id))
+        const rq = doc.data.refundRequest
+        if (!rq) throw conflict('No refund is waiting for approval', 'INVALID_STATE')
+        if (rq.by === currentActor().userId) throw forbidden('Maker-checker: the person who requested a refund cannot approve it.', 'MAKER_CHECKER')
+        await assertStageRole('security-deposits', 'approve', 'Security deposit refund')
+        const before = doc.toObject()
+        h.snapshotAndBump(doc, `Refund: ${rq.reason}`)
+        const { refundRequest: _r, ...rest } = doc.data as any
+        doc.data = { ...rest, sdStatus: 'Refunded', refund: { amount: rq.amount, date: rq.date, utr: rq.utr, reason: rq.reason } }
+        doc.markModified('data')
+        doc.trail.push(trail('Refund approved', `${rq.amount} paise · UTR ${rq.utr}`))
+        await doc.save(sess())
+        await audit({ entity: 'Finance:security-deposits', ref: doc.recordId, action: 'Security deposit refunded', detail: rq.reason, before: before.data, after: doc.toObject().data })
+        await h.emit(doc.toObject(), 'Approve', 'Refunded')
+        return doc.toObject()
+      })
+      res.json(out)
+    })
+    r.post('/:id/refund/reject', requireRight('Finance', 'Approve'), validate({ body: z.object({ reason: zText(300).min(3) }) }), async (req, res) => {
+      const out = await withTransaction(async () => {
+        const doc = await h.load(String(req.params.id))
+        const rq = doc.data.refundRequest
+        if (!rq) throw conflict('No refund is waiting for approval', 'INVALID_STATE')
+        if (rq.by === currentActor().userId) throw forbidden('Maker-checker: the person who requested a refund cannot decide on it.', 'MAKER_CHECKER')
+        const { refundRequest: _r, ...rest } = doc.data as any
+        doc.data = rest
+        doc.markModified('data')
+        doc.trail.push(trail('Refund request rejected', req.valid.body.reason))
+        await doc.save(sess())
+        await audit({ entity: 'Finance:security-deposits', ref: doc.recordId, action: 'Security deposit refund rejected', detail: req.valid.body.reason })
+        return doc.toObject()
+      })
+      res.json(out)
+    })
+    /** SD ledger per site (spec §3.4–3.6): required, received (approved), refunded, pending balance + KPIs. */
+    r.get('/ledger/summary', requireRight('Finance', 'View'), async (req, res) => {
+      res.json(await sdLedger(typeof req.query.frId === 'string' ? req.query.frId : undefined))
     })
     r.post('/:id/dispute', requireRight('Finance', 'Edit'), validate({ body: z.object({ reason: zText(300).min(3) }) }), async (req, res) => {
       const out = await withTransaction(async () => {
@@ -89,3 +151,36 @@ export const sd = financeModule({
     })
   },
 })
+
+/** Per-site SD ledger and the SD dashboard KPIs (amounts in paise). */
+export async function sdLedger(frId?: string) {
+  const rows = await financeModel<any>('security-deposits').find(frId ? { frId } : {}, { recordId: 1, status: 1, data: 1, siteId: 1, atmId: 1, frId: 1 }).lean()
+  const bySite = new Map<string, { siteId: string; atmId?: string; frId?: string; franchiseeName?: string; groupId?: string; required: number; received: number; refunded: number; waiting: number; entries: number }>()
+  for (const r of rows) {
+    const k = r.siteId ?? r.recordId
+    const e = bySite.get(k) ?? { siteId: k, atmId: r.atmId, frId: r.frId, franchiseeName: r.data.franchiseeName, groupId: r.data.groupId, required: 0, received: 0, refunded: 0, waiting: 0, entries: 0 }
+    e.entries++
+    e.required = Math.max(e.required, Number(r.data.requiredSd) || 0)
+    if (r.status === 'Approved') e.received += Number(r.data.amount) || 0
+    if (r.status === 'Approved' && r.data.sdStatus === 'Refunded') e.refunded += Number(r.data.refund?.amount) || 0
+    if (r.status === 'Submitted' || r.status === 'Verified') e.waiting += Number(r.data.amount) || 0
+    bySite.set(k, e)
+  }
+  const sites = [...bySite.values()].map((e) => ({ ...e, pending: Math.max(0, e.required - (e.received - e.refunded)) }))
+  const tot = (f: (e: (typeof sites)[number]) => number) => sites.reduce((a, e) => a + f(e), 0)
+  return {
+    kpis: {
+      required: tot((e) => e.required),
+      received: tot((e) => e.received),
+      refunded: tot((e) => e.refunded),
+      pending: tot((e) => e.pending),
+      waitingAmount: tot((e) => e.waiting),
+      pendingAtFinance: rows.filter((r) => r.status === 'Submitted').length,
+      pendingAtAdmin: rows.filter((r) => r.status === 'Verified').length,
+      fullyPaidSites: sites.filter((e) => e.required > 0 && e.pending === 0).length,
+      sitesWithBalance: sites.filter((e) => e.pending > 0).length,
+      refundsWaiting: rows.filter((r) => r.data.refundRequest).length,
+    },
+    sites: sites.sort((a, b) => b.pending - a.pending),
+  }
+}

@@ -2,8 +2,11 @@
 //   Full Funding → CBR Master (daily denomination CBR + CBR master records)
 //   Self Funding → Cash Loading Master records
 // The two sources never mix (§19.1). The EOD side is the CRM EOD cash acknowledgements written to the history
-// ledger (loaded amount per day) — a day mismatches when the acknowledged amount differs from the source. Only
-// reviews / corrections / accepted differences / sign-offs are persisted (eod_monthly); rows are derived on the fly.
+// ledger (loaded amount per day) — a day mismatches when the acknowledged amount differs from the source.
+// Source rows: APPROVED (locked) CBR / Cash Loading records only. Business day: machines close at 10:30 PM, so a record
+// or acknowledgement entered on its own date at or after 22:30 IST counts for the NEXT day and is flagged (afterCutoff).
+// Storage: reviews / corrections / sign-offs in eod_monthly (meta); the computed rows are stored as the Monthly EOD
+// master in eod_monthly_rows — refreshed on demand (every read / action) and by the daily job (refreshMonthlyMaster).
 // NOTE: the exact matching formula is pending Finance / Operations sign-off (§5.5 dev req. 5).
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
@@ -11,10 +14,10 @@ import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
 import { CashLoadingRecord } from '../cashloading/model.js'
 import { CbrDaily, CbrRecord, qtyPaise } from '../cbr/model.js'
-import { franchiseNameOf, todayIst } from '../cbr/shared.js'
+import { franchiseNameOf, isoAdd, todayIst } from '../cbr/shared.js'
 import { Site, type SiteDoc } from '../sites/model.js'
 import { emitWorkflow, getConfig } from '../workflow/service.js'
-import { EodHistory, MonthlyEod, type MonthlyMetaDoc, type MoneyKey } from './model.js'
+import { EodHistory, MonthlyEod, MonthlyEodRow, type MonthlyMetaDoc, type MoneyKey } from './model.js'
 import { eodFundingOf } from './service.js'
 
 export const FORMULA_PENDING_NOTE = 'Exact matching formula, closing logic and exception handling are pending Finance / Operations finalisation (spec §5.5).'
@@ -25,20 +28,54 @@ export type MonthlyStatus = 'Month open' | 'Matched' | 'Mismatch' | 'Under Revie
 const monthlyIdOf = (month: string, siteId: string) => `MEOD-${month}-${siteId}`
 const currentMonth = () => todayIst().slice(0, 7)
 
+/** 10:30 PM cut-off (§5.5): business close time in IST. */
+export const CUTOFF_HHMM = '22:30'
+/** Business date of an entry dated `date` and recorded at `at`: on its own date at / after 22:30 IST → next day. */
+export function businessDateOf(date: string, at?: Date | string | null): { date: string; afterCutoff: boolean } {
+  if (!at) return { date, afterCutoff: false }
+  const ist = new Date(new Date(at).getTime() + 330 * 60_000).toISOString()
+  if (ist.slice(0, 10) === date && ist.slice(11, 16) >= CUTOFF_HHMM) return { date: isoAdd(date, 1), afterCutoff: true }
+  return { date, afterCutoff: false }
+}
+/** Stored dates that can fall into `month` after the cut-off shift: the month plus the last day of the month before. */
+const monthWindow = (month: string) => ({ $gte: isoAdd(`${month}-01`, -1), $lte: `${month}-31` })
+
 async function sourceDays(site: Pick<SiteDoc, 'atmId'>, funding: 'Full Funding' | 'Self Funding', month: string) {
   const days = new Map<string, Money>()
-  const live = { atmId: site.atmId, date: { $regex: `^${month}-` }, status: { $nin: ['Draft', 'Rejected'] } }
+  const late = new Map<string, string[]>()
+  const flag = (date: string, ref: string) => late.set(date, [...(late.get(date) ?? []), ref])
+  // only approved (locked) master records feed the reconciliation (§5.5 / §16)
+  const live = { atmId: site.atmId, date: monthWindow(month), status: 'Approved' }
   let origin: string
   if (funding === 'Full Funding') {
     const daily = await CbrDaily.find({ atmId: site.atmId, date: { $regex: `^${month}-` } }).sort('date').lean()
     for (const d of daily) days.set(d.date, { opening: qtyPaise(d.groups.opening), loaded: qtyPaise(d.groups.replenishment), dispensed: qtyPaise(d.groups.dispensed), closing: qtyPaise(d.groups.closing) })
     const recs = await CbrRecord.find(live).lean()
-    for (const x of recs) days.set(x.date, { ...(days.get(x.date) ?? { opening: 0, closing: 0 }), loaded: x.amountPaise, dispensed: x.cashWithdrawalPaise } as Money)
-    origin = `CBR Master (${recs.length} record(s)) · daily CBR (${daily.length} day(s))`
+    const byDate = new Map<string, { loaded: number; dispensed: number }>()
+    let used = 0
+    for (const x of recs) {
+      const b = businessDateOf(x.date, x.trail?.submittedAt)
+      if (!b.date.startsWith(`${month}-`)) continue
+      used++
+      if (b.afterCutoff) flag(b.date, x.recordId)
+      const t = byDate.get(b.date) ?? { loaded: 0, dispensed: 0 }
+      byDate.set(b.date, { loaded: t.loaded + x.amountPaise, dispensed: t.dispensed + x.cashWithdrawalPaise })
+    }
+    // the approved CBR master record of a day replaces the daily-sheet loaded / dispensed figures of that day
+    for (const [date, t] of byDate) days.set(date, { ...(days.get(date) ?? { opening: 0, closing: 0 }), ...t } as Money)
+    origin = `CBR Master (${used} approved record(s)) · daily CBR (${daily.length} day(s))`
   } else {
     const recs = await CashLoadingRecord.find(live).sort('date').lean()
-    for (const x of recs) days.set(x.date, { opening: x.openingBalancePaise, loaded: x.amountPaise, dispensed: x.cashWithdrawalPaise, closing: 0 })
-    origin = `Cash Loading Master (${recs.length} record(s))`
+    let used = 0
+    for (const x of recs) {
+      const b = businessDateOf(x.date, x.trail?.submittedAt)
+      if (!b.date.startsWith(`${month}-`)) continue
+      used++
+      if (b.afterCutoff) flag(b.date, x.recordId)
+      const cur = days.get(b.date)
+      days.set(b.date, cur ? { ...cur, loaded: cur.loaded + x.amountPaise, dispensed: cur.dispensed + x.cashWithdrawalPaise } : { opening: x.openingBalancePaise, loaded: x.amountPaise, dispensed: x.cashWithdrawalPaise, closing: 0 })
+    }
+    origin = `Cash Loading Master (${used} approved record(s))`
   }
   const sorted = [...days.entries()].sort((a, b) => a[0].localeCompare(b[0]))
   let open = sorted[0]?.[1].opening ?? 0
@@ -47,7 +84,7 @@ async function sourceDays(site: Pick<SiteDoc, 'atmId'>, funding: 'Full Funding' 
     v.closing = open + v.loaded - v.dispensed
     open = v.closing
   }
-  return { origin, days: sorted.map(([date, v]) => ({ date, v })) }
+  return { origin, days: sorted.map(([date, v]) => ({ date, v })), late }
 }
 
 const sum = (xs: Money[]): Money => ({ opening: xs[0]?.opening ?? 0, loaded: xs.reduce((s, x) => s + x.loaded, 0), dispensed: xs.reduce((s, x) => s + x.dispensed, 0), closing: xs[xs.length - 1]?.closing ?? 0 })
@@ -59,10 +96,15 @@ export async function buildMonthly(site: Pick<SiteDoc, 'siteId' | 'atmId' | 'frI
   const meta = metaIn !== undefined ? metaIn : await MonthlyEod.findOne({ monthlyId }).lean()
   const m = meta ?? { corrections: [], accepted: [], reviews: [] }
   const src = await sourceDays(site, funding, month)
-  const acks = await EodHistory.find({ atmId: site.atmId, date: { $regex: `^${month}-` }, source: { $ne: 'NCR / Perto EOD mark' } }).lean()
+  const acks = await EodHistory.find({ atmId: site.atmId, date: monthWindow(month), source: { $ne: 'NCR / Perto EOD mark' } }).lean()
   const ackBy = new Map<string, number>()
-  for (const h of acks) ackBy.set(h.date, (ackBy.get(h.date) ?? 0) + (h.amountPaise ?? 0))
-  const dates = new Set([...src.days.map((d) => d.date), ...ackBy.keys()])
+  for (const h of acks) {
+    const b = businessDateOf(h.date, h.at)
+    if (!b.date.startsWith(`${month}-`)) continue
+    if (b.afterCutoff) src.late.set(b.date, [...(src.late.get(b.date) ?? []), h.refId])
+    ackBy.set(b.date, (ackBy.get(b.date) ?? 0) + (h.amountPaise ?? 0))
+  }
+  const dates = new Set([...src.days.map((d) => d.date), ...ackBy.keys(), ...src.late.keys()])
   const srcBy = new Map(src.days.map((d) => [d.date, d.v]))
   const days = [...dates].sort().map((date) => {
     const s = srcBy.get(date) ?? { opening: 0, loaded: 0, dispensed: 0, closing: 0 }
@@ -75,19 +117,49 @@ export async function buildMonthly(site: Pick<SiteDoc, 'siteId' | 'atmId' | 'frI
     const corrected = [...m.corrections].reverse().find((c) => c.date === date)
     const accepted = m.accepted.find((a) => a.date === date)
     const differs = eod.closing !== s.closing || eod.loaded !== s.loaded || eod.dispensed !== s.dispensed
-    return { date, source: s, eod, eodAcknowledged: ackBy.has(date), corrected, accepted, mismatch: differs && !accepted }
+    return { date, source: s, eod, eodAcknowledged: ackBy.has(date), corrected, accepted, mismatch: differs && !accepted, afterCutoff: src.late.get(date) ?? [] }
   })
   const mismatchDays = days.filter((d) => d.mismatch).length
+  const afterCutoff = days.reduce((n, d) => n + d.afterCutoff.length, 0)
   const status: MonthlyStatus = meta?.approvedBy ? 'Approved' : meta?.verifiedBy ? 'Verified' : month >= currentMonth() ? 'Month open'
     : mismatchDays ? (m.reviews.length ? 'Under Review' : 'Mismatch') : meta?.reconciledBy ? 'Reconciled' : m.corrections.length || m.accepted.length ? 'Corrected' : 'Matched'
   return {
     monthlyId, month, siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName: await franchiseNameOf(site.frId), funding,
     source: funding === 'Full Funding' ? 'CBR Master' : 'Cash Loading Master', sourceOrigin: src.origin, days,
-    totals: { source: sum(days.map((d) => d.source)), eod: sum(days.map((d) => d.eod)) }, mismatchDays, status, meta: m,
+    totals: { source: sum(days.map((d) => d.source)), eod: sum(days.map((d) => d.eod)) }, mismatchDays, afterCutoff, status, meta: m,
     notes: { formula: FORMULA_PENDING_NOTE, businessClose: BUSINESS_CLOSE_NOTE },
   }
 }
 export type MonthlyRow = NonNullable<Awaited<ReturnType<typeof buildMonthly>>>
+
+/** Store / refresh the Monthly EOD master row (eod_monthly_rows) for a computed month. */
+export async function saveMonthlyRow(row: MonthlyRow, by = currentActor().name) {
+  const doc = {
+    monthlyId: row.monthlyId, month: row.month, siteId: row.siteId, atmId: row.atmId, frId: row.frId, franchiseName: row.franchiseName, funding: row.funding, source: row.source, sourceOrigin: row.sourceOrigin,
+    days: row.days.map((d) => ({ date: d.date, source: d.source, eod: d.eod, eodAcknowledged: d.eodAcknowledged, mismatch: d.mismatch, afterCutoff: d.afterCutoff })),
+    totals: row.totals, mismatchDays: row.mismatchDays, afterCutoff: row.afterCutoff, status: row.status, generatedAt: new Date(), generatedBy: by,
+  }
+  await MonthlyEodRow.updateOne({ monthlyId: row.monthlyId }, { $set: doc }, { upsert: true })
+}
+
+/** Generate / refresh the stored Monthly EOD master for every CRM site on Full / Self Funding (job + on demand). */
+export async function refreshMonthlyMaster(month = currentMonth(), filter: { siteId?: string; frId?: string } = {}) {
+  const sites = await Site.find({ machineType: 'CRM', siteType: { $in: ['FFM', 'SF'] }, ...filter }, { siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1 }).lean()
+  let saved = 0
+  for (const site of sites) {
+    const row = await buildMonthly(site, month)
+    if (!row) continue
+    await saveMonthlyRow(row, 'System (Monthly EOD refresh)')
+    saved++
+  }
+  return { month, sites: sites.length, saved }
+}
+/** Daily job: refresh the running month and the previous month (late approvals / corrections land there). */
+export async function monthlyMasterJob() {
+  const cur = currentMonth()
+  const prev = isoAdd(`${cur}-01`, -1).slice(0, 7)
+  return [await refreshMonthlyMaster(prev), await refreshMonthlyMaster(cur)]
+}
 
 export async function listMonthly(q: { month: string; frId?: string; atmId?: string; page: number; limit: number }) {
   const f: Record<string, unknown> = { machineType: 'CRM', siteType: { $in: ['FFM', 'SF'] } }
@@ -99,7 +171,9 @@ export async function listMonthly(q: { month: string; frId?: string; atmId?: str
   const items = []
   for (const s of sites) {
     const row = await buildMonthly(s, q.month, byId.get(monthlyIdOf(q.month, s.siteId)) ?? null)
-    if (row) items.push({ ...row, days: undefined, dayCount: row.days.length })
+    if (!row) continue
+    await saveMonthlyRow(row) // on-demand refresh of the stored master
+    items.push({ ...row, days: undefined, dayCount: row.days.length })
   }
   return { month: q.month, items, page: q.page, limit: q.limit, total, pages: Math.max(1, Math.ceil(total / q.limit)) }
 }
@@ -109,6 +183,7 @@ export async function getMonthly(siteRef: string, month: string, franchiseId?: s
   if (!site) throw notFound('Site')
   const row = await buildMonthly(site, month)
   if (!row) throw badRequest('Monthly EOD applies to CRM machines on Full Funding / Self Funding sites only', undefined, 'MONTHLY_NOT_APPLICABLE')
+  await saveMonthlyRow(row)
   return row
 }
 

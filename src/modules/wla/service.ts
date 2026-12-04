@@ -6,6 +6,8 @@ import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { ocrForFile } from '../opsintel/ocr.js'
+import { inspectStoredFile, mimeLabels } from '../opsintel/fileChecks.js'
+import type { FileMime } from '../files/model.js'
 import { assertOwnSite, attachFile, franchiseName, hist, isFranchisee, maskTail, resolveSite } from '../opsintel/shared.js'
 import { REVIEW_KEYS, WLA_WITHDRAWABLE, WlaStatement, type WlaCheck, type WlaReview } from './model.js'
 
@@ -14,6 +16,9 @@ export const periodRange = (p: string) => {
   const last = new Date(Date.UTC(y!, m!, 0)).getUTCDate()
   return { from: `${p}-01`, to: `${p}-${String(last).padStart(2, '0')}` }
 }
+
+/** Bank statement formats accepted for a WLA statement (scans or the bank's export). */
+export const WLA_FILE_TYPES: FileMime[] = ['application/pdf', 'image/jpeg', 'image/png', 'text/csv', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']
 
 export type WlaUploadInput = { site: string; period: string; fileId: string; passwordProtected: boolean; readable: boolean; remarks?: string; replacingId?: string }
 
@@ -39,15 +44,19 @@ export async function uploadWla(input: WlaUploadInput, req: Request) {
     if (ocr.fields.period && ocr.fields.period !== input.period) mismatches.push(`OCR read period ${ocr.fields.period}, uploader confirmed ${input.period}`)
     if (ocr.fields.accountLast4 && acct?.accountNo && !acct.accountNo.endsWith(ocr.fields.accountLast4)) mismatches.push(`OCR read account …${ocr.fields.accountLast4}, mapped WLA account is ${maskTail(acct.accountNo)}`)
     const now = new Date()
+    // real checks on the stored file: sniffed type against the allowed list + the bytes read back
+    const file0 = await inspectStoredFile(input.fileId, WLA_FILE_TYPES)
     const checks: WlaCheck[] = [
-      { key: 'fileType', label: 'File type PDF / JPG / PNG', ok: true },
+      { key: 'fileType', label: `File type ${mimeLabels(WLA_FILE_TYPES)}`, ok: file0.typeOk, note: file0.typeNote },
+      { key: 'fileReadable', label: 'File can be read back and matches its type', ok: file0.readable, note: file0.readNote },
       { key: 'readable', label: 'Uploader confirms the file opens and is readable', ok: input.readable },
+      { key: 'password', label: 'Password protection declared correctly', ok: !file0.encrypted || input.passwordProtected, note: file0.encrypted && !input.passwordProtected ? 'The PDF is encrypted but was not declared password protected' : undefined },
       { key: 'period', label: 'Statement period is a completed month', ok: periodRange(input.period).to < now.toISOString().slice(0, 10), note: periodRange(input.period).to >= now.toISOString().slice(0, 10) ? 'Month not yet complete' : undefined },
       { key: 'account', label: 'Site has an approved WLA account mapping', ok: acct?.approval === 'Approved', note: acct ? `${acct.type} · ${maskTail(acct.accountNo)} (${acct.approval})` : 'No account mapped' },
       { key: 'duplicate', label: 'No other pending / accepted statement for this site & month', ok: !dup, note: dup ? `${dup.wlaId} (${dup.status})` : undefined },
       { key: 'ocr', label: 'OCR suggestion matches the confirmed values', ok: !mismatches.length, note: mismatches.join('; ') || undefined },
     ]
-    const blocking = checks.filter((c) => !c.ok && ['readable', 'period', 'account', 'duplicate'].includes(c.key))
+    const blocking = checks.filter((c) => !c.ok && ['fileType', 'fileReadable', 'readable', 'period', 'account', 'duplicate'].includes(c.key))
     if (blocking.length) throw badRequest(`Upload blocked: ${blocking.map((c) => `${c.label}${c.note ? ` (${c.note})` : ''}`).join('; ')}`, { checks }, 'WLA_CHECKS_FAILED')
     const wlaId = await nextId('WLA', 6)
     const file = await attachFile(input.fileId, { entity: 'WlaStatement', ref: wlaId, frId: site.frId }, req)

@@ -25,6 +25,12 @@ export type EmailTemplateDoc = {
   escalationLevel: number
   timing: (typeof TEMPLATE_TIMING)[number]
   reminderEveryHours: number
+  /** Extra To recipients: e-mail addresses or employee ids (EMP-…). */
+  toList?: string[]
+  /** Hierarchy-based CC: Assigned Employee / Hierarchy L1–L3 / Approver / Franchise resolved per record. */
+  ccRoles?: string[]
+  /** Also send the alert as a mobile push to the recipients' devices (default on). */
+  push?: boolean
   version: number
   status: 'Active' | 'Inactive'
   history: TemplateVersion[]
@@ -44,6 +50,9 @@ const TemplateSchema = new Schema<EmailTemplateDoc>(
     escalationLevel: { type: Number, min: 0, max: 5, default: 1 },
     timing: { type: String, enum: TEMPLATE_TIMING, default: 'Immediate' },
     reminderEveryHours: { type: Number, default: 24 },
+    toList: { type: [String], default: [] },
+    ccRoles: { type: [String], default: [] },
+    push: { type: Boolean, default: true },
     version: { type: Number, default: 1 },
     status: { type: String, enum: ['Active', 'Inactive'], default: 'Active' },
     history: [{ _id: false, version: Number, at: Date, by: String, subject: String, body: String, to: String, cc: [String], bcc: [String], note: String }],

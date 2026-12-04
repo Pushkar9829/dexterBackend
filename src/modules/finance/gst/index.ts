@@ -5,7 +5,10 @@ import { sess } from '../../../db/transaction.js'
 import { AppError, badRequest } from '../../../lib/errors.js'
 import { GSTIN_RE, gsp } from '../../../providers/gsp.js'
 import { pctOf, requireFranchise, zDate, zPaise } from '../../payout/common.js'
-import { financeModel, financeModule } from '../engine.js'
+import { nextSeq } from '../../../db/counter.js'
+import { financeModel, financeModule, type FinRecord } from '../engine.js'
+import { queueDispatch } from './dispatch.js'
+import { statusFor } from './payments.js'
 import { getCompanySettings } from '../../settings/service.js'
 import { DEXTER_GSTIN, requireFiles, zFy, zMobile, zPan, zText, zUtr } from '../shared.js'
 
@@ -34,6 +37,10 @@ const mappingBody = z.object({
   certificateFileId: z.string().optional(),
   lastAuditedDate: zDate.optional(),
   remarks: zText(500).optional(),
+  /** GST rate the monthly run applies to this franchise's invoices (Finance / Tax approved; not hard-coded). */
+  gstRatePct: z.union([z.literal(0), z.literal(5), z.literal(12), z.literal(18), z.literal(28)]).default(18),
+  /** Why a new mapping version replaces the previous one (GST registration change). */
+  changeReason: zText(300).optional(),
 })
 export const gstMappings = financeModule({
   key: 'gst-mappings',
@@ -82,7 +89,8 @@ const invoiceBody = z.object({
   stateCode: z.string().regex(/^\d{2}$/).optional(),
   panNumber: zPan.optional(),
   address: zText(300).optional(),
-  invoiceNumber: z.string().trim().min(1).max(16).regex(/^[A-Za-z0-9/-]+$/, 'Invoice no: letters, digits, / and - (max 16, GST rule)'),
+  /** Franchise billing serial printed on the bill (the GST invoice number). Defaults to the system billing serial. */
+  invoiceNumber: z.string().trim().min(1).max(16).regex(/^[A-Za-z0-9/-]+$/, 'Invoice no: letters, digits, / and - (max 16, GST rule)').optional(),
   invoiceDate: zDate,
   basicAmount: zPaise,
   gstRatePct: z.union([z.literal(0), z.literal(5), z.literal(12), z.literal(18), z.literal(28)]).default(18),
@@ -97,10 +105,13 @@ const invoiceBody = z.object({
   paymentDate: zDate.optional(),
   utrNumber: zUtr.optional(),
   invoiceStatus: z.enum(INVOICE_STATUSES).default('Pending at Team'),
-  paymentStatus: z.enum(['Pending', 'Paid']).default('Pending'),
+  /** Derived from the payments (Unpaid / Partially paid / Paid); 'Pending' is the old name of Unpaid. */
+  paymentStatus: z.enum(['Pending', 'Unpaid', 'Partially paid', 'Paid']).default('Unpaid'),
   remark: zText(500).default(''),
   invoiceFileId: z.string().optional(),
   // server-computed
+  /** System default billing serial, unique per financial year (DX/<FY>/<seq>). */
+  billingSerial: z.string().optional(),
   cgst: zPaise.optional(),
   sgst: zPaise.optional(),
   igst: zPaise.optional(),
@@ -124,24 +135,31 @@ export function gstMaths(d: Pick<Invoice, 'basicAmount' | 'gstRatePct' | 'interS
 export const gstInvoices = financeModule({
   key: 'gst-invoices',
   label: 'GST invoice',
+  twoStage: true,
+  periodField: 'invoiceDate',
   prefix: 'GST',
   site: 'required',
   body: invoiceBody,
-  computed: ['cgst', 'sgst', 'igst', 'invoiceAmount', 'totalDeductions', 'netAmount'],
+  computed: ['billingSerial', 'cgst', 'sgst', 'igst', 'invoiceAmount', 'totalDeductions', 'netAmount'],
   overridable: ['cgst', 'sgst', 'igst', 'invoiceAmount', 'totalDeductions', 'netAmount'],
-  searchFields: ['invoiceNumber', 'franchiseeName', 'gstNumber', 'sapCode'],
+  searchFields: ['invoiceNumber', 'billingSerial', 'franchiseeName', 'gstNumber', 'sapCode', 'panNumber'],
   filterFields: ['fYear', 'month', 'invoiceStatus', 'paymentStatus'],
-  unique: [{ fields: ['gstNumber', 'fYear', 'invoiceNumber'], message: 'This invoice number is already recorded for this GSTIN and financial year' }],
+  unique: [{ fields: ['gstNumber', 'fYear', 'invoiceNumber'], message: 'This invoice number is already recorded for this GSTIN and financial year' }, { fields: ['fYear', 'billingSerial'], message: 'This billing serial is already used in this financial year' }],
   hooks: {
-    async prepare(d, { site }) {
+    async prepare(d, { site, existing }) {
+      // reconciliation is derived from the payments (gst/payments.ts) — it cannot be chosen by hand
+      if (d.invoiceStatus === 'Reconciled' && existing?.data.invoiceStatus !== 'Reconciled') throw badRequest('Reconciled is set automatically when the invoice is fully paid', undefined, 'RECONCILED_IS_DERIVED')
+      const billingSerial = existing?.data.billingSerial ?? (await nextBillingSerial(d.fYear))
       const fr = site ? await requireFranchise(site.frId) : null
       const m = site ? await gstMappingFor(site.frId, d.invoiceDate) : null
       const md = m?.data
       if (d.gstNumber && md?.gstin && d.gstNumber !== md.gstin) throw badRequest(`GSTIN ${d.gstNumber} differs from the franchise's approved GST mapping (${md.gstin})`, undefined, 'GSTIN_MISMATCH')
-      if (d.paidAmount > 0 && d.paymentStatus === 'Paid' && !d.utrNumber) throw badRequest('UTR number is required for a paid invoice', undefined, 'UTR_REQUIRED')
+      if (d.paidAmount > 0 && d.paymentStatus === 'Paid' && existing?.data.paymentStatus !== 'Paid' && !d.utrNumber) throw badRequest('UTR number is required for a paid invoice', undefined, 'UTR_REQUIRED')
       await requireFiles([d.invoiceFileId])
       const filled = {
         ...d,
+        billingSerial,
+        invoiceNumber: d.invoiceNumber ?? billingSerial,
         franchiseeName: fr?.name ?? d.franchiseeName,
         locationName: d.locationName ?? site?.location,
         gstNumber: d.gstNumber ?? md?.gstin,
@@ -150,26 +168,42 @@ export const gstInvoices = financeModule({
         panNumber: md?.panNumber ?? d.panNumber,
         address: d.address ?? md?.registeredAddress,
       }
-      return { ...filled, ...gstMaths(filled) }
+      const maths = gstMaths(filled)
+      return { ...filled, ...maths, paymentStatus: statusFor(filled.paidAmount, maths.netAmount) }
     },
     // runs on the effective values: an overridden net payable is the one the paid amount is checked against
     check(d) {
       const net = d.netAmount ?? 0
       if (d.paidAmount > net) throw badRequest(`Paid amount exceeds the net payable (${net} paise)`, undefined, 'OVERPAID')
     },
+    approvedData: (d) => ({ ...d, invoiceStatus: d.invoiceStatus === 'Reconciled' ? ('Reconciled' as const) : ('Approved' as const) }),
     async onApprove(rec) {
-      const d = rec.data
-      if (!d.gstNumber) return { irnStatus: 'Not applicable (unregistered supplier)' }
-      const r = await gsp().generateIrn({ supplierGstin: d.gstNumber, buyerGstin: (await getCompanySettings()).gstin || DEXTER_GSTIN, invoiceNo: d.invoiceNumber, invoiceDate: d.invoiceDate, taxablePaise: d.basicAmount, cgstPaise: d.cgst ?? 0, sgstPaise: d.sgst ?? 0, igstPaise: d.igst ?? 0, totalPaise: d.invoiceAmount ?? 0 })
-      if (!r.ok) throw new AppError(422, 'GSP_ERROR', `E-invoice (IRN) generation failed: ${r.error}`, { code: r.code })
-      return { irnStatus: 'Generated', irn: r.irn, ackNo: r.ackNo, ackDate: r.ackDate, signedQr: r.signedQr, gsp: gsp().name }
+      const irn = await irnOnApprove(rec)
+      // automatic e-mail of the approved invoice (one automatic dispatch per version; sent after commit)
+      const mail = await queueDispatch({ ...rec, ext: { ...(rec.ext ?? {}), ...irn } }, { trigger: 'Auto' })
+      return { ...irn, ...mail }
     },
     async onCorrect(rec) {
       if (rec.ext?.irn && rec.ext.irnStatus === 'Generated') {
         const r = await gsp().cancelIrn(rec.ext.irn, 'Data entry correction')
         if (!r.ok) throw new AppError(422, 'GSP_ERROR', `IRN cancellation failed: ${r.error}`)
-        return { irnStatus: 'Cancelled', cancelledIrn: rec.ext.irn, irn: undefined }
+        return { irnStatus: 'Cancelled', cancelledIrn: rec.ext.irn, irn: undefined, emailStatus: 'Not sent' }
       }
+      return { emailStatus: 'Not sent' }
     },
   },
 })
+
+/** Next system billing serial of a financial year: DX/2627/00001 (≤ 16 characters, GST rule). Unique per FY. */
+export async function nextBillingSerial(fYear: string) {
+  const fy = fYear.length === 7 ? `${fYear.slice(2, 4)}${fYear.slice(5)}` : fYear.replace('-', '')
+  return `DX/${fy}/${String(await nextSeq(`GST-BILLING-${fy}`)).padStart(5, '0')}`
+}
+
+async function irnOnApprove(rec: FinRecord<Invoice>) {
+  const d = rec.data
+  if (!d.gstNumber) return { irnStatus: 'Not applicable (unregistered supplier)' }
+  const r = await gsp().generateIrn({ supplierGstin: d.gstNumber, buyerGstin: (await getCompanySettings()).gstin || DEXTER_GSTIN, invoiceNo: d.invoiceNumber ?? d.billingSerial ?? '', invoiceDate: d.invoiceDate, taxablePaise: d.basicAmount, cgstPaise: d.cgst ?? 0, sgstPaise: d.sgst ?? 0, igstPaise: d.igst ?? 0, totalPaise: d.invoiceAmount ?? 0 })
+  if (!r.ok) throw new AppError(422, 'GSP_ERROR', `E-invoice (IRN) generation failed: ${r.error}`, { code: r.code })
+  return { irnStatus: 'Generated', irn: r.irn, ackNo: r.ackNo, ackDate: r.ackDate, signedQr: r.signedQr, gsp: gsp().name }
+}

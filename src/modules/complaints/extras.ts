@@ -11,11 +11,12 @@ import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
-import { requireRight } from '../../middleware/rbac.js'
+import { complaintGuard } from './access.js'
 import { providers } from '../../providers/index.js'
 import { audit } from '../audit/service.js'
 import { hist, isFranchisee } from '../opsintel/shared.js'
-import { Complaint, ESCALATION_MATRIX, type Department } from './model.js'
+import { Complaint } from './model.js'
+import { escalationTarget } from './escalation.js'
 
 // ── model ──
 export type EmailLogEntry = { emailId: string; to: string[]; cc: string[]; subject: string; body: string; at: Date; by: string; byName: string; status: 'Sent' | 'Not sent'; provider: string; message: string; importKey?: string }
@@ -66,8 +67,9 @@ export async function noteLastAction(complaintId: string, text: string) {
 
 // ── routes ──
 export const complaintExtrasRouter = Router()
-const VIEW = requireRight('Complaints', 'View')
-const EDIT = requireRight('Complaints', 'Edit')
+// §17 matrix (./access.ts) — same rules as the complaint routes
+const VIEW = complaintGuard('view')
+const EDIT = complaintGuard('work')
 const HIDE = { _id: 0 } as const
 
 /** Staff only; same visibility as GET /complaints/:id for Engineers. */
@@ -220,7 +222,8 @@ complaintExtrasRouter.post('/:id/escalate', EDIT, validate({ body: z.object({ re
     if (c.status !== 'Open') throw conflict(`Complaint is ${c.status}`, 'NOT_OPEN')
     if (c.escalationLevel >= 3) throw conflict('The complaint is already at the highest level (L3)', 'MAX_LEVEL')
     const level = c.escalationLevel + 1
-    const to = ESCALATION_MATRIX[c.department as Department]?.[level - 1] ?? `L${level}`
+    const target = await escalationTarget(c, level)
+    const to = target.to
     const note = `Manual · ${req.valid.body.reason}`
     c.escalationLevel = level
     c.escalations.push({ level, at: new Date(), note, to })

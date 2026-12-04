@@ -4,15 +4,21 @@ import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { DAY } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
+import { Employee, type EmployeeDoc } from '../employees/model.js'
 import { Franchise } from '../franchises/model.js'
+import type { ProjectFunctionalRole } from '../rbac/defaults.js'
 import { COMPLETION_STEPS, Site, type SiteDoc, type StepState } from '../sites/model.js'
 import { User } from '../users/model.js'
-import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
+import { Task } from '../workflow/model.js'
+import { activeEmployee, assertNotOwnRecord, emitWorkflow, getConfig } from '../workflow/service.js'
 import { bizId, isoDay, notifyRecipients, resolveSite } from './common.js'
 import {
   BizProject, DEFAULT_CHECKLISTS, DOC_FIELDS, InstallChecklistConfig, ProjectEvent, SiteInstallation, STAGES,
   type ActorRole, type ChecklistEntry, type ChecklistItem, type EntryStage, type InstallDoc, type InstallPhoto, type Lifecycle, type PhotoStage, type ProjectDoc, type StageKey,
 } from './model.js'
+import { checkPhoto, photoFacts, photoSummary } from './photoChecks.js'
+import { inScope, scopeOfActor } from './roles.js'
+import { completionStepsFor, getProjectSettings, mandatoryStagesFor, type InstallStageKey, type ProjectSettings } from './settings.js'
 
 export const CRM_ROLES: Role[] = ['Super Admin', 'Admin', 'Project Head', 'Project Team', 'Operations Team']
 export const ADMIN_ROLES: Role[] = ['Super Admin', 'Admin']
@@ -36,10 +42,56 @@ async function ensureProject(siteId: string) {
   return p!
 }
 
+// ── Executives are employees (§4.4 ownership, §5.2 assignment) ──
+/**
+ * Resolve an executive reference (employee id, or the exact name of an active employee for older clients) to the
+ * active employee (following replacement on exit). When `role` is given the employee must hold that functional role.
+ */
+export async function resolveExecutive(ref: string, role?: ProjectFunctionalRole): Promise<Pick<EmployeeDoc, 'employeeId' | 'name' | 'email' | 'mobile' | 'userId'>> {
+  const key = String(ref ?? '').trim()
+  if (!key) throw badRequest('Select an employee', undefined, 'EXECUTIVE_REQUIRED')
+  let e = await activeEmployee(key)
+  if (!e) {
+    const rx = new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
+    const byName = await Employee.find({ name: rx, status: 'Active' }, null, sess()).lean()
+    if (byName.length === 1) e = byName[0]
+  }
+  if (!e) throw badRequest(`${role ?? 'Executive'} "${key}" is not an active employee`, { ref: key }, 'EXECUTIVE_NOT_FOUND')
+  if (role) {
+    const roles = (await getProjectSettings()).functionalRoles[e.employeeId] ?? []
+    if (!roles.includes(role)) throw badRequest(`${e.name} (${e.employeeId}) does not have the ${role} role`, { employeeId: e.employeeId, role }, 'FUNCTIONAL_ROLE_MISSING')
+  }
+  return { employeeId: e.employeeId, name: e.name, email: e.email, mobile: e.mobile, userId: e.userId }
+}
+
+/** Site lookup for a new installation: Site Master basics, LOI, backend franchise contact and the running record (if any). */
+export async function siteInfo(ref: string) {
+  const site = await resolveSite(ref)
+  const [p, running, frc] = await Promise.all([
+    BizProject.findOne({ siteId: site.siteId }, { loiNumber: 1, siteName: 1, executive: 1, executiveId: 1 }).lean(),
+    SiteInstallation.findOne({ siteId: site.siteId, status: { $ne: 'Approved' } }, { installId: 1, status: 1, executive: 1, crmExecutive: 1 }).lean(),
+    franchiseContacts([site.frId]),
+  ])
+  return {
+    siteId: site.siteId, atmId: site.atmId, frId: site.frId, model: site.siteType, location: site.location, city: (site as SiteDoc & { city?: string }).city ?? '', district: site.district, state: site.state, pin: site.pin, address: site.address,
+    loiNumber: p?.loiNumber ?? '', siteName: p?.siteName ?? site.location, executive: p?.executive ?? '', executiveId: p?.executiveId ?? '',
+    franchise: frc.get(site.frId) ?? null, running: running ?? null,
+  }
+}
+
+/** Employees holding a functional role (dropdowns). */
+export async function executivesFor(role?: ProjectFunctionalRole) {
+  const s = await getProjectSettings()
+  const ids = Object.entries(s.functionalRoles).filter(([, rs]) => !role || rs.includes(role)).map(([id]) => id)
+  const emps = await Employee.find({ employeeId: { $in: ids }, status: 'Active' }, { _id: 0, employeeId: 1, name: 1, designation: 1, department: 1, email: 1, mobile: 1 }).sort('name').lean()
+  return emps.map((e) => ({ ...e, roles: s.functionalRoles[e.employeeId] ?? [] }))
+}
+
 const NON_AGREEMENT_LEGAL = ['LOI', 'Affidavit', 'KYC', 'PVC'] as const
-export const completionOf = (s: Pick<SiteDoc, 'steps'>) => {
-  const done = COMPLETION_STEPS.filter((c) => s.steps?.[c.key]?.status === 'Completed').length
-  return { done, total: COMPLETION_STEPS.length, pct: Math.round((done / COMPLETION_STEPS.length) * 100), complete: done === COMPLETION_STEPS.length }
+/** Completion against the configured mandatory dependencies (default: the 11 Site Master steps). */
+export const completionOf = (s: Pick<SiteDoc, 'steps'>, keys: string[] = COMPLETION_STEPS.map((c) => c.key)) => {
+  const done = keys.filter((k) => s.steps?.[k]?.status === 'Completed').length
+  return { done, total: keys.length, pct: keys.length ? Math.round((done / keys.length) * 100) : 100, complete: done === keys.length }
 }
 
 export function pendingOf(site: SiteDoc, install?: InstallDoc, cfg?: Pick<typeof DEFAULT_CHECKLISTS, 'readiness' | 'equipment'>) {
@@ -48,34 +100,62 @@ export function pendingOf(site: SiteDoc, install?: InstallDoc, cfg?: Pick<typeof
   if (site.legal?.Agreement?.final !== 'Complete') out.push('Agreement – Incomplete')
   const instPending = install ? install.status !== 'Approved' : site.steps?.siteSetup?.status !== 'Completed' || site.steps?.assetsDelivery?.status !== 'Completed'
   if (instPending) out.push('Site Installation – Incomplete')
-  const docC = install && cfg ? stageCounts(install, 'documentation', cfg) : undefined
+  const docC = install && cfg ? stageCounts(withLiveEntries(install, site), 'documentation', cfg) : undefined
   if (site.steps?.tis?.status !== 'Completed' || site.steps?.final?.status !== 'Completed' || (install && install.status !== 'Approved' && docC && docC.done < docC.total)) out.push('Documentation – Incomplete')
   if (site.steps?.accountMapping?.status !== 'Completed' || site.steps?.sdMapping?.status !== 'Completed' || site.account?.approval !== 'Approved') out.push('Account Setup – Incomplete')
   return out
 }
 
-export function lifecycleOf(p: Pick<ProjectDoc, 'closure' | 'startDate' | 'targetDate'>, site: SiteDoc, install?: InstallDoc, now = Date.now()): Lifecycle {
+/** Past the target date and not finished (shown separately from the lifecycle). */
+export const isOverdue = (p: Pick<ProjectDoc, 'targetDate'>, now = Date.now()) => !!p.targetDate && new Date(p.targetDate).getTime() < now
+/** Something is blocked: step on hold, legal rejected, installation rejected / returned. */
+export const isBlocked = (site: SiteDoc, install?: InstallDoc) =>
+  Object.values(site.steps ?? {}).some((s) => s.status === 'On Hold') ||
+  Object.values(site.legal ?? {}).some((l) => l.verification === 'Rejected' || l.verification === 'Re-upload Required') ||
+  install?.status === 'Rejected by Admin' ||
+  install?.status === 'Correction Requested'
+
+/**
+ * Lifecycle (§4.5): Pipeline = execution not started; Incomplete = started and one or more mandatory activities or
+ * module approvals pending; Active = started, nothing mandatory pending yet not every completion dependency done;
+ * Completed = all configured mandatory dependencies done (+ approved installation). Overdue is a separate flag.
+ */
+export function lifecycleOf(p: Pick<ProjectDoc, 'closure' | 'startDate' | 'targetDate'>, site: SiteDoc, install?: InstallDoc, opts: { steps?: string[]; cfg?: Pick<typeof DEFAULT_CHECKLISTS, 'readiness' | 'equipment'> } = {}): Lifecycle {
   if (p.closure?.status === 'Archived') return 'Archived'
   if (p.closure?.status === 'Closed') return 'Closed'
-  if (completionOf(site).complete && (!install || install.status === 'Approved')) return 'Completed'
+  if (completionOf(site, opts.steps).complete && (!install || install.status === 'Approved')) return 'Completed'
   if (!p.startDate && !install) return 'Pipeline'
-  const overdue = new Date(p.targetDate).getTime() < now
-  const blocked =
-    Object.values(site.steps ?? {}).some((s) => s.status === 'On Hold') ||
-    Object.values(site.legal ?? {}).some((l) => l.verification === 'Rejected' || l.verification === 'Re-upload Required') ||
-    install?.status === 'Rejected by Admin' ||
-    install?.status === 'Correction Requested'
-  return overdue || blocked ? 'Incomplete' : 'Active'
+  return pendingOf(site, install, opts.cfg).length ? 'Incomplete' : 'Active'
+}
+
+/** Franchise hierarchy + contact from the backend franchise record (not seeded browser data). */
+export async function franchiseContacts(frIds: string[]) {
+  const frs = await Franchise.find({ frId: { $in: frIds } }, { frId: 1, name: 1, contactMobile: 1, contactEmail: 1, parent: 1, tier: 1 }).lean()
+  const parentIds = [...new Set(frs.map((f) => f.parent?.id).filter(Boolean))] as string[]
+  const parents = new Map((await Franchise.find({ frId: { $in: parentIds } }, { frId: 1, name: 1, parent: 1, tier: 1 }).lean()).map((f) => [f.frId, f]))
+  const gp = new Map((await Franchise.find({ frId: { $in: [...parents.values()].map((p) => p.parent?.id).filter(Boolean) as string[] } }, { frId: 1, name: 1, tier: 1 }).lean()).map((f) => [f.frId, f]))
+  const users = await User.find({ franchiseId: { $in: frIds }, role: 'Franchisee', status: 'Active' }, { franchiseId: 1, email: 1, mobile: 1 }).lean()
+  return new Map(
+    frs.map((f) => {
+      const par = f.parent?.id ? parents.get(f.parent.id) : undefined
+      const grand = par?.parent?.id ? gp.get(par.parent.id) : undefined
+      const u = users.find((x) => x.franchiseId === f.frId)
+      const mf = par?.tier === 'Master' ? par : undefined
+      const smf = par?.tier === 'Super Master' ? par : grand?.tier === 'Super Master' ? grand : undefined
+      return [f.frId, { frId: f.frId, name: f.name, contactMobile: f.contactMobile || u?.mobile || '', contactEmail: f.contactEmail || u?.email || '', mf: mf ? { frId: mf.frId, name: mf.name } : null, smf: smf ? { frId: smf.frId, name: smf.name } : null, parent: f.parent ?? null }]
+    }),
+  )
 }
 
 /** Site Master register rows (§4.5): site + project overlay + latest installation, lifecycle and pending categories. */
-export async function projectRows(filter: { frId?: string; state?: string; siteId?: string } = {}) {
+export async function projectRows(filter: { frId?: string; state?: string; siteId?: string } = {}, opts: { scoped?: boolean } = {}) {
   const siteFilter = Object.fromEntries(Object.entries(filter).filter(([, v]) => v))
-  const [sites, projects, installs, cfg] = await Promise.all([
+  const [sites, projects, installs, cfg, settings] = await Promise.all([
     Site.find(siteFilter).lean<SiteDoc[]>(),
     BizProject.find(filter.siteId ? { siteId: filter.siteId } : {}).lean(),
     SiteInstallation.find(filter.siteId ? { siteId: filter.siteId } : {}).sort('startedAt').lean<InstallDoc[]>(),
     getChecklists(),
+    getProjectSettings(),
   ])
   const pMap = new Map(projects.map((p) => [p.siteId, p]))
   const iMap = new Map<string, InstallDoc>()
@@ -85,31 +165,39 @@ export async function projectRows(filter: { frId?: string; state?: string; siteI
   }
   const frs = new Map((await Franchise.find({ frId: { $in: [...new Set(sites.map((s) => s.frId))] } }, { frId: 1, name: 1 }).lean()).map((f) => [f.frId, f.name]))
   const now = Date.now()
-  return sites.map((site) => {
+  const scope = opts.scoped ? await scopeOfActor() : null
+  const rows = sites.map((site) => {
     const p = pMap.get(site.siteId) ?? { ...defaultProject(site), createdAt: site.createdAt, updatedAt: site.updatedAt }
     const install = iMap.get(site.siteId)
-    const lifecycle = lifecycleOf(p, site, install, now)
+    const steps = completionStepsFor(settings, site.siteType)
+    const lifecycle = lifecycleOf(p, site, install, { steps, cfg })
+    const finished = ['Completed', 'Closed', 'Archived'].includes(lifecycle)
     return {
-      projectId: p.projectId, siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchise: frs.get(site.frId) ?? site.frId, location: `${site.district}, ${site.state}`, model: site.siteType,
-      loiNumber: p.loiNumber, siteName: p.siteName, siteCategory: p.siteCategory, siteOwner: p.siteOwner, executive: p.executive, startDate: p.startDate, targetDate: p.targetDate, closure: p.closure,
-      lifecycle, pending: ['Completed', 'Closed', 'Archived'].includes(lifecycle) ? [] : pendingOf(site, install, cfg), completionPct: completionOf(site).pct,
-      installation: install ? { installId: install.installId, status: install.status, approval: install.approval } : null,
+      projectId: p.projectId, siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchise: frs.get(site.frId) ?? site.frId, location: `${(site as SiteDoc & { city?: string }).city ? `${(site as SiteDoc & { city?: string }).city}, ` : ''}${site.district}, ${site.state}`, city: (site as SiteDoc & { city?: string }).city ?? '', model: site.siteType,
+      loiNumber: p.loiNumber, siteName: p.siteName, siteCategory: p.siteCategory, siteOwner: p.siteOwner, executive: p.executive, executiveId: p.executiveId, startDate: p.startDate, targetDate: p.targetDate, closure: p.closure,
+      lifecycle, pending: finished ? [] : pendingOf(site, install, cfg), completionPct: completionOf(site, steps).pct,
+      overdue: !finished && lifecycle !== 'Pipeline' && isOverdue(p, now), blocked: !finished && isBlocked(site, install),
+      installation: install ? { installId: install.installId, status: install.status, approval: install.approval, executive: install.executive, executiveId: install.executiveId, crmExecutive: install.crmExecutive, crmExecutiveId: install.crmExecutiveId } : null,
       createdAt: p.createdAt ?? site.createdAt, createdBy: p.createdBy ?? site.createdBy ?? 'Master Data',
     }
   })
+  return scope ? rows.filter((r) => inScope({ executiveId: r.executiveId, executive: r.executive }, scope) || (r.installation && inScope(r.installation, scope))) : rows
+}
+
+/** Controlled uniqueness of the Site/LOI Number (§10 duplicate prevention), case-insensitive. Returns the trimmed value. */
+export async function assertLoiFree(loiNumber: string, exceptSiteId?: string) {
+  const loi = loiNumber.trim()
+  if (!loi) throw badRequest('LOI Number is required', undefined, 'LOI_REQUIRED')
+  const rx = new RegExp(`^${loi.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
+  if (await BizProject.exists({ ...(exceptSiteId ? { siteId: { $ne: exceptSiteId } } : {}), loiNumber: rx }).session(sess().session ?? null)) throw conflict(`LOI Number ${loi} is already used by another site`, 'LOI_TAKEN')
+  return loi
 }
 
 type EditableFields = Partial<Pick<ProjectDoc, 'loiNumber' | 'siteName' | 'siteCategory' | 'startDate' | 'targetDate'>>
 export async function saveProject(siteId: string, next: EditableFields) {
   return withTransaction(async () => {
     const p = await ensureProject(siteId)
-    if (next.loiNumber !== undefined) {
-      const loi = next.loiNumber.trim()
-      if (!loi) throw badRequest('LOI Number is required', undefined, 'LOI_REQUIRED')
-      const rx = new RegExp(`^${loi.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
-      if (await BizProject.exists({ siteId: { $ne: siteId }, loiNumber: rx }).session(sess().session ?? null)) throw conflict(`LOI Number ${loi} is already used by another site`, 'LOI_TAKEN')
-      next.loiNumber = loi
-    }
+    if (next.loiNumber !== undefined) next.loiNumber = await assertLoiFree(next.loiNumber, siteId)
     const before = p.toObject()
     const changed = (Object.keys(next) as (keyof EditableFields)[]).filter((k) => (p[k] ?? '') !== (next[k] ?? ''))
     if (!changed.length) return before
@@ -125,11 +213,16 @@ export async function changeOwnership(siteId: string, field: 'Project Executive'
   return withTransaction(async () => {
     const p = await ensureProject(siteId)
     const from = field === 'Project Executive' ? p.executive : p.siteOwner
-    if (from === to) throw badRequest('No change', undefined, 'NO_CHANGE')
+    // the Project Executive is an employee (id stored, name kept as the snapshot); the Site Owner stays free text
+    const emp = field === 'Project Executive' ? await resolveExecutive(to, 'Project Executive') : undefined
+    if (emp) to = emp.name
+    if (from === to && (!emp || emp.employeeId === p.executiveId)) throw badRequest('No change', undefined, 'NO_CHANGE')
     const a = currentActor()
-    p.ownership.unshift({ at: new Date(), by: a.name, field, from, to, reason })
-    if (field === 'Project Executive') p.executive = to
-    else p.siteOwner = to
+    p.ownership.unshift({ at: new Date(), by: a.name, field, from, to: emp ? `${emp.name} (${emp.employeeId})` : to, reason })
+    if (emp) {
+      p.executive = emp.name
+      p.executiveId = emp.employeeId
+    } else p.siteOwner = to
     p.updatedBy = a.name
     await p.save(sess())
     await projectEvent(siteId, p.projectId, `${field} changed`, `${from || '—'} → ${to}: ${reason}`)
@@ -164,10 +257,12 @@ export async function restoreProject(siteId: string, reason: string) {
 }
 
 export async function projectDetail(siteId: string) {
-  const [row] = await projectRows({ siteId })
+  const [row] = await projectRows({ siteId }, { scoped: true })
   if (!row) throw notFound('Project')
   const p = await BizProject.findOne({ siteId }).lean()
-  return { ...row, ownership: p?.ownership ?? [], events: await ProjectEvent.find({ siteId }).sort('-at').limit(200).lean(), installations: await SiteInstallation.find({ siteId }, { installId: 1, status: 1, approval: 1, startedAt: 1, approvedAt: 1, versions: 1 }).lean() }
+  const fr = (await franchiseContacts([row.frId])).get(row.frId) ?? null
+  const site = await Site.findOne({ siteId }, { tis: 1, 'steps.tis': 1 }).lean()
+  return { ...row, franchiseContact: fr, tis: site?.tis ?? null, tisStep: site?.steps?.tis ?? null, ownership: p?.ownership ?? [], events: await ProjectEvent.find({ siteId }).sort('-at').limit(200).lean(), installations: await SiteInstallation.find({ siteId }, { installId: 1, status: 1, approval: 1, startedAt: 1, approvedAt: 1, versions: 1 }).lean() }
 }
 
 // ══════════════════════════════ Site Installation ══════════════════════════════
@@ -203,6 +298,38 @@ export function stageCounts(r: InstallDoc, stage: EntryStage, cfg: Cfg) {
   const done = applicable.filter((e) => isDone(e.status)).length
   return { done, total: applicable.length, pct: applicable.length ? Math.round((done / applicable.length) * 100) : 100 }
 }
+/** Readiness key of the "TIS Status" item (linked to the TIS register on the Site Master). */
+export const TIS_ITEM = 'tis_status'
+/**
+ * Live statuses from the source modules (§5.5D, §5.3): documentation from Legal (LOI / Affidavit / Agreement) and
+ * Finance (WLA account / payout mapping), and readiness "TIS Status" from the TIS register. Re-read on every view
+ * until the record is locked; a live "Complete" overrides a pending manual entry.
+ */
+export function liveSources(site?: Pick<SiteDoc, 'legal' | 'payout' | 'account' | 'tis' | 'steps'> | null) {
+  if (!site) return { documentation: {}, readiness: {} } as { documentation: Record<string, string>; readiness: Record<string, string> }
+  const documentation: Record<string, string> = {}
+  for (const [k, legal] of [['loi', 'LOI'], ['affidavit', 'Affidavit'], ['agreement', 'Agreement']] as const) if (site.legal?.[legal]?.final === 'Complete') documentation[k] = 'Legal'
+  if (site.payout?.status === 'Mapped') documentation.payout = 'Finance'
+  if (site.account?.approval === 'Approved') documentation.wla = 'Finance'
+  const readiness: Record<string, string> = {}
+  if (site.tis?.verification === 'Verified' || site.steps?.tis?.status === 'Completed') readiness[TIS_ITEM] = 'TIS register'
+  return { documentation, readiness }
+}
+export function withLiveEntries<T extends InstallDoc>(r: T, site?: Pick<SiteDoc, 'legal' | 'payout' | 'account' | 'tis' | 'steps'> | null): T {
+  if (!site || r.locked) return r
+  const live = liveSources(site)
+  const merge = (stage: 'documentation' | 'readiness') => {
+    const cur = { ...(r[stage] ?? {}) }
+    for (const [k, src] of Object.entries(live[stage])) {
+      const e = cur[k]
+      if (e && (e.status === 'Complete' || e.status === 'N/A')) cur[k] = { ...e, linked: src }
+      else cur[k] = { ...(e ?? blank()), status: 'Complete', linked: src }
+    }
+    return cur
+  }
+  return { ...r, documentation: merge('documentation'), readiness: merge('readiness') }
+}
+
 export const activationDone = (r: InstallDoc) => r.activation.techLive === 'Live' && !!r.activation.techLiveDate && r.activation.cashLive === 'Live' && !!r.activation.cashLiveDate && activePhotos(r, 'activation').length > 0
 function hasCorrection(r: InstallDoc, stage: PhotoStage) {
   const entries: { crmReview: ItemReview }[] = stage === 'activation' ? [r.activation] : Object.values(r[stage] ?? {})
@@ -224,36 +351,55 @@ export function installCompletion(r: InstallDoc, cfg: Cfg) {
   const total = a!.total + b!.total + c!.total + 2
   return { done, total, pct: total ? Math.round((done / total) * 100) : 0 }
 }
-export function validateForSubmission(r: InstallDoc, cfg: Cfg): string[] {
+export function validateForSubmission(r: InstallDoc, cfg: Cfg, mandatory: readonly InstallStageKey[] = ['readiness', 'equipment', 'activation', 'documentation']): string[] {
   const out: string[] = []
-  for (const s of ['readiness', 'equipment', 'documentation'] as const) {
+  for (const s of (['readiness', 'equipment', 'documentation'] as const).filter((x) => mandatory.includes(x))) {
     const c = stageCounts(r, s, cfg)
     if (c.done < c.total) out.push(`${STAGES.find((x) => x.key === s)!.label}: ${c.total - c.done} mandatory item(s) pending`)
   }
-  if (!activationDone(r)) out.push('Operational Activation: Tech Live and Cash Live (with dates) and an activation proof are required')
+  if (mandatory.includes('activation') && !activationDone(r)) out.push('Operational Activation: Tech Live and Cash Live (with dates) and an activation proof are required')
   for (const s of ['readiness', 'equipment', 'documentation', 'activation'] as const) if (hasCorrection(r, s)) out.push(`${STAGES.find((x) => x.key === s)!.label}: open correction or rejected photo`)
   const unreviewed = activePhotos(r).filter((p) => p.review === 'Pending Review').length
   if (unreviewed) out.push(`${unreviewed} photo(s) not yet reviewed by CRM`)
-  for (const stage of ['readiness', 'equipment'] as const)
+  for (const stage of (['readiness', 'equipment'] as const).filter((x) => mandatory.includes(x)))
     for (const i of items(cfg, stage).filter((x) => x.mandatory && x.photos === 'Multiple')) {
       const e = r[stage]?.[i.key]
-      if (e && isDone(e.status) && !activePhotos(r, stage, i.key).some((p) => p.review === 'Accepted')) out.push(`${i.label}: at least one accepted photo is required`)
+      // an item read live from its source register (TIS) carries its proof there
+      if (e && isDone(e.status) && !e.linked && !activePhotos(r, stage, i.key).some((p) => p.review === 'Accepted')) out.push(`${i.label}: at least one accepted photo is required`)
     }
   return out
 }
 
-/** Computed view of an installation record (stage states, completion, current stage, validation). */
-export async function decorate(r: InstallDoc, forFranchise = false) {
-  const cfg = await getChecklists()
-  const stages = STAGES.map((s) => ({ ...s, state: stageState(r, s.key, cfg) }))
+type ContactOf = { employeeId: string; name: string; email: string; mobile: string; designation?: string } | null
+async function contactOf(id?: string, name?: string): Promise<ContactOf> {
+  let e = id ? await activeEmployee(id) : undefined
+  if (!e && name) e = (await Employee.findOne({ name, status: 'Active' }).lean()) ?? undefined
+  return e ? { employeeId: e.employeeId, name: e.name, email: e.email, mobile: e.mobile ?? '', designation: e.designation } : null
+}
+const SITE_LIVE_FIELDS = { siteId: 1, siteType: 1, legal: 1, payout: 1, account: 1, tis: 1, 'steps.tis': 1 } as const
+
+/** Computed view of an installation record (stage states, completion, current stage, validation, live links, contacts). */
+export async function decorate(raw: InstallDoc, forFranchise = false, ctx: { settings?: ProjectSettings } = {}) {
+  const [cfg, settings, site] = await Promise.all([getChecklists(), ctx.settings ?? getProjectSettings(), Site.findOne({ siteId: raw.siteId }, SITE_LIVE_FIELDS).lean<SiteDoc>()])
+  const r = withLiveEntries(raw, site)
+  const mandatory = mandatoryStagesFor(settings, site?.siteType)
+  const stages = STAGES.map((s) => ({ ...s, state: stageState(r, s.key, cfg), mandatory: s.key === 'info' || s.key === 'final' || mandatory.includes(s.key as InstallStageKey) }))
+  const [crmContact, executiveContact, frc] = await Promise.all([contactOf(r.crmExecutiveId, r.crmExecutive), contactOf(r.executiveId, r.executive), franchiseContacts([r.frId])])
   const out = {
     ...r,
     stages,
+    mandatoryStages: mandatory,
     currentStage: stages.find((s) => s.state !== 'Complete') ?? stages[5],
     completion: installCompletion(r, cfg),
-    overall: (['readiness', 'equipment', 'documentation'] as const).every((s) => { const c = stageCounts(r, s, cfg); return c.done === c.total }) && activationDone(r) ? 'Complete' : 'Incomplete',
-    validation: validateForSubmission(r, cfg),
+    overall: (['readiness', 'equipment', 'documentation'] as const).filter((s) => mandatory.includes(s)).every((s) => { const c = stageCounts(r, s, cfg); return c.done === c.total }) && (!mandatory.includes('activation') || activationDone(r)) ? 'Complete' : 'Incomplete',
+    validation: validateForSubmission(r, cfg, mandatory),
     checklists: { readiness: items(cfg, 'readiness'), equipment: items(cfg, 'equipment'), documentation: DOC_FIELDS },
+    photoChecks: photoSummary(r, settings.photo),
+    photoRules: settings.photo,
+    tisRegister: site?.tis ?? null,
+    crmContact,
+    executiveContact,
+    franchiseContact: frc.get(r.frId) ?? null,
   }
   if (forFranchise) {
     // team-only fields are never shown on the franchise app
@@ -284,12 +430,27 @@ async function notifyFranchise(r: Pick<InstallDoc, 'installId' | 'frId'>, text: 
   await notifyRecipients({ module: 'Site Installation', refId: r.installId, text, recipients: fr.recipients, push: true })
 }
 
+/** In-app notification to employees (their linked login and e-mail). */
+async function notifyStaff(emps: (Pick<EmployeeDoc, 'employeeId' | 'email' | 'userId'> | null | undefined)[], refId: string, text: string) {
+  const seen = new Set<string>()
+  const rcpt = emps.filter((e): e is Pick<EmployeeDoc, 'employeeId' | 'email' | 'userId'> => !!e && !seen.has(e.employeeId) && !!seen.add(e.employeeId)).map((e) => ({ email: e.email, userId: e.userId }))
+  if (rcpt.length) await notifyRecipients({ module: 'Site Installation', refId, text, recipients: rcpt })
+}
+/** Employee id that owns CRM-side work on a record (CRM Executive, else Project Executive; undefined → module owner). */
+const crmOwner = (r: Pick<InstallDoc, 'crmExecutiveId' | 'executiveId'>) => r.crmExecutiveId ?? r.executiveId
+async function staffOf(r: Pick<InstallDoc, 'crmExecutiveId' | 'executiveId' | 'crmExecutive' | 'executive'>) {
+  const [crm, pe] = await Promise.all([r.crmExecutiveId ? activeEmployee(r.crmExecutiveId) : Employee.findOne({ name: r.crmExecutive, status: 'Active' }, null, sess()).lean(), r.executiveId ? activeEmployee(r.executiveId) : Employee.findOne({ name: r.executive, status: 'Active' }, null, sess()).lean()])
+  return { crm: crm ?? null, pe: pe ?? null }
+}
+
 /** §5.2 — never creates a duplicate: returns the running record if the site already has one. */
 export async function startInstallation(siteRef: string, input: { executive: string; crmExecutive: string; targetDate: string }) {
   return withTransaction(async () => {
     const site = await resolveSite(siteRef)
     const existing = await SiteInstallation.findOne({ siteId: site.siteId, status: { $ne: 'Approved' } }, null, sess()).lean()
     if (existing) return { record: existing, existed: true }
+    const pe = await resolveExecutive(input.executive, 'Project Executive')
+    const crmE = await resolveExecutive(input.crmExecutive, 'CRM Executive')
     const cfg = await getChecklists()
     const installId = await bizId('INSTALL', 'INS', 4)
     const pre = (k: string) => {
@@ -301,13 +462,13 @@ export async function startInstallation(siteRef: string, input: { executive: str
     }
     const [rec] = await SiteInstallation.create(
       [{
-        installId, siteId: site.siteId, atmId: site.atmId, frId: site.frId, executive: input.executive, crmExecutive: input.crmExecutive, startedAt: new Date(), startedBy: currentActor().name, targetDate: input.targetDate,
+        installId, siteId: site.siteId, atmId: site.atmId, frId: site.frId, executive: pe.name, crmExecutive: crmE.name, executiveId: pe.employeeId, crmExecutiveId: crmE.employeeId, startedAt: new Date(), startedBy: currentActor().name, targetDate: input.targetDate,
         readiness: Object.fromEntries(items(cfg, 'readiness').map((i) => [i.key, blank()])),
         equipment: Object.fromEntries(items(cfg, 'equipment').map((i) => [i.key, blank(i.mandatory ? 'Pending' : 'N/A')])),
         documentation: Object.fromEntries(DOC_FIELDS.map((d) => [d.key, { ...blank(pre(d.key)), value: d.key === 'payout' && pre(d.key) === 'Complete' ? site.payout?.accountNo.replace(/\d(?=\d{4})/g, 'X') : undefined }])),
         activation: { techLive: 'Pending', techLiveDate: '', cashLive: 'Pending', cashLiveDate: '', projectionDate: input.targetDate, remarks: '', crmReview: 'Not Reviewed' },
         photos: [], finalRemarks: '', status: 'In Progress', approval: 'Not Submitted', locked: false, versions: [],
-        history: [hist('CRM', 'Installation started', `Linked to Site Master ${site.siteId} · Executive ${input.executive} · CRM ${input.crmExecutive}`)],
+        history: [hist('CRM', 'Installation started', `Linked to Site Master ${site.siteId} · Executive ${pe.name} (${pe.employeeId}) · CRM ${crmE.name} (${crmE.employeeId})`)],
       }],
       sess(),
     )
@@ -320,6 +481,13 @@ export async function startInstallation(siteRef: string, input: { executive: str
       await s.save(sess())
     }
     const p = await ensureProject(site.siteId)
+    if (!p.executiveId) {
+      // the Site Master's assigned Project Executive follows the installation's executive when none is set yet
+      p.ownership.unshift({ at: new Date(), by: currentActor().name, field: 'Project Executive', from: p.executive, to: `${pe.name} (${pe.employeeId})`, reason: `Assigned on installation start ${installId}` })
+      p.executive = pe.name
+      p.executiveId = pe.employeeId
+      await p.save(sess())
+    }
     if (!p.startDate) {
       p.startDate = isoDay()
       await p.save(sess())
@@ -327,8 +495,10 @@ export async function startInstallation(siteRef: string, input: { executive: str
     }
     await audit({ entity: 'SiteInstallation', ref: installId, action: 'Installation started', after: rec!.toObject() })
     const fr = await frInfo(site.frId)
-    await emitWorkflow({ module: 'Site Installation', event: 'Assign', refId: installId, frId: site.frId, vars: varsFor(rec!, fr.name), nextAction: { title: `Initial readiness checklist pending – ${site.siteId}`, ownerId: 'EMP-005', dueHours: 72 } })
+    // §12 site assigned: franchise "new site available", Project Executive informed, CRM owns the pending-checklist task
+    await emitWorkflow({ module: 'Site Installation', event: 'Assign', refId: installId, frId: site.frId, vars: varsFor(rec!, fr.name), nextAction: { title: `Initial readiness checklist pending – ${site.siteId}`, ownerId: crmE.employeeId, dueHours: 72 } })
     await notifyRecipients({ module: 'Site Installation', refId: installId, text: `New site available: ${site.siteId} — please update the Initial Readiness checklist`, recipients: fr.recipients, push: true })
+    await notifyStaff([pe, crmE], installId, `Site ${site.siteId} assigned — installation ${installId} started (Project Executive ${pe.name}, CRM ${crmE.name})`)
     return { record: rec!.toObject(), existed: false }
   })
 }
@@ -383,16 +553,23 @@ export async function setFinalRemarks(installId: string, text: string) {
   })
 }
 
-export async function addPhoto(installId: string, input: { stage: PhotoStage; itemKey: string; name: string; fileId?: string; source: InstallPhoto['source']; gps?: string; replacesId?: string }, role: ActorRole, frId?: string) {
+export type PhotoInput = { stage: PhotoStage; itemKey: string; name: string; fileId?: string; source: InstallPhoto['source']; gps?: string; replacesId?: string; angle?: string; mime?: string; sizeKb?: number; hash?: string }
+export async function addPhoto(installId: string, input: PhotoInput, role: ActorRole, frId?: string) {
   return withTransaction(async () => {
     const r = await loadInstall(installId, frId)
     assertEditable(r)
     const fr = role === 'Franchise'
     const a = currentActor()
     if (input.replacesId && !r.photos.some((p) => p.photoId === input.replacesId)) throw notFound('Photo to replace')
+    // rule-based checks (type / size / count / angles / duplicate hash): errors block, warnings help the CRM reviewer
+    const facts = await photoFacts(input)
+    const checks = await checkPhoto(r, input, facts, (await getProjectSettings()).photo)
+    const errors = checks.filter((c) => c.level === 'error')
+    if (errors.length) throw badRequest(`Photo not accepted: ${errors.map((e) => e.message).join('; ')}`, { checks }, 'PHOTO_RULES')
     const photo: InstallPhoto = {
       photoId: `${installId}-PH${r.photos.length + 1}`, stage: input.stage, itemKey: input.itemKey, name: input.name, fileId: input.fileId, source: input.source, gps: input.gps,
       uploadedBy: a.name, uploadedByUserId: a.userId, uploadedByRole: role, uploadedAt: new Date(), review: fr ? 'Pending Review' : 'Accepted', reviewedBy: fr ? undefined : a.name, reviewedAt: fr ? undefined : new Date(), replacesId: input.replacesId,
+      mime: facts.mime, sizeKb: facts.sizeKb, hash: facts.hash, angle: input.angle, checks,
     }
     if (input.replacesId) for (const p of r.photos) if (p.photoId === input.replacesId) p.replacedById = photo.photoId
     r.photos.push(photo)
@@ -407,6 +584,13 @@ export async function addPhoto(installId: string, input: { stage: PhotoStage; it
     r.history.unshift(hist(role, input.replacesId ? 'Photo replaced' : 'Photo uploaded', `${input.stage}/${input.itemKey} · ${input.name}${input.replacesId ? ` (replaces ${input.replacesId}; original kept)` : ''} · ${input.source}${input.gps ? ` · GPS ${input.gps}` : ''}`))
     await r.save(sess())
     await audit({ entity: 'SiteInstallation', ref: installId, action: input.replacesId ? 'Photo replaced' : 'Photo uploaded', after: photo })
+    if (fr) {
+      // §12 photo uploaded: submission confirmation to the franchise + CRM review alert
+      const warn = checks.length ? ` · ${checks.length} automatic check note(s)` : ''
+      await notifyFranchise(r, `Photo received for ${r.siteId} (${input.stage}/${input.itemKey}) — pending CRM review`)
+      const { crm, pe } = await staffOf(r)
+      await notifyStaff([crm ?? pe], installId, `New franchise photo on ${r.siteId}: ${input.stage}/${input.itemKey} — review pending${warn}`)
+    }
     return r.toObject()
   })
 }
@@ -482,7 +666,7 @@ export async function requestCorrection(installId: string, remark: string) {
     await r.save(sess())
     await audit({ entity: 'SiteInstallation', ref: installId, action: 'Correction requested', detail: remark })
     const fr = await frInfo(r.frId)
-    await emitWorkflow({ module: 'Site Installation', event: 'Return', refId: installId, frId: r.frId, vars: { ...varsFor(r, fr.name), Pending_Action: remark }, nextAction: { title: `Franchise correction pending – ${r.siteId}`, ownerId: 'EMP-005', dueHours: 48 } })
+    await emitWorkflow({ module: 'Site Installation', event: 'Return', refId: installId, frId: r.frId, vars: { ...varsFor(r, fr.name), Pending_Action: remark }, nextAction: { title: `Franchise correction pending – ${r.siteId}`, ownerId: crmOwner(r), dueHours: 48 } })
     await notifyRecipients({ module: 'Site Installation', refId: installId, text: `Correction requested on ${r.siteId}: ${remark}`, recipients: fr.recipients, push: true })
     return r.toObject()
   })
@@ -502,7 +686,9 @@ export async function franchiseSubmit(installId: string, frId: string, remark = 
     await r.save(sess())
     await audit({ entity: 'SiteInstallation', ref: installId, action: 'Submitted by franchise', detail: remark || undefined })
     const fr = await frInfo(r.frId)
-    await emitWorkflow({ module: 'Site Installation', event: 'Pending', refId: installId, frId: r.frId, vars: varsFor(r, fr.name), nextAction: { title: `CRM verification – franchise submission ${r.siteId}`, ownerId: 'EMP-005', dueHours: 24 } })
+    await emitWorkflow({ module: 'Site Installation', event: 'Pending', refId: installId, frId: r.frId, vars: varsFor(r, fr.name), nextAction: { title: `CRM verification – franchise submission ${r.siteId}`, ownerId: crmOwner(r), dueHours: 24 } })
+    // §12 stage submitted: confirmation to the franchise
+    await notifyRecipients({ module: 'Site Installation', refId: installId, text: `Submission received for ${r.siteId} — sent to CRM for verification`, recipients: fr.recipients, push: true })
     return r.toObject()
   })
 }
@@ -512,7 +698,14 @@ export async function submitForApproval(installId: string) {
   return withTransaction(async () => {
     const r = await loadInstall(installId)
     assertEditable(r)
-    const issues = validateForSubmission(r, await getChecklists())
+    const site = await Site.findOne({ siteId: r.siteId }, SITE_LIVE_FIELDS, sess()).lean<SiteDoc>()
+    // documentation / TIS are re-read from Legal, Finance and the TIS register and saved with the submission
+    const live = withLiveEntries(r.toObject() as InstallDoc, site)
+    r.documentation = live.documentation
+    r.readiness = live.readiness
+    r.markModified('documentation')
+    r.markModified('readiness')
+    const issues = validateForSubmission(r.toObject() as InstallDoc, await getChecklists(), mandatoryStagesFor(await getProjectSettings(), site?.siteType))
     if (issues.length) throw badRequest(`Final checklist validation failed: ${issues[0]}${issues.length > 1 ? ` (+${issues.length - 1} more)` : ''}`, { issues }, 'VALIDATION_FAILED')
     const a = currentActor()
     r.status = 'Pending Admin Approval'
@@ -524,7 +717,7 @@ export async function submitForApproval(installId: string) {
     await r.save(sess())
     await audit({ entity: 'SiteInstallation', ref: installId, action: 'Submitted for Admin approval' })
     const fr = await frInfo(r.frId)
-    await emitWorkflow({ module: 'Site Installation', event: 'Submit', refId: installId, frId: r.frId, vars: varsFor(r, fr.name), nextAction: { title: `Admin approval – Site Installation ${r.siteId}`, ownerId: 'EMP-002', dueHours: 48, priority: 'High' } })
+    await emitWorkflow({ module: 'Site Installation', event: 'Submit', refId: installId, frId: r.frId, vars: varsFor(r, fr.name), nextAction: { title: `Admin approval – Site Installation ${r.siteId}`, ownerId: (await getConfig()).approverEmployeeId, dueHours: 48, priority: 'High' } })
     return r.toObject()
   })
 }
@@ -562,7 +755,10 @@ export async function adminDecision(installId: string, decision: 'Approved' | 'R
       r.history.unshift(hist('Admin', 'Admin rejected', remarks))
       await r.save(sess())
       await audit({ entity: 'SiteInstallation', ref: installId, action: 'Installation rejected by Admin', detail: remarks })
-      await emitWorkflow({ module: 'Site Installation', event: 'Reject', refId: installId, frId: r.frId, vars: { ...varsFor(r, fr.name), Pending_Action: remarks }, nextAction: { title: `CRM correction task – Admin rejected ${r.siteId}`, ownerId: 'EMP-005', dueHours: 48 } })
+      // §17 the rejected record goes back to the user who submitted it (else the record's CRM / Project Executive)
+      const submitter = r.submittedByUserId ? await User.findOne({ userId: r.submittedByUserId }, { employeeId: 1 }, sess()).lean() : null
+      const back = (submitter?.employeeId && (await activeEmployee(submitter.employeeId))?.employeeId) || crmOwner(r)
+      await emitWorkflow({ module: 'Site Installation', event: 'Reject', refId: installId, frId: r.frId, vars: { ...varsFor(r, fr.name), Pending_Action: remarks }, nextAction: { title: `CRM correction task – Admin rejected ${r.siteId}`, ownerId: back, dueHours: 48 } })
       await notifyRecipients({ module: 'Site Installation', refId: installId, text: `Admin returned ${r.siteId} for correction: ${remarks}`, recipients: fr.recipients, push: true })
       return r.toObject()
     }
@@ -581,6 +777,9 @@ export async function adminDecision(installId: string, decision: 'Approved' | 'R
     await audit({ entity: 'SiteInstallation', ref: installId, action: `Installation approved and locked (v${r.versions.length})`, detail: remarks || undefined })
     await emitWorkflow({ module: 'Site Installation', event: 'Approve', refId: installId, frId: r.frId, vars: { ...varsFor(r, fr.name), Current_Status: 'Approved' } })
     await notifyRecipients({ module: 'Site Installation', refId: installId, text: `Final approval: ${r.siteId} installation approved`, recipients: fr.recipients, push: true })
+    // §12 admin approved: CRM and the relevant hierarchy informed
+    const { crm, pe } = await staffOf(r)
+    await notifyStaff([crm, pe, ...(crm?.reportsTo ? [await activeEmployee(crm.reportsTo)] : [])], installId, `Site ${r.siteId} installation approved by ${a.name} and locked (v${r.versions.length})`)
     return r.toObject()
   })
 }
@@ -604,25 +803,104 @@ export async function reopenRecord(installId: string, reason: string) {
     await r.save(sess())
     await audit({ entity: 'SiteInstallation', ref: installId, action: 'Installation reopened', detail: reason })
     const fr = await frInfo(r.frId)
-    await emitWorkflow({ module: 'Site Installation', event: 'Return', refId: installId, frId: r.frId, vars: { ...varsFor(r, fr.name), Pending_Action: reason }, nextAction: { title: `Amendment after reopen – ${r.siteId}`, ownerId: 'EMP-005', dueHours: 72 } })
+    await emitWorkflow({ module: 'Site Installation', event: 'Return', refId: installId, frId: r.frId, vars: { ...varsFor(r, fr.name), Pending_Action: reason }, nextAction: { title: `Amendment after reopen – ${r.siteId}`, ownerId: crmOwner(r), dueHours: 72 } })
     return r.toObject()
   })
+}
+
+/** Move open Site Installation tasks of a record from one employee to another (audited on the task). */
+async function moveOpenTasks(refIds: string[], from: string | undefined, to: string, why: string) {
+  if (!from || from === to || !refIds.length) return 0
+  const res = await Task.updateMany(
+    { module: 'Site Installation', refId: { $in: refIds }, assignedTo: from, status: { $in: ['Pending', 'In Progress', 'Overdue'] } },
+    { assignedTo: to, $push: { history: { at: new Date(), by: currentActor().name, text: `Reassigned ${from} → ${to}: ${why}` } } },
+    sess(),
+  )
+  return res.modifiedCount
 }
 
 export async function reassignInstall(installId: string, field: 'executive' | 'crmExecutive', to: string, reason: string) {
   return withTransaction(async () => {
     const r = await loadInstall(installId)
     if (r.locked) throw conflict('Record is locked', 'LOCKED')
+    const idField = field === 'executive' ? 'executiveId' : 'crmExecutiveId'
+    const emp = await resolveExecutive(to, field === 'executive' ? 'Project Executive' : 'CRM Executive')
+    if (r[idField] === emp.employeeId) throw badRequest('No change', undefined, 'NO_CHANGE')
     const from = r[field]
-    r[field] = to
-    r.history.unshift(hist('CRM', field === 'executive' ? 'Project Executive changed' : 'CRM Executive changed', `${from} → ${to}: ${reason}`))
+    const fromId = r[idField]
+    r[field] = emp.name
+    r[idField] = emp.employeeId
+    r.history.unshift(hist('CRM', field === 'executive' ? 'Project Executive changed' : 'CRM Executive changed', `${from}${fromId ? ` (${fromId})` : ''} → ${emp.name} (${emp.employeeId}): ${reason}`))
     await r.save(sess())
-    await audit({ entity: 'SiteInstallation', ref: installId, action: `${field} reassigned`, detail: reason, before: { [field]: from }, after: { [field]: to } })
+    const moved = await moveOpenTasks([installId], fromId, emp.employeeId, reason)
+    await audit({ entity: 'SiteInstallation', ref: installId, action: `${field} reassigned`, detail: `${reason}${moved ? ` · ${moved} open task(s) moved` : ''}`, before: { [field]: from, [idField]: fromId }, after: { [field]: emp.name, [idField]: emp.employeeId } })
+    await notifyStaff([emp], installId, `You are now the ${field === 'executive' ? 'Project Executive' : 'CRM Executive'} for ${r.siteId} (${installId})`)
     return r.toObject()
+  })
+}
+
+/**
+ * Employee replacement (§8.3): every open installation and project assigned to `fromId` moves to `toId`, and their
+ * open Site Installation tasks are reassigned. History stays on each record.
+ */
+export async function replaceExecutive(fromId: string, toRef: string, reason: string) {
+  return withTransaction(async () => {
+    const from = await Employee.findOne({ employeeId: fromId }, { employeeId: 1, name: 1 }, sess()).lean()
+    if (!from) throw badRequest(`Employee ${fromId} not found`, undefined, 'EMPLOYEE_NOT_FOUND')
+    const to = await resolveExecutive(toRef)
+    if (to.employeeId === fromId) throw badRequest('Replacement must be a different employee', undefined, 'INVALID_REPLACEMENT')
+    const roles = (await getProjectSettings()).functionalRoles[to.employeeId] ?? []
+    const open = await SiteInstallation.find({ locked: false, status: { $ne: 'Approved' }, $or: [{ executiveId: fromId }, { crmExecutiveId: fromId }] }, null, sess())
+    let installs = 0
+    for (const r of open) {
+      for (const [field, idField, role] of [['executive', 'executiveId', 'Project Executive'], ['crmExecutive', 'crmExecutiveId', 'CRM Executive']] as const) {
+        if (r[idField] !== fromId) continue
+        if (!roles.includes(role)) throw badRequest(`${to.name} (${to.employeeId}) does not have the ${role} role`, { employeeId: to.employeeId, role }, 'FUNCTIONAL_ROLE_MISSING')
+        r[field] = to.name
+        r[idField] = to.employeeId
+        r.history.unshift(hist('CRM', `${role} replaced`, `${from.name} (${fromId}) → ${to.name} (${to.employeeId}): ${reason}`))
+      }
+      await r.save(sess())
+      installs++
+    }
+    const projects = await BizProject.find({ executiveId: fromId, closure: { $exists: false } }, null, sess())
+    for (const p of projects) {
+      p.ownership.unshift({ at: new Date(), by: currentActor().name, field: 'Project Executive', from: p.executive, to: `${to.name} (${to.employeeId})`, reason })
+      p.executive = to.name
+      p.executiveId = to.employeeId
+      await p.save(sess())
+    }
+    const tasks = await moveOpenTasks(open.map((r) => r.installId), fromId, to.employeeId, reason)
+    await audit({ entity: 'Employee', ref: fromId, action: 'Project / installation work reassigned', detail: `${fromId} → ${to.employeeId}: ${reason} · ${installs} installation(s), ${projects.length} project(s), ${tasks} open task(s)` })
+    return { from: fromId, to: to.employeeId, installations: installs, projects: projects.length, tasks }
   })
 }
 
 /** Role helpers used by the routes. */
 export function crmGuard(role: Role) {
   if (!CRM_ROLES.includes(role)) throw forbidden('Only CRM / Project Executive or Admin can do this.', 'ROLE_REQUIRED', { roles: CRM_ROLES })
+}
+
+/**
+ * Migration (idempotent): older projects / installations carry only executive NAMES. Link each name to the active
+ * employee with exactly that name (ids are what tasks, e-mails and record scope follow). Unmatched names stay as text.
+ */
+export async function backfillExecutiveIds() {
+  const emps = await Employee.find({ status: 'Active' }, { employeeId: 1, name: 1 }).lean()
+  const byName = new Map<string, string | null>()
+  for (const e of emps) byName.set(e.name.toLowerCase(), byName.has(e.name.toLowerCase()) ? null : e.employeeId) // ambiguous names are skipped
+  const idOf = (n?: string) => (n ? byName.get(n.toLowerCase()) ?? undefined : undefined)
+  let projects = 0
+  let installs = 0
+  for (const p of await BizProject.find({ executiveId: { $exists: false }, executive: { $nin: ['', 'Unassigned'] } }, { siteId: 1, executive: 1 }).lean()) {
+    const id = idOf(p.executive)
+    if (id) projects += (await BizProject.updateOne({ siteId: p.siteId, executiveId: { $exists: false } }, { $set: { executiveId: id } }, { timestamps: false })).modifiedCount
+  }
+  for (const r of await SiteInstallation.find({ $or: [{ executiveId: { $exists: false } }, { crmExecutiveId: { $exists: false } }] }, { installId: 1, executive: 1, crmExecutive: 1, executiveId: 1, crmExecutiveId: 1 }).lean()) {
+    const set: Record<string, string> = {}
+    if (!r.executiveId && idOf(r.executive)) set.executiveId = idOf(r.executive)!
+    if (!r.crmExecutiveId && idOf(r.crmExecutive)) set.crmExecutiveId = idOf(r.crmExecutive)!
+    if (Object.keys(set).length) installs += (await SiteInstallation.updateOne({ installId: r.installId }, { $set: set }, { timestamps: false })).modifiedCount
+  }
+  return { projects, installs }
 }

@@ -105,9 +105,11 @@ describe('franchise self-service finance (/my/finance)', () => {
     expect(await Task.countDocuments({ refId: clf.body.recordId })).toBeGreaterThan(0)
     // the staff register sees it and the Finance checker can approve it (maker = franchise user)
     expect((await api().get(`${P}/finance/clf/${clf.body.recordId}`).set(auth(finance))).body.createdBy).toBe('USR-009')
-    expect((await api().post(`${P}/finance/clf/${clf.body.recordId}/approve`).set(auth(finance)).send({})).body.status).toBe('Approved')
+    // two-stage: Finance verifies, Admin gives the final approval
+    expect((await api().post(`${P}/finance/clf/${clf.body.recordId}/verify`).set(auth(finance)).send({})).body.status).toBe('Verified')
+    expect((await api().post(`${P}/finance/clf/${clf.body.recordId}/approve`).set(auth(admin)).send({})).body.status).toBe('Approved')
 
-    const sd = await api().post(`${P}/my/finance/security-deposits`).set(auth(fr)).send({ atmId: own.atmId, paymentType: 'NEFT', paymentDate: '2026-11-21', txnNumber: 'SELFSD0001', amount: 5_000_000, depositCategory: 'Security Deposit', frBankName: 'HDFC Bank', accountHolder: 'Ranjeet Pal', frAccount: '501003050001', frIfsc: 'HDFC0000305' })
+    const sd = await api().post(`${P}/my/finance/security-deposits`).set(auth(fr)).send({ atmId: own.atmId, paymentType: 'NEFT', paymentDate: '2026-11-21', txnNumber: 'SELFSD0001', amount: 5_000_000, depositCategory: 'Security Deposit', frBankName: 'HDFC Bank', accountHolder: 'Ranjeet Pal', frAccount: '501003050001', frIfsc: 'HDFC0000305', attachmentFileId: fileId })
     expect(sd.body).toMatchObject({ status: 'Submitted' })
     expect(sd.body.data.sdStatus).toBe('Pending Verification')
     expect((await api().post(`${P}/my/finance/security-deposits`).set(auth(fr)).send({ atmId: own.atmId, paymentType: 'NEFT', paymentDate: '2026-11-21', txnNumber: 'SELFSD0002', amount: 1, depositCategory: 'Security Deposit', frBankName: 'HDFC', accountHolder: 'R P', frAccount: '501003050001', frIfsc: 'HDFC0000305', sdStatus: 'Verified' })).body.error.code).toBe('VALIDATION_ERROR')
@@ -118,7 +120,7 @@ describe('franchise self-service finance (/my/finance)', () => {
 
     const gst = await api().post(`${P}/my/finance/gst-invoices`).set(auth(fr)).send({ atmId: own.atmId, fYear: '2026-27', month: '2026-10', invoiceNumber: 'AWP/26-27/77', invoiceDate: '2026-11-02', basicAmount: 2_500_000, invoiceFileId: fileId })
     expect(gst.status).toBe(201)
-    expect(gst.body.data).toMatchObject({ invoiceStatus: 'Pending at Team', paymentStatus: 'Pending', cgst: 225_000, sgst: 225_000 })
+    expect(gst.body.data).toMatchObject({ invoiceStatus: 'Pending at Team', paymentStatus: 'Unpaid', cgst: 225_000, sgst: 225_000 })
 
     const list = await api().get(`${P}/my/finance/clf`).set(auth(fr))
     expect(list.body.items.every((x: any) => x.frId === 'FR-UP-00305')).toBe(true)

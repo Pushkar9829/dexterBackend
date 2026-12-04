@@ -47,28 +47,34 @@ describe('generic lifecycle (CLF)', () => {
   let id: string
   it('validates the site, rejects unknown ATM and duplicate UTR', async () => {
     const body = { atmId: site.atmId, clfStatus: '1st', clfAmount: 500000, paymentType: 'NEFT', paymentDate: '2026-11-01', settlementBank: 'Axis Indent', utr: 'CLFT00000001' }
-    expect((await api().post(`${P}/finance/clf`).set(auth(fin)).send({ ...body, atmId: 'NOSUCH01' })).body.error.code).toBe('UNMAPPED_SITE')
-    expect((await api().post(`${P}/finance/clf`).set(auth(fin)).send({ ...body, atmId: undefined })).body.error.code).toBe('SITE_REQUIRED')
-    const c = await api().post(`${P}/finance/clf`).set(auth(fin)).send(body)
+    expect((await api().post(`${P}/finance/clf`).set(auth(mis)).send({ ...body, atmId: 'NOSUCH01' })).body.error.code).toBe('UNMAPPED_SITE')
+    expect((await api().post(`${P}/finance/clf`).set(auth(mis)).send({ ...body, atmId: undefined })).body.error.code).toBe('SITE_REQUIRED')
+    const c = await api().post(`${P}/finance/clf`).set(auth(mis)).send(body)
     expect(c.status).toBe(201)
     expect(c.body).toMatchObject({ status: 'Draft', siteId: site.siteId, frId: site.frId, version: 1 })
     expect(c.body.data.franchiseeNo).toBe(site.frId)
     id = c.body.recordId
-    expect((await api().post(`${P}/finance/clf`).set(auth(fin)).send(body)).body.error.code).toBe('DUPLICATE')
+    expect((await api().post(`${P}/finance/clf`).set(auth(mis)).send(body)).body.error.code).toBe('DUPLICATE')
   })
-  it('submit → maker cannot approve → reject → edit → resubmit → approve (locked) → audit + workflow', async () => {
-    expect((await api().post(`${P}/finance/clf/${id}/submit`).set(auth(fin))).body.status).toBe('Submitted')
+  it('two-stage: submit → Finance verifies → Admin approves (three different people); reject → edit → resubmit', async () => {
+    expect((await api().post(`${P}/finance/clf/${id}/submit`).set(auth(mis))).body.status).toBe('Submitted')
     expect((await api().patch(`${P}/finance/clf/${id}`).set(auth(fin)).send({ clfAmount: 1 })).body.error.code).toBe('INVALID_STATE')
-    expect((await api().post(`${P}/finance/clf/${id}/approve`).set(auth(fin)).send({})).body.error.code).toBe('MAKER_CHECKER')
-    expect((await api().post(`${P}/finance/clf/${id}/reject`).set(auth(adm)).send({ reason: 'wrong amount' })).body.status).toBe('Rejected')
+    expect((await api().post(`${P}/finance/clf/${id}/approve`).set(auth(adm)).send({})).body.error.code).toBe('NOT_VERIFIED')
+    expect((await api().post(`${P}/finance/clf/${id}/verify`).set(auth(adm)).send({})).body.error.code).toBe('APPROVAL_STAGE') // Admin is not a verifier
+    expect((await api().post(`${P}/finance/clf/${id}/reject`).set(auth(fin)).send({ reason: 'wrong amount' })).body.status).toBe('Rejected')
     const e = await api().patch(`${P}/finance/clf/${id}`).set(auth(fin)).send({ clfAmount: 600000 })
     expect(e.body.status).toBe('Draft')
-    await api().post(`${P}/finance/clf/${id}/submit`).set(auth(fin))
+    await api().post(`${P}/finance/clf/${id}/submit`).set(auth(mis))
+    const v = await api().post(`${P}/finance/clf/${id}/verify`).set(auth(fin)).send({ note: 'UTR matched' })
+    expect(v.body).toMatchObject({ status: 'Verified', verifiedByName: expect.any(String) })
+    expect((await api().patch(`${P}/finance/clf/${id}`).set(auth(fin)).send({ clfAmount: 1 })).body.error.code).toBe('INVALID_STATE')
+    expect((await api().post(`${P}/finance/clf/${id}/approve`).set(auth(fin)).send({})).body.error.code).toBe('MAKER_CHECKER') // the verifier
     const a = await api().post(`${P}/finance/clf/${id}/approve`).set(auth(adm)).send({ note: 'ok' })
     expect(a.body).toMatchObject({ status: 'Approved', locked: true })
+    expect(a.body.data.siteFundingType).toBeTruthy()
     expect((await api().patch(`${P}/finance/clf/${id}`).set(auth(fin)).send({ clfAmount: 1 })).body.error.code).toBe('LOCKED')
     expect((await api().delete(`${P}/finance/clf/${id}`).set(auth(fin))).status).toBe(409)
-    expect(await AuditLog.countDocuments({ entity: 'Finance:clf', ref: id })).toBeGreaterThanOrEqual(6)
+    expect(await AuditLog.countDocuments({ entity: 'Finance:clf', ref: id })).toBeGreaterThanOrEqual(7)
     const mails = await EmailLog.find({ refId: id }).lean()
     expect(mails.map((m) => m.templateCode)).toEqual(expect.arrayContaining(['FIN_SUBMIT', 'FIN_REJECT', 'FIN_APPROVE']))
   })
@@ -76,7 +82,8 @@ describe('generic lifecycle (CLF)', () => {
     const c = await api().post(`${P}/finance/clf/${id}/correct`).set(auth(adm)).send({ reason: 'Bank corrected the UTR', changes: { utr: 'CLFT00000002' } })
     expect(c.status).toBe(200)
     expect(c.body).toMatchObject({ status: 'Draft', version: 2, locked: false })
-    await api().post(`${P}/finance/clf/${id}/submit`).set(auth(fin))
+    await api().post(`${P}/finance/clf/${id}/submit`).set(auth(mis))
+    await api().post(`${P}/finance/clf/${id}/verify`).set(auth(fin)).send({})
     expect((await api().post(`${P}/finance/clf/${id}/approve`).set(auth(adm)).send({})).body.error.code).toBe('MAKER_CHECKER') // corrector
     const su = (await login(EMAIL.superAdmin)).token
     expect((await api().post(`${P}/finance/clf/${id}/approve`).set(auth(su)).send({})).body.status).toBe('Approved')
@@ -100,11 +107,12 @@ describe('GST', () => {
     // computed fields can't be sent
     const base = { atmId: site.atmId, fYear: '2026-27', month: '2026-10', invoiceNumber: 'TT/26-27/001', invoiceDate: '2026-11-02', basicAmount: 1000001, tds: 20000 }
     expect((await api().post(`${P}/finance/gst-invoices`).set(auth(fin)).send({ ...base, cgst: 1 })).body.error.code).toBe('COMPUTED_FIELD')
-    const inv = await api().post(`${P}/finance/gst-invoices`).set(auth(fin)).send(base)
+    const inv = await api().post(`${P}/finance/gst-invoices`).set(auth(mis)).send(base)
     expect(inv.status).toBe(201)
     expect(inv.body.data).toMatchObject({ gstNumber: `09${pan}1Z5`, panNumber: pan, cgst: 90000, sgst: 90000, igst: 0, invoiceAmount: 1180001, totalDeductions: 20000, netAmount: 1160001 })
     expect((await api().post(`${P}/finance/gst-invoices`).set(auth(fin)).send({ ...base, gstNumber: '09ZZZZZ9999Z1Z5', invoiceNumber: 'TT/26-27/002' })).body.error.code).toBe('GSTIN_MISMATCH')
-    await api().post(`${P}/finance/gst-invoices/${inv.body.recordId}/submit`).set(auth(fin))
+    await api().post(`${P}/finance/gst-invoices/${inv.body.recordId}/submit`).set(auth(mis))
+    expect((await api().post(`${P}/finance/gst-invoices/${inv.body.recordId}/verify`).set(auth(fin)).send({})).body.status).toBe('Verified')
     const ap = await api().post(`${P}/finance/gst-invoices/${inv.body.recordId}/approve`).set(auth(adm)).send({})
     expect(ap.status).toBe(200)
     expect(ap.body.ext).toMatchObject({ irnStatus: 'Generated', gsp: 'dev-gsp' })
@@ -130,25 +138,40 @@ describe('GST', () => {
   })
   it('a failed IRN keeps the invoice Submitted (transaction rolled back)', async () => {
     setGsp({ name: 'down', generateIrn: async () => ({ ok: false, code: 'GSP_DOWN', error: 'IRP unavailable' }), cancelIrn: async () => ({ ok: true }) })
-    const inv = await api().post(`${P}/finance/gst-invoices`).set(auth(fin)).send({ atmId: site.atmId, fYear: '2026-27', month: '2026-10', invoiceNumber: 'TT/26-27/009', invoiceDate: '2026-11-02', basicAmount: 50000, submit: true })
+    const inv = await api().post(`${P}/finance/gst-invoices`).set(auth(mis)).send({ atmId: site.atmId, fYear: '2026-27', month: '2026-10', invoiceNumber: 'TT/26-27/009', invoiceDate: '2026-11-02', basicAmount: 50000, submit: true })
+    await api().post(`${P}/finance/gst-invoices/${inv.body.recordId}/verify`).set(auth(fin)).send({})
     const ap = await api().post(`${P}/finance/gst-invoices/${inv.body.recordId}/approve`).set(auth(adm)).send({})
     expect(ap.status).toBe(422)
     expect(ap.body.error.code).toBe('GSP_ERROR')
-    expect((await api().get(`${P}/finance/gst-invoices/${inv.body.recordId}`).set(auth(mis))).body.status).toBe('Submitted')
+    expect((await api().get(`${P}/finance/gst-invoices/${inv.body.recordId}`).set(auth(mis))).body.status).toBe('Verified')
     setGsp(gsp)
   })
 })
 
 describe('module specifics', () => {
-  it('security deposit: receipt no + verified on approval; refund creates a new version', async () => {
-    const sd = await api().post(`${P}/finance/security-deposits`).set(auth(fin)).send({ atmId: site.atmId, paymentType: 'NEFT', paymentDate: '2026-11-01', txnNumber: 'SDT-00991', amount: 5000000, depositCategory: 'Security Deposit', frBankName: 'HDFC Bank', accountHolder: 'Owner', frAccount: '123456789012', frIfsc: 'HDFC0001234', submit: true })
-    expect(sd.body.data).toMatchObject({ sdStatus: 'Pending Verification' })
+  it('security deposit: proof required, receipt no, two-stage approval, required vs received ledger; refund needs a second approver', async () => {
+    const body = { atmId: site.atmId, paymentType: 'NEFT', paymentDate: '2026-11-01', txnNumber: 'SDT-00991', amount: 5000000, requiredSd: 10000000, remarks: 'First instalment', depositCategory: 'Security Deposit', frBankName: 'HDFC Bank', accountHolder: 'Owner', frAccount: '123456789012', frIfsc: 'HDFC0001234', submit: true }
+    expect((await api().post(`${P}/finance/security-deposits`).set(auth(mis)).send(body)).body.error.code).toBe('PROOF_REQUIRED')
+    const sd = await api().post(`${P}/finance/security-deposits`).set(auth(mis)).send({ ...body, attachmentFileId: 'FILE-T-0001' })
+    expect(sd.body.data).toMatchObject({ sdStatus: 'Pending Verification', requiredSd: 10000000, remarks: 'First instalment' })
     expect(sd.body.data.receiptNo).toMatch(/^RCPT-\d{6}$/)
+    await api().post(`${P}/finance/security-deposits/${sd.body.recordId}/verify`).set(auth(fin)).send({})
     const ap = await api().post(`${P}/finance/security-deposits/${sd.body.recordId}/approve`).set(auth(adm)).send({})
     expect(ap.body.data.sdStatus).toBe('Verified')
+    const led = await api().get(`${P}/finance/security-deposits/ledger/summary`).set(auth(mis))
+    const row = led.body.sites.find((x: any) => x.siteId === site.siteId)
+    expect(row).toMatchObject({ required: 10000000 })
+    expect(row.received).toBeGreaterThanOrEqual(5000000)
+    expect(led.body.kpis).toHaveProperty('pendingAtAdmin')
     expect((await api().post(`${P}/finance/security-deposits/${sd.body.recordId}/refund`).set(auth(adm)).send({ amount: 6000000, date: '2026-11-20', utr: 'REFUND0001', reason: 'Exit' })).body.error.code).toBe('REFUND_AMOUNT')
-    const rf = await api().post(`${P}/finance/security-deposits/${sd.body.recordId}/refund`).set(auth(adm)).send({ amount: 5000000, date: '2026-11-20', utr: 'REFUND0001', reason: 'Franchise exit' })
+    const rq = await api().post(`${P}/finance/security-deposits/${sd.body.recordId}/refund`).set(auth(adm)).send({ amount: 5000000, date: '2026-11-20', utr: 'REFUND0001', reason: 'Franchise exit' })
+    expect(rq.body.data.sdStatus).toBe('Verified') // only requested
+    expect(rq.body.data.refundRequest).toMatchObject({ amount: 5000000 })
+    expect((await api().post(`${P}/finance/security-deposits/${sd.body.recordId}/refund/approve`).set(auth(adm)).send({})).body.error.code).toBe('MAKER_CHECKER')
+    const su = (await login(EMAIL.superAdmin)).token
+    const rf = await api().post(`${P}/finance/security-deposits/${sd.body.recordId}/refund/approve`).set(auth(su)).send({})
     expect(rf.body.data.sdStatus).toBe('Refunded')
+    expect(rf.body.data.refundRequest).toBeUndefined()
     expect(rf.body.version).toBe(2)
     expect((await api().post(`${P}/finance/security-deposits`).set(auth(fin)).send({ atmId: site.atmId, paymentType: 'Cash', paymentDate: '2026-11-01', txnNumber: 'SDT-CASH1', amount: 25000000, depositCategory: 'Security Deposit', frBankName: 'HDFC Bank', accountHolder: 'Owner', frAccount: '123456789012', frIfsc: 'HDFC0001234' })).body.error.code).toBe('CASH_LIMIT')
   })

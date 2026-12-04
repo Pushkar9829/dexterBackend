@@ -98,7 +98,7 @@ LegalDocSchema.index({ siteId: 1, kind: 1 }, { unique: true })
 export const LegalDocument = mongoose.model<LegalDocDoc>('LegalDocument', LegalDocSchema, 'legal_documents')
 
 /** Immutable legal audit trail (frontend AuditEvent; ref = docId / cheque / pvc / other-doc id). */
-export type LegalEventDoc = { eventId: string; ref: string; siteId?: string; at: Date; actor: string; actorUserId: string; role: string; event: string; outcome: string; context: string; version?: string; source: AuditSource; note?: string }
+export type LegalEventDoc = { eventId: string; ref: string; siteId?: string; at: Date; actor: string; actorUserId: string; role: string; event: string; outcome: string; context: string; version?: string; source: AuditSource; note?: string; ip?: string; userAgent?: string }
 const LegalEventSchema = new Schema<LegalEventDoc>(
   {
     eventId: { type: String, required: true, unique: true },
@@ -114,6 +114,8 @@ const LegalEventSchema = new Schema<LegalEventDoc>(
     version: String,
     source: { type: String, enum: AUDIT_SOURCES, default: 'Workspace' },
     note: String,
+    ip: String,
+    userAgent: String,
   },
   { versionKey: false },
 )
@@ -192,8 +194,11 @@ const ChequeSchema = new Schema<ChequeDoc>(
 export const LegalCheque = mongoose.model<ChequeDoc>('LegalCheque', ChequeSchema, 'legal_cheques')
 
 // ── PVC register ──
-export const PVC_STATUSES = ['Active', 'Pending', 'Not Generated', 'Signature Pending'] as const
-export type PvcDoc = { pvcId: string; siteId: string; siteLoi: string; atmId: string; frId: string; franchiseName: string; mobileNumber: string; model: string; email: string; pvcDate: string; expiryDate: string; status: (typeof PVC_STATUSES)[number]; fileId?: string; fileName?: string; fileSizeKb?: number; remark: string; deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string; createdBy: string; updatedBy?: string; createdAt: Date; updatedAt: Date }
+/** Expired is set by the daily PVC job. Active and Expired records are LOCKED (no edit / delete; request a modification). */
+export const PVC_STATUSES = ['Active', 'Pending', 'Not Generated', 'Signature Pending', 'Expired'] as const
+export const PVC_LOCKED_STATUSES: readonly string[] = ['Active', 'Expired']
+export type PvcSnapshot = { pvcDate: string; expiryDate: string; status: string; fileId?: string; fileName?: string; fileSizeKb?: number; remark: string; at: Date; by: string; reason: string }
+export type PvcDoc = { pvcId: string; siteId: string; siteLoi: string; atmId: string; frId: string; franchiseName: string; mobileNumber: string; model: string; email: string; pvcDate: string; expiryDate: string; status: (typeof PVC_STATUSES)[number]; fileId?: string; fileName?: string; fileSizeKb?: number; remark: string; personId?: string; versions?: PvcSnapshot[]; modificationReason?: string; deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string; createdBy: string; updatedBy?: string; createdAt: Date; updatedAt: Date }
 const PvcSchema = new Schema<PvcDoc>(
   {
     pvcId: { type: String, required: true, unique: true },
@@ -212,6 +217,11 @@ const PvcSchema = new Schema<PvcDoc>(
     fileName: String,
     fileSizeKb: Number,
     remark: String,
+    /** Person-level PVC record (pvc_persons) this site certificate belongs to, when linked. */
+    personId: { type: String, index: true, sparse: true },
+    /** Locked values kept when a modification was requested (history; never overwritten). */
+    versions: [{ _id: false, pvcDate: String, expiryDate: String, status: String, fileId: String, fileName: String, fileSizeKb: Number, remark: String, at: Date, by: String, reason: String }],
+    modificationReason: String,
     deleted: { type: Boolean, default: false },
     deletedAt: Date,
     deletedBy: String,

@@ -145,7 +145,7 @@ describe('complaints', () => {
     const engList = await api().get(`${P}/complaints`).set(auth(T.eng))
     expect(engList.body.items.every((x: any) => x.owner === 'EMP-014')).toBe(true)
     expect((await api().post(`${P}/complaints/${id}/close`).set(auth(T.mis)).send({ hdValidation: true })).status).toBe(403) // MIS Team: Complaints view / export only
-    expect((await api().post(`${P}/complaints/${id}/close`).set(auth(T.ops)).send({ hdValidation: true })).status).toBe(409) // Operations Team may close (ceiling), but only a resolved complaint
+    expect((await api().post(`${P}/complaints/${id}/close`).set(auth(T.ops)).send({ hdValidation: true })).status).toBe(403) // §17 matrix: Complaint Verify (close) is CRM / Admin only — Operations Exec has no Verify
     expect((await api().post(`${P}/complaints/${id}/close`).set(auth(T.admin)).send({ hdValidation: true })).status).toBe(409)
     expect((await api().post(`${P}/complaints/${id}/resolve`).set(auth(T.eng)).send({ outcome: 'Resolved', note: 'Router replaced', downtimeH: 5 })).body.status).toBe('Resolved')
     expect((await api().post(`${P}/complaints/${id}/close`).set(auth(T.admin)).send({ hdValidation: false })).body.error.code).toBe('VALIDATION_REQUIRED')
@@ -167,7 +167,7 @@ describe('complaints', () => {
     await runComplaintSla()
     let d = await api().get(`${P}/complaints/${id}`).set(auth(T.ops))
     expect(d.body).toMatchObject({ escalationLevel: 2, slaBreached: true, slaState: 'Breached' })
-    expect(d.body.escalations[0].to).toBe('Service Manager')
+    expect(d.body.escalations[0].to).toMatch(/^.+ \(.+\)$/) // central hierarchy: "<person up the owner chain> (<L2 designation from Setup>)"
     expect((await runComplaintSla()).escalated).toBe(0)
     await runComplaintSla(Date.now() + 10 * 3600_000)
     d = await api().get(`${P}/complaints/${id}`).set(auth(T.ops))

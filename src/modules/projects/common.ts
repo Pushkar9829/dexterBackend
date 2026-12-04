@@ -1,5 +1,6 @@
 // Shared helpers for the Business modules (legal, projects, onboarding, hrms, tasks, broadcast, mail, reports, privacy).
 import type { NextFunction, Request, Response } from 'express'
+import mongoose from 'mongoose'
 import type { Action, AppModule } from '../../config/constants.js'
 import { pushTargets } from '../devices/push.js'
 import { nextId, nextSeq } from '../../db/counter.js'
@@ -11,11 +12,16 @@ import { canIn } from '../rbac/service.js'
 import { Site, type SiteDoc } from '../sites/model.js'
 import { Notification } from '../workflow/model.js'
 
-/** Resolve a Site Master site by Site ID or ATM ID (every business record references the site master). */
+/** Resolve a Site Master site by Site ID, ATM ID or Site/LOI Number (every business record references the site master). */
 export async function resolveSite(ref: string): Promise<SiteDoc> {
   const key = String(ref ?? '').trim()
   if (!key) throw badRequest('Site ID / ATM ID is required', undefined, 'SITE_REQUIRED')
-  const s = await Site.findOne({ $or: [{ siteId: key }, { atmId: key.toUpperCase() }] }, null, sess()).lean<SiteDoc>()
+  let s = await Site.findOne({ $or: [{ siteId: key }, { atmId: key.toUpperCase() }] }, null, sess()).lean<SiteDoc>()
+  if (!s) {
+    // Site/LOI Number (§2, §5.2): the LOI given at onboarding also identifies the site
+    const p = await mongoose.connection.collection('projects').findOne({ loiNumber: new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }, { projection: { siteId: 1 }, ...sess() })
+    if (p?.siteId) s = await Site.findOne({ siteId: p.siteId }, null, sess()).lean<SiteDoc>()
+  }
   if (!s) throw badRequest(`Site ${key} is not in the Site Master`, { ref: key }, 'SITE_NOT_FOUND')
   return s
 }

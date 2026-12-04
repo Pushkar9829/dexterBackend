@@ -229,7 +229,7 @@ describe('#15 masked account numbers are never written back', () => {
 describe('#16 soft deletes (reason, audit, rights)', () => {
   it('Legal Team soft-deletes cheque / PVC / other-document records', async () => {
     const cheque = (await LegalCheque.findOne({ deleted: false }).lean())!
-    const pvc = (await LegalPvc.findOne({ deleted: false }).lean())!
+    const pvc = (await LegalPvc.findOne({ deleted: false, status: { $nin: ['Active', 'Expired'] } }).lean())! // Active / Expired PVCs are locked
     const other = (await LegalOtherDoc.findOne({ deleted: false }).lean())!
     for (const [path, id] of [['cheques', cheque.chequeId], ['pvc', pvc.pvcId], ['other-docs', other.otherId]] as const) {
       expect((await api().delete(`${P}/legal/${path}/${id}`).set(auth(legal)).send({})).body.error.code).toBe('VALIDATION_ERROR')

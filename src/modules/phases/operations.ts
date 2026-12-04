@@ -6,6 +6,7 @@ import { alfRouter, alfSelfRouter } from '../alf/routes.js'
 import { seedAlf } from '../alf/seed.js'
 import { cashLoadingRouter, cashLoadingSelfRouter } from '../cashloading/routes.js'
 import { cbrRouter, cbrSelfRouter } from '../cbr/routes.js'
+import { cashSubmissionRouter, cashSubmissionSelfRouter } from '../cbr/indentSubmissions.js'
 import { seedCashMasters } from '../cbr/seed.js'
 import { eodRouter, eodSelfRouter } from '../eod/routes.js'
 import { seedEod, seedMonthlyEodOct } from '../eod/seed.js'
@@ -20,12 +21,14 @@ export function mount(api: Router): void {
   api.use('/alf', alfRouter)
   api.use('/eod', eodRouter)
   api.use('/forecast', forecastRouter)
+  api.use('/cash-submissions', cashSubmissionRouter) // franchise app indent / withdrawal submissions (CBR / Cash Loading View)
   // franchise self-service (the phase-1 /my router already limits /my/* to Franchisee users)
   api.use('/my/cbr', cbrSelfRouter)
   api.use('/my/cash-loading', cashLoadingSelfRouter)
   api.use('/my/alf', alfSelfRouter)
   api.use('/my/eod', eodSelfRouter)
   api.use('/my/forecast', forecastSelfRouter)
+  api.use('/my/cash-submissions', cashSubmissionSelfRouter) // §2.1 daily indent + cash withdrawal from the franchise app
 }
 
 export async function seed(_opts: { reset?: boolean } = {}): Promise<Record<string, number>> {

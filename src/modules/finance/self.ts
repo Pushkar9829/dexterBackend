@@ -15,6 +15,7 @@ import { acChangeRequests } from './accounts/index.js'
 import { clf, CLF_PAYMENT_TYPES, CLF_STATUS } from './clf/index.js'
 import { FIN_STATUSES } from './engine.js'
 import { gstInvoices } from './gst/index.js'
+import { myGroup } from './groups.js'
 import { DEPOSIT_CATEGORIES, SD_PAYMENT_TYPES, sd } from './sd/index.js'
 import { GSTIN_RE } from '../../providers/gsp.js'
 import { zAcc, zFy, zIfsc, zMobile, zPan, zText, zUtr } from './shared.js'
@@ -126,6 +127,8 @@ async function ownFiles(req: Request, ids: string[]) {
 const VIEW = { _id: 0, recordId: 1, module: 1, status: 1, data: 1, siteId: 1, atmId: 1, frId: 1, version: 1, rejectReason: 1, approvedAt: 1, createdAt: 1, updatedAt: 1, 'ext.irn': 1, 'ext.irnStatus': 1 } as const
 
 export const myFinanceRouter = Router()
+/** Director view of the franchise's PAN group (Finance spec Part 2). */
+myFinanceRouter.get('/group', myGroup)
 myFinanceRouter.get('/summary', async (req, res) => {
   const frId = frOf(req)
   const out: Record<string, Record<string, number>> = {}

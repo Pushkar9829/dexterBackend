@@ -7,6 +7,7 @@ import { audit } from '../audit/service.js'
 import { Employee } from '../employees/model.js'
 import { bizId, notifyRecipients } from '../projects/common.js'
 import { canIn } from '../rbac/service.js'
+import { assertPvcCompliance } from '../legal/pvcService.js'
 import { activeEmployee, getConfig, emitWorkflow } from '../workflow/service.js'
 import { DEPTS, REGIONS, WorkTask, type PersonRef, type TaskStatus, type WorkTaskDoc } from './model.js'
 
@@ -158,6 +159,7 @@ export async function createTask(x: CreateTaskInput) {
     for (const b of x.blockedBy ?? []) if (!(await WorkTask.exists({ taskId: b }).session(sess().session ?? null))) throw badRequest(`Blocking task ${b} not found`, undefined, 'BLOCKER_NOT_FOUND')
     const cfg = await getConfig()
     const assignee = await person(x.assigneeId)
+    if (assignee?.employeeId) await assertPvcCompliance(assignee.employeeId, 'task.assign') // PVC policy (Restricted / Hard block)
     const approver = (await person(x.approverId)) ?? (x.kind && x.kind !== 'Ad-hoc' ? undefined : await person(cfg.approverEmployeeId))
     const taskId = await bizId('WORKTASK', 'WT', 4, 1000)
     const tatHours = Math.max(1, Math.ceil((due.getTime() - Date.now()) / HOUR))
@@ -183,6 +185,7 @@ export async function reassign(taskId: string, toId: string | undefined, reason:
     const t = await load(taskId)
     if (t.status === 'Closed') throw conflict('Task is closed', 'INVALID_STATE')
     const to = await person(toId)
+    if (to?.employeeId) await assertPvcCompliance(to.employeeId, 'task.assign') // PVC policy (Restricted / Hard block)
     if (to?.employeeId === t.assignee?.employeeId) throw badRequest('Task is already assigned to this person', undefined, 'NO_CHANGE')
     const from = t.assignee?.name ?? 'Unassigned'
     t.assignee = to

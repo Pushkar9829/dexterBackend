@@ -28,18 +28,18 @@ export const FUNDING_MODELS: FundingModel[] = ['Full Funding', 'Self Funding', '
 // ── Operations permission guard ─────────────────────────────────────────
 const MATRIX = defaultOpsMatrix()
 /**
- * Operations matrix guard (Operations spec §17) using the default matrix + RBAC_TO_OPS mapping.
- * `roles` lists extra RBAC roles allowed regardless of the matrix (e.g. Engineer for complaint updates).
- * Uses the live opsperm check (DB-editable matrix, per-user ops roles and overrides, global action ceiling).
+ * Operations matrix guard (Operations spec §17): passes when the user holds ANY of `actions` on `module` in the live
+ * (DB-editable) matrix, with per-employee role mapping, per-user Grant / Revoke overrides and the global action right as
+ * ceiling. No ERP-role bypass: every caller goes through the matrix (an empty `actions` list means Control).
+ * Role resolution (opsperm/service opsRolesOf): an explicit per-employee mapping wins; without one the documented
+ * RBAC_TO_OPS default applies (intended default, editable per employee in Operations › Permissions).
  */
-export function opsGuard(module: OpsModule, actions: OpsAction[], opts: { roles?: Role[] } = {}) {
-  // Same check as requireOps: editable §17 matrix + per-employee overrides AND the global action right (ceiling).
+export function opsGuard(module: OpsModule, actions: OpsAction[]) {
   return async (req: Request, _res: Response, next: NextFunction) => {
     const a = req.auth
     if (!a) throw unauthorized()
-    if (opts.roles?.includes(a.role)) return next()
     for (const act of actions.length ? actions : (['Control'] as OpsAction[])) if (await opsAllowedLive({ role: a.role, employeeId: a.employeeId }, module, act)) return next()
-    throw forbidden(`Your role (${a.role}) cannot ${actions.join(' / ').toLowerCase()} in ${module}.`, 'OPS_FORBIDDEN', { module, actions })
+    throw forbidden(`Your role (${a.role}) cannot ${(actions.length ? actions : ['Control']).join(' / ').toLowerCase()} in ${module}.`, 'OPS_FORBIDDEN', { module, actions })
   }
 }
 /** Static default-matrix check (used for display / non-request contexts). */

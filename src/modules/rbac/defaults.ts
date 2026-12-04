@@ -49,6 +49,9 @@ export function defaultModuleRights(): ModuleRights {
     'Project Head': ['View', 'Approve', 'Reject', 'Export', 'Download'],
     'Sub-Admin': ['View', 'Create', 'Edit', 'Download'],
     'Project Team': VD,
+    // field roles work on sites and complaints; legal documents are not part of their job (menu hides Legal too)
+    'Field Officer / Team Leader': [],
+    Engineer: [],
     Franchisee: [],
   })
   r.Finance = row({
@@ -56,6 +59,9 @@ export function defaultModuleRights(): ModuleRights {
     'Sub-Admin': ['View', 'Export', 'Download'],
     'MIS Team': ['View', 'Create', 'Export', 'Download', 'Print'],
     'Project Head': VD,
+    // field roles have no finance work (menu hides Finance & Accounts too)
+    'Field Officer / Team Leader': [],
+    Engineer: [],
     Franchisee: [],
   })
   r.Onboarding = row({
@@ -140,7 +146,9 @@ export function defaultOpsMatrix(): OpsMatrix {
   m['WLA Statement'] = row(['Upload', 'View Own'], ['Verify', 'View'], ['View', 'Process'], [], ['Control'])
   m['TDS Letter'] = row(['View Own', 'Download'], ['Upload', 'View'], ['Upload', 'Review', 'View'], [], ['Control'])
   m['Transaction Data'] = row(['View Own'], ['Create', 'View'], ['View'], ['View'], ['Control'])
-  m['Postal / Courier'] = row([], ['View'], ['View'], ['View'], ['Control'])
+  // spec: "as authorized" for CRM / Finance / Operations — default authorisation: the CRM and Operations dak desks record
+  // and update dak (Create / Process); Finance views; Admin controls (outward approval). Edit per employee as needed.
+  m['Postal / Courier'] = row([], ['View', 'Create', 'Process'], ['View'], ['View', 'Create', 'Process'], ['Control'])
   m['Field Transaction Dispute'] = row(['Raise', 'View Own'], ['Verify', 'View'], ['View'], ['Process', 'View'], ['Approve', 'View'])
   m['Chargeback Dispute'] = row(['Respond', 'View Own'], ['Verify', 'Process', 'View'], ['Review', 'View'], ['Process', 'View'], ['Approve', 'View'])
   m.Forecasting = row(['View Own'], ['View'], ['View', 'Analyze'], ['View'], ['Control'])
@@ -156,6 +164,12 @@ export const DEFAULT_OPS_USER_ROLES: Record<string, OpsRole[]> = {
   'EMP-006': ['Operations Executive'], 'EMP-007': ['Finance Executive'], 'EMP-008': ['Finance Executive'], 'EMP-012': ['CRM Executive'],
 }
 
+/**
+ * Default Operations role for an ERP role, used ONLY when the employee has no explicit mapping in
+ * Operations › Permissions (DEFAULT_OPS_USER_ROLES / ops_permissions.userRoles). This is the intended, documented
+ * default (§17 note: permissions configurable per role); roles not listed (Project Head, Project Team, Legal Team,
+ * Engineer) have no Operations access unless an employee mapping or a Grant override is added.
+ */
 export const RBAC_TO_OPS: Partial<Record<Role, OpsRole>> = {
   'Super Admin': 'Admin',
   Admin: 'Admin',
@@ -177,3 +191,15 @@ export const OPS_TO_GLOBAL: Record<OpsAction, Action> = {
 export const DEFAULT_DATA_SCOPE: Record<Role, 'Company' | 'Franchise'> = Object.fromEntries(
   ROLES.map((r) => [r, r === 'Franchisee' ? 'Franchise' : 'Company']),
 ) as Record<Role, 'Company' | 'Franchise'>
+
+// ── Projects / Site Installation functional roles (Site spec §6.1, §11) ──
+// Assigned per employee like DEFAULT_OPS_USER_ROLES; NOT login roles. Login roles with full Master Data access
+// (Super Admin / Admin / Project Head) act as "authorized role" for every step; other staff need the functional role.
+export const PROJECT_FUNCTIONAL_ROLES = ['Project Executive', 'CRM Executive', 'Onboarding Executive'] as const
+export type ProjectFunctionalRole = (typeof PROJECT_FUNCTIONAL_ROLES)[number]
+export const DEFAULT_PROJECT_USER_ROLES: Record<string, ProjectFunctionalRole[]> = {
+  'EMP-009': ['Project Executive', 'CRM Executive', 'Onboarding Executive'],
+  'EMP-010': ['Project Executive', 'Onboarding Executive'],
+  'EMP-005': ['CRM Executive'],
+  'EMP-006': ['CRM Executive'],
+}

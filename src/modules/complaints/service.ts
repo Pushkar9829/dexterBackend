@@ -9,18 +9,17 @@ import { audit } from '../audit/service.js'
 import { activeEmployee, emitWorkflow } from '../workflow/service.js'
 import { assertOwnSite, assertVisible, franchiseName, hist, isFranchisee, resolveSite } from '../opsintel/shared.js'
 import {
-  CATEGORIES, channelFor, Complaint, DEFAULT_COMPONENT, DEPARTMENT_FOR, ESCALATION_MATRIX, MaintenanceTask, RESPONSE_MIN,
+  CATEGORIES, channelFor, Complaint, DEFAULT_COMPONENT, DEPARTMENT_FOR, MaintenanceTask, RESPONSE_MIN,
   type ComplaintDoc, type Department, type Priority,
 } from './model.js'
 import { complaintSlaHoursFor } from './sla.js'
+import { escalationTarget } from './escalation.js'
 
 export type ComplaintInput = {
   atmOrSite: string; category: string; subcategory: string; priority: Priority; title: string; details: string; reportingAuthority?: string; component?: string; department?: Department
   impact?: 'Down' | 'Degraded' | 'None'; attachments?: string[]; receivedAt?: Date
 }
 const vars = (c: Pick<ComplaintDoc, 'siteId' | 'atmId' | 'franchiseName' | 'status' | 'subStatus'>) => ({ Site_ID: c.siteId, ATM_ID: c.atmId, Franchise_Name: c.franchiseName, Current_Status: `${c.status} · ${c.subStatus}` })
-/** Escalation targets by level (Operations hierarchy): L1 owner, L2 Team Leader, L3 Operations Head. */
-const ESCALATE_TO: Record<number, string> = { 2: 'EMP-004', 3: 'EMP-003' }
 
 export async function loadComplaint(id: string, req?: Request) {
   const c = await Complaint.findOne({ complaintId: id }, null, sess())
@@ -107,13 +106,13 @@ export async function resolveComplaint(id: string, r: { outcome: 'Resolved' | 'P
     if (!c.owner) throw conflict('Assign the complaint before resolving it', 'NOT_ASSIGNED')
     const a = currentActor()
     if (a.role === 'Engineer' && c.owner !== a.employeeId) throw forbidden('Only the assigned engineer can resolve this complaint', 'NOT_ASSIGNED')
-    c.resolution = { ...r, at: new Date(), by: a.name }
+    c.resolution = { ...r, at: new Date(), by: a.name, byId: a.userId }
     c.status = 'Resolved'
-    c.subStatus = 'Resolved'
+    c.subStatus = 'Pending CRM verification'
     c.history.push(hist(`Resolved (${r.outcome}): ${r.note}`))
     await c.save(sess())
     await audit({ entity: 'Complaint', ref: c.complaintId, action: 'Complaint resolved', detail: r.outcome })
-    await emitWorkflow({ module: 'Complaint', event: 'Verify', refId: c.complaintId, frId: c.frId, vars: vars(c), nextAction: { title: `Validate resolution and close complaint ${c.complaintId}`, dueHours: 24, priority: c.priority } })
+    await emitWorkflow({ module: 'Complaint', event: 'Verify', refId: c.complaintId, frId: c.frId, vars: vars(c), nextAction: { title: `CRM verify resolution of complaint ${c.complaintId} (close or return)`, dueHours: 24, priority: c.priority } })
     return c.toObject()
   })
 }
@@ -126,17 +125,40 @@ export async function closeComplaint(id: string, b: { hdValidation: boolean; frS
     if (!b.hdValidation) throw badRequest('HD validation is required to close a complaint', undefined, 'VALIDATION_REQUIRED')
     if (c.resolution?.outcome === 'Not resolved' && !b.note) throw badRequest('Closing an unresolved complaint needs a note', undefined, 'NOTE_REQUIRED')
     const a = currentActor()
-    if (c.resolution?.by === a.name && a.role === 'Engineer') throw forbidden('Maker-checker: the resolving engineer cannot close the complaint', 'MAKER_CHECKER')
+    // maker-checker: whoever resolved the complaint cannot verify / close it (any role)
+    if ((c.resolution?.byId && c.resolution.byId === a.userId) || (!c.resolution?.byId && c.resolution?.by === a.name)) throw forbidden('Maker-checker: the user who resolved the complaint cannot verify and close it', 'MAKER_CHECKER')
     c.status = 'Closed'
     c.hdValidation = true
     c.frSignOff = b.frSignOff
     c.closedAt = new Date()
     c.closedBy = a.name
     c.slaMet = (c.resolution?.at ?? c.closedAt).getTime() <= c.slaDueAt.getTime()
-    c.history.push(hist(`Closed${b.frSignOff ? ' with FR sign-off' : ''}${b.note ? ` — ${b.note}` : ''} · SLA ${c.slaMet ? 'met' : 'missed'}`))
+    c.subStatus = 'Closed'
+    c.history.push(hist(`CRM verified and closed${b.frSignOff ? ' with FR sign-off' : ''}${b.note ? ` — ${b.note}` : ''} · SLA ${c.slaMet ? 'met' : 'missed'}`))
     await c.save(sess())
     await audit({ entity: 'Complaint', ref: c.complaintId, action: 'Complaint closed', detail: `SLA ${c.slaMet ? 'met' : 'missed'}` })
     await emitWorkflow({ module: 'Complaint', event: 'Close', refId: c.complaintId, frId: c.frId, vars: vars(c) })
+    return c.toObject()
+  })
+}
+
+/** CRM verification returns the resolution to Operations (reason mandatory): back to Open, SLA keeps running. */
+export async function returnComplaint(id: string, reason: string) {
+  return withTransaction(async () => {
+    const c = await loadComplaint(id)
+    if (c.status !== 'Resolved') throw conflict('Only a resolved complaint can be returned', 'INVALID_STATE')
+    if (reason.trim().length < 3) throw badRequest('A reason is mandatory to return the resolution', undefined, 'REASON_REQUIRED')
+    const a = currentActor()
+    if (c.resolution?.byId && c.resolution.byId === a.userId) throw forbidden('Maker-checker: the user who resolved the complaint cannot verify it', 'MAKER_CHECKER')
+    c.crmReturns = [...(c.crmReturns ?? []), { at: new Date(), by: a.name, byId: a.userId, reason: reason.trim(), resolution: c.toObject().resolution }]
+    c.status = 'Open'
+    c.subStatus = 'Returned by CRM'
+    c.resolution = undefined
+    c.history.push(hist(`Returned by CRM verification: ${reason.trim()}`))
+    await c.save(sess())
+    await audit({ entity: 'Complaint', ref: c.complaintId, action: 'Complaint returned by CRM verification', detail: reason.trim() })
+    const hoursLeft = Math.max(1, Math.round((c.slaDueAt.getTime() - Date.now()) / HOUR))
+    await emitWorkflow({ module: 'Complaint', event: 'Return', refId: c.complaintId, frId: c.frId, vars: vars(c), nextAction: { title: `Rework complaint ${c.complaintId} (returned by CRM): ${reason.trim()}`.slice(0, 200), ownerId: c.owner, dueHours: hoursLeft, priority: c.priority } })
     return c.toObject()
   })
 }
@@ -182,15 +204,17 @@ export async function runComplaintSla(nowMs = Date.now()) {
         const late = nowMs - c.slaDueAt.getTime()
         const level = late >= (c.slaHours / 2) * HOUR ? 3 : 2
         if (level <= c.escalationLevel) return false
-        const to = ESCALATION_MATRIX[c.department]?.[level - 1] ?? 'Operations Head'
-        const note = `SLA (${c.slaHours} h) breached by ${Math.round(late / HOUR)} h — escalated to L${level} (${to})`
+        // central hierarchy: the level-th person up the owner's reporting chain + Complaint escalation contacts
+        const target = await escalationTarget(c, level)
+        const to = target.to
+        const note = `SLA (${c.slaHours} h) breached by ${Math.round(late / HOUR)} h — escalated to L${level} (${to})${target.contacts.length ? ` · contacts ${target.contacts.join(', ')}` : ''}`
         c.slaBreached = true
         c.escalationLevel = level
         c.escalations.push({ level, at: new Date(nowMs), note, to })
         c.history.push({ at: new Date(nowMs), by: 'System', text: note })
         await c.save(sess())
         await audit({ entity: 'Complaint', ref: complaintId, action: 'Complaint SLA escalation', detail: note, actor: SYSTEM_ACTOR })
-        await emitWorkflow({ module: 'Complaint', event: 'Overdue', refId: complaintId, frId: c.frId, vars: vars(c), nextAction: { title: `SLA BREACH L${level}: complaint ${complaintId} (${c.atmId})`, ownerId: ESCALATE_TO[level], dueHours: 4, priority: 'Critical' } })
+        await emitWorkflow({ module: 'Complaint', event: 'Overdue', refId: complaintId, frId: c.frId, vars: vars(c), nextAction: { title: `SLA BREACH L${level}: complaint ${complaintId} (${c.atmId})`, ownerId: target.ownerId, dueHours: 4, priority: 'Critical' } })
         return true
       })
       if (did) escalated++

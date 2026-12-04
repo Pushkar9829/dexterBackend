@@ -5,6 +5,9 @@ import { notFound } from '../../lib/errors.js'
 import { escapeRegex, paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { requireAction, requireMasterAccess } from '../../middleware/rbac.js'
+import { BizProject } from '../projects/model.js'
+import { requireInstall } from '../projects/roles.js'
+import { assertLoiFree, saveProject } from '../projects/service.js'
 import { LEGAL_DOCS, LEGAL_FINAL, LEGAL_UPLOAD, LEGAL_VERIFICATION, STEP_STATUSES, Site } from './model.js'
 import { listProjection, projectSite } from './projection.js'
 import * as svc from './service.js'
@@ -34,10 +37,13 @@ const createBody = z.object({
   address: z.string().trim().min(2).max(300),
   state: z.string().trim().min(2).max(60),
   district: z.string().trim().min(2).max(60),
+  city: z.string().trim().min(2).max(60).optional(),
   pin: z.string().regex(/^\d{6}$/),
   investment: z.number().int().min(0).optional(),
+  /** Site/LOI Number given at onboarding (spec §2, §4.4) — kept on the project overlay, unique when filled. */
+  loiNumber: z.string().trim().min(3).max(40).optional(),
 })
-const baseUpdate = createBody.omit({ siteId: true, frId: true }).partial().extend({ operational: z.boolean().optional(), monthlyTxns: z.number().int().min(0).optional() }).strict()
+const baseUpdate = createBody.omit({ siteId: true, frId: true, loiNumber: true }).partial().extend({ operational: z.boolean().optional(), monthlyTxns: z.number().int().min(0).optional() }).strict()
 
 const listQuery = paginationQuery.extend({
   frId: z.string().optional(),
@@ -52,7 +58,8 @@ sitesRouter.get('/', requireMasterAccess(...ALL_PARTS), validate({ query: listQu
   const filter = { ...pickFilters(q, ['frId', 'state', 'siteType', 'installation']), ...(q.operational ? { operational: q.operational === 'true' } : {}), ...textFilter(q.q, ['siteId', 'atmId', 'projectId', 'location', 'frId']) }
   const page = await paginate(Site, filter, q, { defaultSort: 'siteId', projection: listProjection(part(req)) })
   await svc.withAtmMapping(page.items)
-  res.json({ ...page, access: part(req), items: page.items.map((s) => projectSite(s, part(req))) })
+  const lois = new Map((await BizProject.find({ siteId: { $in: page.items.map((s) => s.siteId) } }, { siteId: 1, loiNumber: 1 }).lean()).map((p) => [p.siteId, p.loiNumber]))
+  res.json({ ...page, access: part(req), items: page.items.map((s) => ({ ...projectSite(s, part(req)), loiNumber: lois.get(s.siteId) ?? '' })) })
 })
 /** Master Data overview / analytics — Admin and Project Head only ('full'). */
 sitesRouter.get('/overview', requireMasterAccess(), async (_req, res) => {
@@ -87,11 +94,17 @@ sitesRouter.get('/:siteId', requireMasterAccess(...ALL_PARTS), async (req, res) 
   const s = await Site.findOne({ siteId: String(req.params.siteId) }).lean()
   if (!s) throw notFound('Site')
   await svc.withAtmMapping([s])
-  res.json({ access: part(req), site: projectSite(s, part(req)) })
+  const loiNumber = (await BizProject.findOne({ siteId: s.siteId }, { loiNumber: 1 }).lean())?.loiNumber ?? ''
+  res.json({ access: part(req), site: { ...projectSite(s, part(req)), loiNumber } })
 })
 
-sitesRouter.post('/', requireMasterAccess('project'), requireAction('Create'), validate({ body: createBody }), async (req, res) => {
-  res.status(201).json(projectSite(await svc.createSite(req.valid.body), part(req)))
+// §6.1 master data creation: Onboarding Executive (functional role) or an authorized (full-access) user
+sitesRouter.post('/', requireMasterAccess('project'), requireAction('Create'), requireInstall('CreateSite'), validate({ body: createBody }), async (req, res) => {
+  const { loiNumber, ...input } = req.valid.body
+  if (loiNumber) await assertLoiFree(loiNumber)
+  const site = await svc.createSite(input)
+  if (loiNumber) await saveProject(site.siteId, { loiNumber })
+  res.status(201).json({ ...projectSite(site, part(req)), loiNumber: loiNumber ?? '' })
 })
 sitesRouter.patch('/:siteId', requireMasterAccess('project'), requireAction('Edit'), validate({ body: baseUpdate }), async (req, res) => {
   res.json(projectSite(await svc.updateSiteBase(String(req.params.siteId), req.valid.body), part(req)))

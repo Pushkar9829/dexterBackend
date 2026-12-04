@@ -17,8 +17,9 @@ import {
 
 export const courierRouter = Router()
 const VIEW = opsGuard('Postal / Courier', ['View'])
-// Dak desk work: Operations / CRM (Sub-Admin) staff + Admin (Control). Approval of outward dak: Admin only.
-const WRITE = opsGuard('Postal / Courier', [], { roles: ['Operations Team', 'Sub-Admin'] })
+// Dak desk work: §17 matrix Create / Process on Postal / Courier (default: CRM + Operations desks) or Control (Admin).
+// Approval of outward dak: Control only.
+const WRITE = opsGuard('Postal / Courier', ['Create', 'Process'])
 const APPROVE = opsGuard('Postal / Courier', [])
 const HIDE = { _id: 0 } as const
 const ev = (action: string, extra: Partial<CustodyEvent> = {}): CustodyEvent => ({ at: new Date(), by: currentActor().name, action, ...extra })

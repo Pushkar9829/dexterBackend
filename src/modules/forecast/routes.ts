@@ -27,6 +27,7 @@ forecastRouter.get('/cash/suggest', requireOps('Forecasting', 'View'), validate(
   const q = req.valid.query
   res.json(await svc.suggestIndent(q.kind, q.atmId, q.date, q.morningBalancePaise))
 })
+forecastRouter.get('/business', requireOps('Forecasting', 'View'), validate({ query: z.object({ month: z.string().regex(/^\d{4}-\d{2}$/).optional(), funding: z.enum(['Full Funding', 'Self Funding', 'Business Model', 'CRA']).optional(), frId: z.string().max(40).optional() }) }), async (req, res) => res.json(await svc.businessForecast(req.valid.query)))
 forecastRouter.post('/cash', requireOps('Forecasting', 'Analyze'), validate({ body: fcBody }), async (req, res) => res.status(201).json(await svc.createForecast(req.valid.body)))
 forecastRouter.patch('/cash/:id', requireOps('Forecasting', 'Analyze'), validate({ body: fcPatch }), async (req, res) => res.json(await svc.updateForecast(String(req.params.id), req.valid.body)))
 forecastRouter.post('/cash/submit', requireOps('Forecasting', 'Analyze'), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.bulkForecastStatus(req.valid.body.ids, 'Submitted')))

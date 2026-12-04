@@ -85,7 +85,7 @@ export async function seedDemoFields(): Promise<Record<string, number>> {
       Object.assign(set, { fileId, fileName, fileSizeKb: 212 + (Number(hashNum(p.pvcId, 3)) % 300) })
       pvcFiles++
     }
-    if (!p.remark) set.remark = { Active: 'Certificate verified with the issuing police station', 'Signature Pending': 'Certificate received — franchisee signature pending', 'Not Generated': 'Application not yet filed by the franchisee', Pending: 'Applied at the local police station; awaiting issue' }[p.status] ?? 'Recorded'
+    if (!p.remark) set.remark = { Active: 'Certificate verified with the issuing police station', 'Signature Pending': 'Certificate received — franchisee signature pending', 'Not Generated': 'Application not yet filed by the franchisee', Pending: 'Applied at the local police station; awaiting issue' , Expired: 'Certificate expired — renewal required'}[p.status] ?? 'Recorded'
     if (Object.keys(set).length) await LegalPvc.updateOne({ pvcId: p.pvcId }, { $set: set }, { timestamps: false })
   }
   if (pvcFiles) counts.pvcFiles = pvcFiles

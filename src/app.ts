@@ -23,10 +23,12 @@ import { netregRouter } from './modules/netreg/routes.js'
 import { apnaAppRouter } from './modules/apnaapp/routes.js'
 import { myDevicesRouter } from './modules/devices/push.js'
 import { myRouter } from './modules/me/routes.js'
+import { myPvcRouter } from './modules/legal/pvcRoutes.js'
 import { rbacRouter } from './modules/rbac/routes.js'
 import { securityRouter } from './modules/security/routes.js'
 import { settingsRouter } from './modules/settings/routes.js'
 import { sitesRouter } from './modules/sites/routes.js'
+import { fundingChangeRouter } from './modules/sites/fundingChange.js'
 import { supportRouter } from './modules/support/routes.js'
 import { exitsRouter, transfersRouter } from './modules/transfers/routes.js'
 import { usersRouter } from './modules/users/routes.js'
@@ -78,6 +80,7 @@ export function createApp() {
   api.use('/files', filesRouter)
   api.use('/notifications', notificationsRouter)
   api.use('/my/devices', myDevicesRouter) // any signed-in user (before the franchise-only /my router)
+  api.use('/my/pvc', myPvcRouter) // "My PVC": every signed-in user's own PVC (staff and franchisees), before the franchise-only /my router
   api.use('/my', myRouter)
   api.use('/support', supportRouter) // support tickets: any signed-in user (own tickets); desk = Super Admin / Admin / Sub-Admin
 
@@ -90,6 +93,7 @@ export function createApp() {
   api.use('/apna-app', blockFranchisee, apnaAppRouter) // Franchise View / Create / Edit / Delete
   api.use('/settings', blockFranchisee, settingsRouter) // company settings: GET any staff, PUT Super Admin / Admin
   api.use('/sites', blockFranchisee, sitesRouter)
+  api.use('/site-funding-changes', blockFranchisee, fundingChangeRouter) // Site Master funding-model change control (maker-checker, effective date)
   api.use('/transfers', blockFranchisee, transfersRouter)
   api.use('/exits', blockFranchisee, exitsRouter)
   api.use('/workflow', blockFranchisee, workflowRouter)

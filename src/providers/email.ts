@@ -37,7 +37,7 @@ export class SmtpEmailProvider implements EmailProvider {
   }
   async send(msg: EmailMessage): Promise<SendResult> {
     try {
-      const info = await this.transporter.sendMail({ from: env.EMAIL_FROM, to: msg.to, cc: msg.cc, bcc: msg.bcc, subject: msg.subject, text: msg.text, html: msg.html })
+      const info = await this.transporter.sendMail({ from: env.EMAIL_FROM, to: msg.to, cc: msg.cc, bcc: msg.bcc, subject: msg.subject, text: msg.text, html: msg.html, attachments: (msg as { attachments?: { filename: string; content: Buffer | string; contentType?: string }[] }).attachments })
       return { ok: true, providerId: info.messageId }
     } catch (err) {
       logger.error({ err }, 'SMTP send failed')

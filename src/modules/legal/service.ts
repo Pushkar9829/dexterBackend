@@ -1,5 +1,5 @@
 import { sess, withTransaction } from '../../db/transaction.js'
-import { currentActor } from '../../lib/context.js'
+import { currentActor, getContext } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { DAY } from '../../lib/misc.js'
 import { esignProvider } from '../../providers/esign.js'
@@ -13,7 +13,7 @@ import { Task } from '../workflow/model.js'
 import { emitWorkflow } from '../workflow/service.js'
 import { escapeRegex } from '../../lib/pagination.js'
 import {
-  DOC_META, DOC_SEQUENCE, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc, LegalSiteProfile, OTHER_REASON_STATUSES, SITE_LEGAL_KEY,
+  DOC_META, DOC_SEQUENCE, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc, LegalSiteProfile, OTHER_REASON_STATUSES, PVC_LOCKED_STATUSES, SITE_LEGAL_KEY,
   type AuditSource, type ChequeDoc, type CourierEntry, type DocKind, type LegalDocDoc, type OtherDocDoc, type OtherStatus, type PvcDoc, type Signatory, type SignedUpload,
 } from './model.js'
 
@@ -24,7 +24,8 @@ const actorRole = () => {
 
 export async function logEvent(e: { ref: string; siteId?: string; event: string; outcome: string; context: string; version?: string; source?: AuditSource; note?: string; at?: Date }) {
   const a = currentActor()
-  await LegalEvent.create([{ eventId: await bizId('LEGEV', 'LEV', 6), at: e.at ?? new Date(), actor: a.name, actorUserId: a.userId, role: actorRole(), source: e.source ?? 'Workspace', ...e }], sess())
+  const ctx = getContext()
+  await LegalEvent.create([{ eventId: await bizId('LEGEV', 'LEV', 6), at: e.at ?? new Date(), actor: a.name, actorUserId: a.userId, role: actorRole(), source: e.source ?? 'Workspace', ip: ctx?.ip, userAgent: ctx?.userAgent, ...e }], sess())
 }
 
 const nextVersion = (v: string) => `v${(Number(v.replace(/^v/, '')) || 1) + 1}.0`
@@ -473,7 +474,11 @@ async function softDeleteLegal(kind: 'cheque' | 'pvc' | 'other', id: string, rea
   })
 }
 export const deleteCheque = (chequeId: string, reason: string) => softDeleteLegal('cheque', chequeId, reason)
-export const deletePvc = (pvcId: string, reason: string) => softDeleteLegal('pvc', pvcId, reason)
+export async function deletePvc(pvcId: string, reason: string) {
+  const d = await LegalPvc.findOne({ pvcId, deleted: false }, { status: 1 }).lean()
+  if (d && PVC_LOCKED_STATUSES.includes(d.status)) throw conflict(`PVC ${pvcId} is ${d.status.toLowerCase()} and locked: it cannot be deleted. Request a modification instead.`, 'LOCKED')
+  return softDeleteLegal('pvc', pvcId, reason)
+}
 export const deleteOtherDoc = (otherId: string, reason: string) => softDeleteLegal('other', otherId, reason)
 
 export async function createPvc(input: Omit<PvcDoc, 'pvcId' | 'siteId' | 'atmId' | 'frId' | 'deleted' | 'createdBy' | 'createdAt' | 'updatedAt' | 'siteLoi' | 'franchiseName'> & { siteId?: string; atmId?: string; siteLoi?: string; franchiseName?: string }) {
@@ -491,11 +496,38 @@ export async function updatePvc(pvcId: string, patch: Partial<PvcDoc>) {
     const d = await LegalPvc.findOne({ pvcId, deleted: false }, null, sess())
     if (!d) throw notFound('PVC record')
     const before = d.toObject()
-    const { pvcId: _p, siteId: _s, atmId: _a, frId: _f, deleted: _d, createdBy: _cb, ...rest } = patch
+    const { pvcId: _p, siteId: _s, atmId: _a, frId: _f, deleted: _d, createdBy: _cb, versions: _v, modificationReason: _m, ...rest } = patch
+    // Active / Expired certificates are locked (spec §18): only the remark and the person link may change.
+    if (PVC_LOCKED_STATUSES.includes(d.status)) {
+      const changed = Object.entries(rest).filter(([k, v]) => v !== undefined && !['remark', 'personId'].includes(k) && String((before as Record<string, unknown>)[k] ?? '') !== String(v ?? '')).map(([k]) => k)
+      if (changed.length) throw conflict(`PVC ${pvcId} is ${d.status.toLowerCase()} and locked (${changed.join(', ')} cannot change). Request a modification to correct it.`, 'LOCKED', { fields: changed })
+    }
     Object.assign(d, rest, { updatedBy: currentActor().userId })
     await d.save(sess())
     await logEvent({ ref: pvcId, siteId: d.siteId, event: 'Updated', outcome: d.status, context: Object.keys(rest).join(', ') })
     await audit({ entity: 'LegalPvc', ref: pvcId, action: 'PVC record updated', before, after: d.toObject() })
+    return d.toObject()
+  })
+}
+
+/**
+ * Unlock an Active / Expired site PVC for correction (Legal Approve; reason mandatory). The locked values are kept
+ * in `versions` (never overwritten) and the record goes back to Pending so a corrected certificate can be recorded.
+ */
+export async function requestPvcModification(pvcId: string, reason: string) {
+  return withTransaction(async () => {
+    const d = await LegalPvc.findOne({ pvcId, deleted: false }, null, sess())
+    if (!d) throw notFound('PVC record')
+    if (!PVC_LOCKED_STATUSES.includes(d.status)) throw conflict(`PVC ${pvcId} is ${d.status.toLowerCase()}; it is not locked`, 'INVALID_STATE')
+    const a = currentActor()
+    const before = d.status
+    d.versions = [...(d.versions ?? []), { pvcDate: d.pvcDate, expiryDate: d.expiryDate, status: d.status, fileId: d.fileId, fileName: d.fileName, fileSizeKb: d.fileSizeKb, remark: d.remark, at: new Date(), by: a.name, reason }]
+    d.status = 'Pending'
+    d.modificationReason = reason
+    d.updatedBy = a.userId
+    await d.save(sess())
+    await logEvent({ ref: pvcId, siteId: d.siteId, event: 'PVC_MODIFICATION_REQUESTED', outcome: 'Pending', context: `${before} → Pending (version ${d.versions.length} kept)`, note: reason })
+    await audit({ entity: 'LegalPvc', ref: pvcId, action: 'PVC modification requested (unlocked)', detail: reason, before: { status: before }, after: { status: d.status } })
     return d.toObject()
   })
 }

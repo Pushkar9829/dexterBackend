@@ -9,18 +9,21 @@ import { badRequest, notFound } from '../../lib/errors.js'
 import { DAY, HOUR } from '../../lib/misc.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
-import { requireRole } from '../../middleware/rbac.js'
 import { aiProvider, type Fact } from '../../providers/ai.js'
 import { audit } from '../audit/service.js'
 import { Task } from '../workflow/model.js'
 import { Complaint } from '../complaints/model.js'
-import { InwardDak, OutwardDak } from '../courier/model.js'
 import { Chargeback, FailedTxnDispute } from '../disputes/model.js'
-import { TdsDoc } from '../tds/model.js'
 import { TxnRecord } from '../txndata/model.js'
 import { WlaStatement } from '../wla/model.js'
+import { CashLoadingRecord } from '../cashloading/model.js'
+import { CbrRecord } from '../cbr/model.js'
+import { EodRecord } from '../eod/model.js'
+import { recordAiRun, SERVER_RULE_VERSION } from './aiRuns.js'
 import { HAMP_STATUSES, HampRow, RP_DELIVERY_STATUSES, RpRoll } from './model.js'
-import { franchiseName, FUNDING_MODELS, fundingOf, hist, opsGuard, resolveSite, sendCsv, type Col, type FundingModel } from './shared.js'
+import { franchiseName, FUNDING_MODELS, hist, opsGuard, resolveSite, type FundingModel } from './shared.js'
+import { EXPORT_CAP, MIS_CATEGORIES, REPORTS, sendCsvFile, sendXlsx } from './mis.js'
+import { COMMON_STATUSES, STATUS_MAP } from './statuses.js'
 
 export const opsIntelRouter = Router()
 const HIDE = { _id: 0 } as const
@@ -41,105 +44,36 @@ async function foreignPendingCount(rx: RegExp): Promise<number | null> {
   for (const name of names) n += await mongoose.connection.db!.collection(name).countDocuments({ $or: [{ status: PENDING_RX }, { stage: PENDING_RX }] }).catch(() => 0)
   return n
 }
-async function foreignRows(rx: RegExp, funding?: FundingModel, range?: { from?: string; to?: string }) {
-  const names = await foreignCollections(rx)
-  const rows: Record<string, unknown>[] = []
-  for (const name of names) {
-    const docs = await mongoose.connection.db!.collection(name).find({}).limit(5000).toArray().catch(() => [])
-    for (const d of docs as Record<string, any>[]) {
-      const fund = d.funding ?? d.fundingModel ?? (d.siteType ? fundingOf(d.siteType) : undefined)
-      if (funding && fund && fund !== funding) continue
-      const date = String(d.date ?? d.eodDate ?? d.loadingDate ?? d.txnDate ?? d.createdAt?.toISOString?.() ?? '').slice(0, 10)
-      if (range?.from && date && date < range.from) continue
-      if (range?.to && date && date > range.to) continue
-      const ref = d.recordId ?? d.cbrId ?? d.eodId ?? d.loadingId ?? d.alfId ?? d.recordId ?? d.id ?? String(d._id)
-      rows.push({ ref, date, atm: d.atmId ?? '', site: d.siteId ?? '', fr: d.franchiseName ?? d.frId ?? '', funding: fund ?? '', amount: typeof d.amountPaise === 'number' ? (d.amountPaise / 100).toFixed(2) : '', status: d.status ?? d.stage ?? '', source: name })
-    }
-  }
-  return rows
-}
-
-// ── MIS reports ─────────────────────────────────────────────────────────
-type Ctx = { from?: string; to?: string; funding?: FundingModel }
-type ReportDef = { key: string; name: string; category: 1 | 2 | 3 | 4; module: string; funding?: FundingModel; fundingFilter?: boolean; cols: Col[]; build: (c: Ctx) => Promise<Record<string, unknown>[]> }
-export const MIS_CATEGORIES = [
-  { id: 1, title: 'CBR / Full Funding Reports', sub: 'CBR, Cash Replacement, Cash Balance, Full Funding EOD' },
-  { id: 2, title: 'Cash Loading / Self Funding Reports', sub: 'Cash Loading Register, Self Funding EOD, ALF' },
-  { id: 3, title: 'Transaction & Dispute Reports', sub: 'Transaction Data, Field Transaction Dispute, Chargeback Dispute' },
-  { id: 4, title: 'Operations & Compliance Reports', sub: 'Complaint, WLA Statement, TDS, Postal & Courier, Task / SLA' },
-]
-const GENERIC: Col[] = [{ key: 'ref', label: 'Record' }, { key: 'date', label: 'Date' }, { key: 'atm', label: 'ATM ID' }, { key: 'site', label: 'Site ID' }, { key: 'fr', label: 'Franchise' }, { key: 'funding', label: 'Funding Model' }, { key: 'amount', label: 'Amount (INR)' }, { key: 'status', label: 'Status' }, { key: 'source', label: 'Source' }]
-const dateRange = (field: string, c: Ctx) => (c.from || c.to ? { [field]: { ...(c.from ? { $gte: c.from } : {}), ...(c.to ? { $lte: c.to } : {}) } } : {})
-const dateRangeD = (field: string, c: Ctx) => (c.from || c.to ? { [field]: { ...(c.from ? { $gte: new Date(`${c.from}T00:00:00+05:30`) } : {}), ...(c.to ? { $lte: new Date(`${c.to}T23:59:59+05:30`) } : {}) } } : {})
-
-export const REPORTS: ReportDef[] = [
-  { key: 'cbr', name: 'CBR / Cash Replacement Register', category: 1, module: 'CBR', funding: 'Full Funding', cols: GENERIC, build: (c) => foreignRows(/^cbr_records$/, 'Full Funding', c) },
-  { key: 'eod-ff', name: 'EOD Report (Full Funding)', category: 1, module: 'Routine EOD', funding: 'Full Funding', cols: GENERIC, build: (c) => foreignRows(/^eod_records$/, 'Full Funding', c) },
-  { key: 'cash-loading', name: 'Cash Loading Report', category: 2, module: 'Cash Loading', funding: 'Self Funding', cols: GENERIC, build: (c) => foreignRows(/^cash_loading_records$/, 'Self Funding', c) },
-  { key: 'eod-sf', name: 'EOD Report (Self Funding)', category: 2, module: 'Routine EOD', funding: 'Self Funding', cols: GENERIC, build: (c) => foreignRows(/^eod_records$/, 'Self Funding', c) },
-  { key: 'alf', name: 'ALF Outstanding Report', category: 2, module: 'ALF', funding: 'Self Funding', cols: GENERIC, build: (c) => foreignRows(/^alf_records$/, 'Self Funding', c) },
-  {
-    key: 'txn', name: 'Transaction Report', category: 3, module: 'Transaction Data', fundingFilter: true,
-    cols: [{ key: 'date', label: 'Date' }, { key: 'atm', label: 'ATM ID' }, { key: 'site', label: 'Site ID' }, { key: 'fr', label: 'Franchise' }, { key: 'funding', label: 'Funding Model' }, { key: 'count', label: 'TXN Count' }, { key: 'amount', label: 'Amount (INR)' }, { key: 'wd', label: 'Withdrawals' }, { key: 'dep', label: 'Deposits' }, { key: 'status', label: 'Verification' }],
-    build: async (c) => (await TxnRecord.find({ funding: c.funding, ...dateRange('txnDate', c) }).sort('-txnDate').limit(50_000).lean()).map((t) => ({ date: t.txnDate, atm: t.atmId, site: t.siteId, fr: t.franchiseName, funding: t.funding, count: t.txnCount, amount: (t.amountPaise / 100).toFixed(2), wd: t.withdrawalCount, dep: t.depositCount, status: t.verification })),
-  },
-  {
-    key: 'field-dispute', name: 'Field Dispute Report', category: 3, module: 'Field Transaction Dispute', fundingFilter: true,
-    cols: [{ key: 'id', label: 'Dispute ID' }, { key: 'date', label: 'TXN Date' }, { key: 'atm', label: 'ATM ID' }, { key: 'site', label: 'Site ID' }, { key: 'fr', label: 'Franchise' }, { key: 'funding', label: 'Funding Model' }, { key: 'type', label: 'TXN Type' }, { key: 'rrn', label: 'RRN' }, { key: 'amount', label: 'Amount (INR)' }, { key: 'bank', label: 'Bank' }, { key: 'status', label: 'Status' }],
-    build: async (c) => (await FailedTxnDispute.find({ funding: c.funding, ...dateRange('txnDate', c) }).sort('-createdAt').lean()).map((d) => ({ id: d.disputeId, date: d.txnDate, atm: d.atmId, site: d.siteId, fr: d.franchiseName, funding: d.funding, type: d.txnType, rrn: d.rrn, amount: (d.amountPaise / 100).toFixed(2), bank: d.bankName, status: d.status })),
-  },
-  {
-    key: 'chargeback', name: 'Chargeback Report', category: 3, module: 'Chargeback Dispute', fundingFilter: true,
-    cols: [{ key: 'id', label: 'Chargeback ID' }, { key: 'ref', label: 'NPCI / Bank Reference' }, { key: 'source', label: 'Source' }, { key: 'rrn', label: 'RRN' }, { key: 'date', label: 'TXN Date' }, { key: 'atm', label: 'ATM ID' }, { key: 'fr', label: 'Franchise' }, { key: 'funding', label: 'Funding Model' }, { key: 'amount', label: 'Dispute Amount (INR)' }, { key: 'status', label: 'Status' }],
-    build: async (c) => (await Chargeback.find({ funding: c.funding, ...dateRange('txnDate', c) }).sort('-receivedAt').lean()).map((r) => ({ id: r.cbId, ref: r.caseRef, source: r.source, rrn: r.rrn, date: r.txnDate, atm: r.atmId, fr: r.franchiseName, funding: r.funding, amount: (r.disputeAmountPaise / 100).toFixed(2), status: r.status })),
-  },
-  {
-    key: 'complaint', name: 'Complaint Report', category: 4, module: 'Complaint',
-    cols: [{ key: 'id', label: 'Complaint' }, { key: 'date', label: 'Received' }, { key: 'atm', label: 'ATM ID' }, { key: 'category', label: 'Category' }, { key: 'priority', label: 'Priority' }, { key: 'sla', label: 'SLA (h)' }, { key: 'slaState', label: 'SLA Status' }, { key: 'owner', label: 'Assigned To' }, { key: 'status', label: 'Status' }],
-    build: async (c) => (await Complaint.find(dateRangeD('receivedAt', c)).sort('-receivedAt').lean()).map((x) => ({ id: x.complaintId, date: x.receivedAt.toISOString().slice(0, 10), atm: x.atmId, category: x.category, priority: x.priority, sla: x.slaHours, slaState: x.status === 'Open' ? (x.slaDueAt.getTime() < Date.now() ? 'Breached' : 'Within SLA') : x.slaMet === false ? 'Missed' : 'Met', owner: x.ownerName ?? '', status: x.status })),
-  },
-  {
-    key: 'wla', name: 'WLA Statement Report', category: 4, module: 'WLA Statement',
-    cols: [{ key: 'id', label: 'Statement' }, { key: 'period', label: 'Period' }, { key: 'atm', label: 'ATM ID' }, { key: 'fr', label: 'Franchise' }, { key: 'channel', label: 'Channel' }, { key: 'status', label: 'Status' }, { key: 'verifiedBy', label: 'Verified by' }],
-    build: async (c) => (await WlaStatement.find(dateRangeD('uploadedAt', c)).sort('-uploadedAt').lean()).map((w) => ({ id: w.wlaId, period: w.period, atm: w.atmId, fr: w.franchiseName, channel: w.channel, status: w.status, verifiedBy: w.verifiedByName ?? '' })),
-  },
-  {
-    key: 'tds', name: 'TDS Document Report', category: 4, module: 'TDS Letter',
-    cols: [{ key: 'id', label: 'Document' }, { key: 'fr', label: 'Franchise' }, { key: 'fy', label: 'FY' }, { key: 'period', label: 'Period' }, { key: 'type', label: 'Type' }, { key: 'status', label: 'Status' }, { key: 'views', label: 'Franchise views' }],
-    build: async (c) => (await TdsDoc.find(dateRangeD('uploadedAt', c)).sort('-uploadedAt').lean()).map((t) => ({ id: t.tdsId, fr: t.franchiseName, fy: t.fy, period: t.period, type: t.docType, status: t.status, views: t.access.filter((a) => a.frId).length })),
-  },
-  {
-    key: 'postal-in', name: 'Postal Inward Report', category: 4, module: 'Postal / Courier',
-    cols: [{ key: 'id', label: 'Dak ID' }, { key: 'date', label: 'Received' }, { key: 'mode', label: 'Mode' }, { key: 'sender', label: 'Sender' }, { key: 'doc', label: 'Document' }, { key: 'custodian', label: 'Custodian' }, { key: 'status', label: 'Status' }],
-    build: async (c) => (await InwardDak.find(dateRangeD('receivedAt', c)).sort('-receivedAt').lean()).map((d) => ({ id: d.dakId, date: d.receivedAt.toISOString().slice(0, 10), mode: d.mode, sender: d.sender.name, doc: d.documentType, custodian: d.custodian, status: d.status })),
-  },
-  {
-    key: 'postal-out', name: 'Postal Outward Report', category: 4, module: 'Postal / Courier',
-    cols: [{ key: 'id', label: 'Dak ID' }, { key: 'date', label: 'Dispatched' }, { key: 'recipient', label: 'Recipient' }, { key: 'courier', label: 'Courier' }, { key: 'awb', label: 'AWB' }, { key: 'charges', label: 'Charges (INR)' }, { key: 'delivery', label: 'Delivery' }, { key: 'expense', label: 'HRMS expense' }],
-    build: async (c) => (await OutwardDak.find(dateRange('dispatchDate', c)).sort('-dispatchDate').lean()).map((d) => ({ id: d.dakId, date: d.dispatchDate, recipient: d.recipientName, courier: d.courierCompany, awb: d.awb, charges: (d.chargesPaise / 100).toFixed(2), delivery: d.deliveryStatus, expense: d.expense?.ref ?? d.expense?.status ?? '' })),
-  },
-  {
-    key: 'task', name: 'Task & Escalation Report', category: 4, module: 'MIS & Reports',
-    cols: [{ key: 'id', label: 'Task' }, { key: 'module', label: 'Module' }, { key: 'ref', label: 'Record' }, { key: 'title', label: 'Title' }, { key: 'owner', label: 'Assigned to' }, { key: 'due', label: 'Due' }, { key: 'status', label: 'Status' }, { key: 'level', label: 'Escalation' }],
-    build: async (c) => (await Task.find(dateRangeD('createdAt', c)).sort('-createdAt').limit(20_000).lean()).map((t) => ({ id: t.taskId, module: t.module, ref: t.refId, title: t.title, owner: t.assignedTo, due: new Date(t.dueAt).toISOString(), status: t.status, level: `L${t.escalationLevel}` })),
-  },
-]
-
-const MIS = opsGuard('MIS & Reports', ['View'], { roles: ['MIS Team', 'Project Head'] })
-const MIS_EXPORT = opsGuard('MIS & Reports', ['Export'], { roles: ['MIS Team'] })
+// ── MIS reports (definitions in ./mis.ts: approved / locked data only, paginated in MongoDB, CSV + Excel) ──
+export { MIS_CATEGORIES, REPORTS }
+// §17 matrix only (MIS Team reaches MIS through its Operations role mapping, not a role bypass)
+const MIS = opsGuard('MIS & Reports', ['View'])
+const MIS_EXPORT = opsGuard('MIS & Reports', ['Export'])
 opsIntelRouter.get('/mis/categories', MIS, (_req, res) => {
-  res.json({ categories: MIS_CATEGORIES.map((c) => ({ ...c, reports: REPORTS.filter((r) => r.category === c.id).map(({ build: _b, ...r }) => r) })), fundingModels: FUNDING_MODELS })
+  res.json({ categories: MIS_CATEGORIES.map((c) => ({ ...c, reports: REPORTS.filter((r) => r.category === c.id).map(({ run: _r, ...r }) => r) })), fundingModels: FUNDING_MODELS, exportFormats: ['csv', 'xlsx'], commonStatuses: COMMON_STATUSES })
 })
-const reportQuery = z.object({ from: zIsoDate.optional(), to: zIsoDate.optional(), funding: z.enum(FUNDING_MODELS as [FundingModel, ...FundingModel[]]).optional(), format: z.enum(['json', 'csv']).default('json') })
-opsIntelRouter.get('/mis/reports/:key', validate({ query: reportQuery }), (req, res, next) => (req.valid.query.format === 'csv' ? MIS_EXPORT : MIS)(req, res, next), async (req, res) => {
+opsIntelRouter.get('/statuses', MIS, (_req, res) => res.json({ common: COMMON_STATUSES, map: STATUS_MAP }))
+const reportQuery = z.object({
+  from: zIsoDate.optional(), to: zIsoDate.optional(), funding: z.enum(FUNDING_MODELS as [FundingModel, ...FundingModel[]]).optional(), format: z.enum(['json', 'csv', 'xlsx']).default('json'),
+  page: z.coerce.number().int().min(1).default(1), limit: z.coerce.number().int().min(1).max(500).default(50),
+})
+opsIntelRouter.get('/mis/reports/:key', validate({ query: reportQuery }), (req, res, next) => (req.valid.query.format === 'json' ? MIS : MIS_EXPORT)(req, res, next), async (req, res) => {
   const def = REPORTS.find((r) => r.key === String(req.params.key))
   if (!def) throw notFound('Report')
   const q = req.valid.query
   if (def.fundingFilter && !q.funding) throw badRequest('Select the funding model — this report is segregated by funding model', { fundingModels: FUNDING_MODELS }, 'FUNDING_REQUIRED')
-  const rows = await def.build({ from: q.from, to: q.to, funding: def.funding ?? q.funding })
-  await audit({ entity: 'MisReport', ref: def.key, action: q.format === 'csv' ? 'MIS report exported' : 'MIS report viewed', detail: JSON.stringify({ from: q.from, to: q.to, funding: def.funding ?? q.funding }) })
-  if (q.format === 'csv') return void sendCsv(res, `${def.key}-${q.funding ?? def.funding ?? 'all'}`.toLowerCase(), def.cols, rows)
-  res.json({ key: def.key, name: def.name, category: def.category, funding: def.funding ?? q.funding ?? null, cols: def.cols, total: rows.length, rows: rows.slice(0, 5000) })
+  const funding = def.funding ?? q.funding
+  const ctx = { from: q.from, to: q.to, funding }
+  const exporting = q.format !== 'json'
+  const out = await def.run(ctx, exporting ? { skip: 0, limit: EXPORT_CAP } : { skip: (q.page - 1) * q.limit, limit: q.limit })
+  await audit({ entity: 'MisReport', ref: def.key, action: exporting ? `MIS report exported (${q.format.toUpperCase()})` : 'MIS report viewed', detail: JSON.stringify({ from: q.from, to: q.to, funding, rows: exporting ? out.rows.length : out.total }) })
+  const file = `${def.key}-${funding ?? 'all'}`.toLowerCase()
+  if (q.format === 'csv') return void sendCsvFile(res, file, def.cols, out.rows)
+  if (q.format === 'xlsx') {
+    const meta = [def.name, `Basis: ${def.basis}`, `Funding: ${funding ?? 'All'} · Period: ${q.from ?? 'start'} to ${q.to ?? 'today'} · Generated ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`, ...(out.total > out.rows.length ? [`Export capped at ${EXPORT_CAP} rows of ${out.total}`] : [])]
+    return void (await sendXlsx(res, file, def.name, def.cols, out.rows, meta))
+  }
+  res.json({ key: def.key, name: def.name, category: def.category, basis: def.basis, funding: funding ?? null, cols: def.cols, total: out.total, page: q.page, limit: q.limit, pages: Math.max(1, Math.ceil(out.total / q.limit)), rows: out.rows })
 })
 
 // ── AI Overview ─────────────────────────────────────────────────────────
@@ -179,23 +113,38 @@ export async function overviewFacts(nowMs = Date.now()) {
     const pct = Math.round(((t.recent - t.prior) / t.prior) * 100)
     if (pct <= -20) facts.push({ id: t._id, area: 'Transactions', severity: pct <= -40 ? 'High' : 'Medium', text: `${t._id}: transactions ${pct}% vs the previous week (${t.recent} vs ${t.prior})` })
   }
+  // EOD exceptions (§15.2 widget) and CBR / Cash Loading records returned for correction (differences found)
+  const [eodExc, cashReturned] = await Promise.all([
+    EodRecord.find({ stage: 'Exception Review' }, { eodId: 1, atmId: 1, eodDate: 1, funding: 1 }).limit(200).lean(),
+    Promise.all([CbrRecord.find({ status: 'Returned for Correction' }, { recordId: 1, atmId: 1, date: 1, kind: 1 }).limit(100).lean(), CashLoadingRecord.find({ status: 'Returned for Correction' }, { recordId: 1, atmId: 1, date: 1, kind: 1 }).limit(100).lean()]).then(([a, b]) => [...a, ...b]),
+  ])
+  for (const e of eodExc) facts.push({ id: e.eodId, area: 'EOD exceptions', severity: 'Medium', text: `EOD ${e.eodId} (${e.atmId}, ${e.eodDate}, ${e.funding}) is in exception review` })
+  for (const r of cashReturned) facts.push({ id: r.recordId, area: r.kind === 'CBR' ? 'CBR differences' : 'Cash Loading differences', severity: 'Medium', text: `${r.kind} ${r.recordId} (${r.atmId}, ${r.date}) returned for correction` })
   for (const t of overdueTasks.slice(0, 50)) facts.push({ id: t.taskId, area: 'Tasks', severity: t.escalationLevel >= 3 ? 'High' : 'Medium', text: `${t.taskId} ${t.title} (${t.module}) overdue ${Math.round((nowMs - new Date(t.dueAt).getTime()) / HOUR)} h, L${t.escalationLevel}` })
   const counts = {
     pendingCbr: pendingCbr ?? 0, pendingEod: pendingEod ?? 0, pendingCashLoading: pendingCl ?? 0, openChargebacks: cbOpen.length, escalatedChargebacks: cbEsc, openFieldDisputes: ftdOpen.length,
-    openComplaints: cmpOpen.length, breachedComplaints: cmpOpen.filter((c) => new Date(c.slaDueAt).getTime() < nowMs).length, pendingWla: wlaPending.length, overdueTasks: overdueTasks.length,
+    eodExceptions: eodExc.length, cashReturned: cashReturned.length, openComplaints: cmpOpen.length, breachedComplaints: cmpOpen.filter((c) => new Date(c.slaDueAt).getTime() < nowMs).length, pendingWla: wlaPending.length, overdueTasks: overdueTasks.length,
   }
   const sources = { cbr: pendingCbr !== null, eod: pendingEod !== null, cashLoading: pendingCl !== null }
   return { counts, sources, facts }
 }
-opsIntelRouter.get('/overview', opsGuard('AI Overview', ['View'], { roles: ['MIS Team'] }), validate({ query: z.object({ ai: z.enum(['true', 'false']).default('true') }) }), async (req, res) => {
+opsIntelRouter.get('/overview', opsGuard('AI Overview', ['View']), validate({ query: z.object({ ai: z.enum(['true', 'false']).default('true') }) }), async (req, res) => {
   const { counts, sources, facts } = await overviewFacts()
   const ai = req.valid.query.ai === 'true' ? await aiProvider().observe(facts, counts) : null
-  res.json({ generatedAt: new Date().toISOString(), counts, sources, facts, ai, note: 'AI observations are advisory only — the AI never approves, verifies or changes records.' })
+  // §15.3 audit trail: model / rule version, inputs summary, outputs, user and time are stored server-side
+  const runId = ai
+    ? await recordAiRun({
+        module: 'AI Overview', capability: 'Operations overview observations', source: 'Server', provider: ai.provider, model: ai.model ?? ai.provider, ruleVersion: SERVER_RULE_VERSION,
+        inputsSummary: JSON.stringify(counts), inputCount: facts.length, outputs: ai.observations.map((o) => ({ severity: o.severity, area: o.area, text: o.text, refs: o.refs })),
+      })
+    : undefined
+  res.json({ generatedAt: new Date().toISOString(), counts, sources, facts, ai, runId, note: 'AI observations are advisory only — the AI never approves, verifies or changes records.' })
 })
 
 // ── RP Rolls ────────────────────────────────────────────────────────────
-const RP_VIEW = opsGuard('MIS & Reports', ['View'], { roles: ['MIS Team'] })
-const RP_WRITE = opsGuard('MIS & Reports', [], { roles: ['Operations Team', 'Sub-Admin'] })
+const RP_VIEW = opsGuard('MIS & Reports', ['View'])
+// RP roll / HAMP dispatch entries are dak-desk work: Postal / Courier Create / Process (or Control)
+const RP_WRITE = opsGuard('Postal / Courier', ['Create', 'Process'])
 const rpBody = z.object({
   atmOrSite: z.string().min(1), hubLocation: z.string().default(''), frAddressWithPin: z.string().default(''), frNumber: z.string().default(''), despatchChallanNo: z.string().trim().min(1), courierName: z.string().trim().min(2),
   docketNo: z.string().trim().min(2), rolls: z.number().int().min(1).max(500).default(1), dispatchDate: zIsoDate, deliveryStatus: z.enum(RP_DELIVERY_STATUSES).default('Dispatched'), deliveryStatusDate: zIsoDate.or(z.literal('')).default(''), remarks: z.string().default(''), documentFileId: z.string().optional(),
@@ -230,7 +179,7 @@ opsIntelRouter.patch('/rp-rolls/:id', RP_WRITE, validate({ body: z.object({ deli
 })
 
 /** Soft delete (Super Admin / Admin, reason mandatory): the row is hidden from the register but kept for audit. */
-opsIntelRouter.delete('/rp-rolls/:id', requireRole('Super Admin', 'Admin'), validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+opsIntelRouter.delete('/rp-rolls/:id', opsGuard('MIS & Reports', ['Control']), validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   await withTransaction(async () => {
     const r = await RpRoll.findOne({ rpId: String(req.params.id), deleted: { $ne: true } }, null, sess())
     if (!r) throw notFound('RP roll dispatch')

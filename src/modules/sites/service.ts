@@ -23,7 +23,7 @@ async function load(siteId: string) {
   return s
 }
 
-export type CreateSiteInput = Pick<SiteDoc, 'siteId' | 'atmId' | 'frId' | 'projectType' | 'plan' | 'siteType' | 'machineType' | 'location' | 'address' | 'state' | 'district' | 'pin'> & { projectId?: string; investment?: number }
+export type CreateSiteInput = Pick<SiteDoc, 'siteId' | 'atmId' | 'frId' | 'projectType' | 'plan' | 'siteType' | 'machineType' | 'location' | 'address' | 'state' | 'district' | 'pin'> & { projectId?: string; investment?: number; city?: string }
 
 /** Site ID is entered manually (§2) and ATM ID is the base for everything — both must be unique. */
 export async function createSite(input: CreateSiteInput) {
@@ -49,11 +49,14 @@ export async function createSite(input: CreateSiteInput) {
   })
 }
 
-const BASE_EDITABLE = ['projectType', 'plan', 'siteType', 'machineType', 'location', 'address', 'state', 'district', 'pin', 'investment', 'operational', 'monthlyTxns', 'projectId'] as const
+const BASE_EDITABLE = ['projectType', 'plan', 'siteType', 'machineType', 'location', 'address', 'state', 'district', 'city', 'pin', 'investment', 'operational', 'monthlyTxns', 'projectId'] as const
 export async function updateSiteBase(siteId: string, patch: Partial<Pick<SiteDoc, (typeof BASE_EDITABLE)[number]>> & { atmId?: string }) {
   return withTransaction(async () => {
     const s = await load(siteId)
     const before = s.toObject()
+    // §19.1: the funding model (site type) changes only through an approved change request with an effective date
+    // (sites/fundingChange.ts, POST /site-funding-changes) — never by a direct edit.
+    if (patch.siteType !== undefined && patch.siteType !== s.siteType) throw conflict('The funding model (site type) changes only through a funding change request with an effective date and approval', 'FUNDING_CHANGE_REQUIRED')
     if (patch.atmId && patch.atmId.toUpperCase() !== s.atmId) {
       const atmId = patch.atmId.toUpperCase()
       if (await Site.findOne({ atmId }, { _id: 1 }, sess())) throw conflict(`ATM ID ${atmId} is already mapped to another site`, 'ATM_ID_TAKEN')

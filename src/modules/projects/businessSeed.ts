@@ -99,13 +99,14 @@ export async function seedBusiness(): Promise<Record<string, number>> {
   // ── Projects overlay (one per site) ──
   if (sites.length && (await empty(BizProject))) {
     const r = rng(77)
-    const execs = ['Arjun Sethi', 'Rohit Verma', 'Sneha Patil', 'Imran Khan']
+    // Project Executives are employees (EMP-010 Arjun Sethi, EMP-009 Rohit Verma — see DEFAULT_PROJECT_USER_ROLES)
+    const execs: [string, string][] = [['Arjun Sethi', 'EMP-010'], ['Rohit Verma', 'EMP-009']]
     const owners = ['Ramesh Kumar', 'Sunita Devi', 'Mahesh Patel', 'Anil Sharma', 'Kavya Reddy', 'Harish Gupta']
     const docs = sites.map((s, i) => {
       const created = at((40 + Math.floor(r() * 380)) * D)
       const p: any = {
         projectId: s.projectId, siteId: s.siteId, loiNumber: `LOI/${s.siteId.split('-')[1] ?? 'XX'}/${created.getUTCFullYear()}/${pad(i + 1)}`, siteName: `${frName(s.frId).split(' ').slice(0, 2).join(' ')} · ${s.location.split(',')[0]}`,
-        siteCategory: ['Metro', 'Urban', 'Semi-Urban', 'Rural'][Math.floor(r() * 4)], siteOwner: owners[Math.floor(r() * owners.length)], executive: execs[Math.floor(r() * execs.length)], createdBy: ['Rohit Verma', 'Arjun Sethi', 'Paras Dubey'][i % 3],
+        siteCategory: ['Metro', 'Urban', 'Semi-Urban', 'Rural'][Math.floor(r() * 4)], siteOwner: owners[Math.floor(r() * owners.length)], ...((e) => ({ executive: e[0], executiveId: e[1] }))(execs[Math.floor(r() * execs.length)]!), createdBy: ['Rohit Verma', 'Arjun Sethi', 'Paras Dubey'][i % 3],
         startDate: r() < 0.6 ? new Date(created.getTime() + 10 * D).toISOString().slice(0, 10) : undefined, targetDate: new Date(created.getTime() + (150 + Math.floor(r() * 240)) * D).toISOString().slice(0, 10), ownership: [], updatedBy: 'Rohit Verma', createdAt: created, updatedAt: created,
       }
       if (r() < 0.03) p.closure = { status: 'Closed', at: at(Math.floor(r() * 90) * D), by: 'Paras Dubey', reason: 'Site dropped — landlord withdrew consent (management decision)' }
@@ -133,7 +134,7 @@ export async function seedBusiness(): Promise<Record<string, number>> {
         : [photo('readiness', DEFAULT_CHECKLISTS.readiness[0]!.key, 1), photo('readiness', DEFAULT_CHECKLISTS.readiness[1]!.key, 2)]
       const installId = `INS-${pad(i + 1)}`
       const base: any = {
-        installId, siteId: s.siteId, atmId: s.atmId, frId: s.frId, executive: ['Arjun Sethi', 'Rohit Verma'][i % 2], crmExecutive: ['Kiran Rao', 'Sunil Yadav'][i % 2], startedAt: started, startedBy: 'Rohit Verma', targetDate: day(-(30 + i) * D),
+        installId, siteId: s.siteId, atmId: s.atmId, frId: s.frId, executive: ['Arjun Sethi', 'Rohit Verma'][i % 2], crmExecutive: ['Kiran Rao', 'Sunil Yadav'][i % 2], executiveId: ['EMP-010', 'EMP-009'][i % 2], crmExecutiveId: ['EMP-005', 'EMP-006'][i % 2], startedAt: started, startedBy: 'Rohit Verma', targetDate: day(-(30 + i) * D),
         readiness, equipment, documentation, activation: allDone ? { techLive: 'Live', techLiveDate: day(10 * D), cashLive: 'Live', cashLiveDate: day(8 * D), projectionDate: day(5 * D), remarks: '', crmReview: 'Verified' } : { techLive: 'Pending', techLiveDate: '', cashLive: 'Pending', cashLiveDate: '', projectionDate: day(-(30 + i) * D), remarks: '', crmReview: 'Not Reviewed' },
         photos, finalRemarks: '', status, approval: status === 'Approved' ? 'Approved' : status === 'Pending Admin Approval' ? 'Pending' : 'Not Submitted', locked: status === 'Approved', versions: [],
         history: [{ at: started, by: 'Rohit Verma', role: 'CRM', action: 'Installation started', detail: `Linked to Site Master ${s.siteId}` }], createdAt: started, updatedAt: at((10 - (i % 5)) * D),

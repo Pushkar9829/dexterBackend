@@ -12,6 +12,7 @@ import { StoredFile } from '../files/model.js'
 import { Franchise } from '../franchises/model.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { ocrForFile } from '../opsintel/ocr.js'
+import { inspectStoredFile } from '../opsintel/fileChecks.js'
 import { assertVisible, attachFile, frScope, hist, isFranchisee, opsGuard, sendCsv } from '../opsintel/shared.js'
 import { TDS_DOC_TYPES, TDS_PERIODS, TDS_STATUSES, TdsDoc } from './model.js'
 
@@ -21,6 +22,11 @@ const UPLOAD = opsGuard('TDS Letter', ['Upload'])
 const REVIEW = opsGuard('TDS Letter', ['Review'])
 const HIDE = { _id: 0 } as const
 const zFy = z.string().regex(/^20\d{2}-\d{2}$/).refine((v) => Number(v.slice(5)) === (Number(v.slice(0, 4)) + 1) % 100, 'Financial year must be like 2026-27')
+/** FY like 2026-27 whose second part is the next year, not in the future beyond next FY. */
+const fyValid = (fy: string) => {
+  const y = Number(fy.slice(0, 4))
+  return /^20\d{2}-\d{2}$/.test(fy) && Number(fy.slice(5)) === (y + 1) % 100 && y <= new Date().getFullYear() + 1
+}
 const QUARTER_OF: Record<string, string> = { Q1: 'Q1 (Apr–Jun)', Q2: 'Q2 (Jul–Sep)', Q3: 'Q3 (Oct–Dec)', Q4: 'Q4 (Jan–Mar)', Annual: 'Annual' }
 
 /** Franchise users only see Active documents of their own franchise. */
@@ -56,6 +62,10 @@ tdsRouter.post('/', UPLOAD, validate({ body: uploadBody }), async (req, res) => 
   const out = await withTransaction(async () => {
     const fr = await Franchise.findOne({ frId: b.frId }, { frId: 1, name: 1, tier: 1, status: 1 }, sess()).lean()
     if (!fr || fr.tier !== 'Franchise') throw badRequest(`Franchise ${b.frId} not found (TDS letters map to a Franchise-tier partner)`, undefined, 'FRANCHISE_NOT_FOUND')
+    // TDS letters are PDF only (§7), checked before anything else so a non-PDF is always refused; the stored bytes must read back as a PDF
+    const file0 = await inspectStoredFile(b.fileId, ['application/pdf'])
+    if (!file0.typeOk) throw badRequest(`TDS letters must be PDF files — ${file0.typeNote}`, { mimeType: file0.mimeType }, 'PDF_REQUIRED')
+    if (!file0.readable) throw badRequest(`The TDS document cannot be read: ${file0.readNote}`, undefined, 'FILE_UNREADABLE')
     const dup = await TdsDoc.findOne({ frId: b.frId, fy: b.fy, period: b.period, docType: b.docType, status: 'Active' }, null, sess())
     if (dup && dup.tdsId !== b.replacingId) throw conflict(`An active ${b.docType} for ${b.fy} ${b.period} already exists (${dup.tdsId}) — upload it as a replacement`, 'DUPLICATE_TDS', { existing: dup.tdsId })
     const prev = b.replacingId ? dup : null
@@ -73,9 +83,11 @@ tdsRouter.post('/', UPLOAD, validate({ body: uploadBody }), async (req, res) => 
       [{
         tdsId, frId: b.frId, franchiseName: fr.name, fy: b.fy, period: b.period, docType: b.docType, tdsAmountPaise: b.tdsAmountPaise, file,
         checks: [
-          { label: 'Franchise exists and is a Franchise-tier partner', ok: true },
-          { label: 'Financial year / period valid', ok: true },
-          { label: 'No other active document for this franchise, FY, period and type', ok: true, note: prev ? `Replaces ${prev.tdsId}` : undefined },
+          { label: 'Franchise exists and is a Franchise-tier partner', ok: fr.tier === 'Franchise', note: `${fr.frId} · ${fr.tier}` },
+          { label: 'Financial year / period valid', ok: fyValid(b.fy) && (TDS_PERIODS as readonly string[]).includes(b.period), note: `${b.fy} · ${b.period}` },
+          { label: 'No other active document for this franchise, FY, period and type', ok: !dup || dup.tdsId === prev?.tdsId, note: prev ? `Replaces ${prev.tdsId}` : undefined },
+          { label: 'File is a readable PDF', ok: file0.typeOk && file0.readable && !file0.truncated, note: file0.readNote ?? `${file0.name ?? ''} (${file0.size ?? 0} bytes)` },
+          { label: 'PDF is not password protected (franchise can open it)', ok: !file0.encrypted, note: file0.encrypted ? 'Encrypted PDF' : undefined },
           { label: 'OCR suggestion matches the confirmed values', ok: !mismatches.length, note: mismatches.join('; ') || undefined },
           { label: 'Franchise status', ok: fr.status === 'Active', note: fr.status },
         ],

@@ -4,7 +4,8 @@ import mongoose, { Schema } from 'mongoose'
 
 export const FORECAST_STATUSES = ['Draft', 'Submitted', 'Approved', 'Rejected'] as const
 export type ForecastStatus = (typeof FORECAST_STATUSES)[number]
-export const FORECAST_KINDS = ['BM', 'FFM'] as const
+/** BM = Business Model, FFM = Full Funding, SF = Self Funding (§1 p1: cash forecast for all three funding models). */
+export const FORECAST_KINDS = ['BM', 'FFM', 'SF'] as const
 export type ForecastKind = (typeof FORECAST_KINDS)[number]
 export const CRA_OPTIONS = ['CMS', 'SIS', 'Writer', 'Brinks', 'Other'] as const
 

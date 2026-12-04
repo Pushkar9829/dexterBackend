@@ -16,6 +16,8 @@ export type ProjectDoc = {
   siteCategory: string
   siteOwner: string
   executive: string
+  /** Employee id of the assigned Project Executive (name above is the snapshot shown in lists). */
+  executiveId?: string
   createdBy: string
   startDate?: string
   targetDate: string
@@ -34,6 +36,7 @@ const ProjectSchema = new Schema<ProjectDoc>(
     siteCategory: { type: String, default: '' },
     siteOwner: { type: String, default: '' },
     executive: { type: String, default: 'Unassigned' },
+    executiveId: { type: String, index: true },
     createdBy: String,
     startDate: String,
     targetDate: String,
@@ -105,7 +108,7 @@ export const DOC_STATUSES = ['Pending', 'Submitted', 'Complete', 'N/A'] as const
 export const INSTALL_STATUSES = ['In Progress', 'Submitted by Franchise', 'Correction Requested', 'Pending Admin Approval', 'Rejected by Admin', 'Approved', 'Reopened'] as const
 export type InstallStatus = (typeof INSTALL_STATUSES)[number]
 
-export type ChecklistEntry = { status: string; value?: string; franchiseRemark?: string; crmReview: ItemReview; crmRemark?: string; updatedBy?: string; updatedAt?: Date }
+export type ChecklistEntry = { status: string; value?: string; franchiseRemark?: string; crmReview: ItemReview; crmRemark?: string; updatedBy?: string; updatedAt?: Date; /** Set when the status is read live from its source module (Legal / Finance / TIS register). */ linked?: string }
 export type InstallPhoto = {
   photoId: string
   stage: PhotoStage
@@ -125,7 +128,14 @@ export type InstallPhoto = {
   deleted?: { by: string; at: Date; reason: string }
   replacedById?: string
   replacesId?: string
+  /** Rule-based photo checks (server-side, no external AI): file type / size / count / duplicate hash. */
+  mime?: string
+  sizeKb?: number
+  hash?: string
+  angle?: string
+  checks?: PhotoCheck[]
 }
+export type PhotoCheck = { code: string; level: 'error' | 'warning'; message: string }
 export type Activation = { techLive: 'Pending' | 'Live'; techLiveDate: string; cashLive: 'Pending' | 'Live'; cashLiveDate: string; projectionDate: string; remarks: string; crmReview: ItemReview; crmRemark?: string }
 export type InstallHistory = { at: Date; by: string; role: ActorRole; action: string; detail?: string }
 export type ApprovedVersion = { version: number; approvedAt: Date; approvedBy: string; remarks: string; snapshot: unknown; reopenedAt?: Date; reopenedBy?: string; reopenReason?: string }
@@ -137,6 +147,9 @@ export type InstallDoc = {
   frId: string
   executive: string
   crmExecutive: string
+  /** Employee ids behind the name snapshots (tasks, e-mails and record scope follow these). */
+  executiveId?: string
+  crmExecutiveId?: string
   startedAt: Date
   startedBy: string
   targetDate: string
@@ -166,6 +179,7 @@ const PhotoSchema = new Schema(
     photoId: String, stage: { type: String, enum: PHOTO_STAGES }, itemKey: String, name: String, fileId: String, source: { type: String, enum: ['GPS Camera', 'Gallery', 'CRM Upload'] }, gps: String,
     uploadedBy: String, uploadedByUserId: String, uploadedByRole: String, uploadedAt: Date, review: { type: String, enum: ['Pending Review', 'Accepted', 'Rejected'] }, reviewedBy: String, reviewedAt: Date, rejectReason: String,
     deleted: new Schema({ by: String, at: Date, reason: String }, { _id: false }), replacedById: String, replacesId: String,
+    mime: String, sizeKb: Number, hash: String, angle: String, checks: [{ _id: false, code: String, level: String, message: String }],
   },
   { _id: false },
 )
@@ -177,6 +191,8 @@ const InstallSchema = new Schema<InstallDoc>(
     frId: { type: String, required: true, index: true },
     executive: String,
     crmExecutive: String,
+    executiveId: { type: String, index: true },
+    crmExecutiveId: { type: String, index: true },
     startedAt: Date,
     startedBy: String,
     targetDate: String,

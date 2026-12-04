@@ -7,7 +7,7 @@ import { blockFranchisee } from '../../middleware/rbac.js'
 import { can } from '../rbac/service.js'
 import { ACK_TEXT, ACK_VERSION, todayIst, zAck, zDate, zMonth, zPaise, zPosPaise } from '../cbr/shared.js'
 import { assertOps, requireOps } from '../opsperm/middleware.js'
-import { AUDIT_REASONS, EOD_CATEGORIES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, type EodType } from './model.js'
+import { AUDIT_REASONS, EOD_CATEGORIES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, MonthlyEodRow, type EodType } from './model.js'
 import * as m from './monthly.js'
 import * as svc from './service.js'
 
@@ -146,6 +146,15 @@ eodRouter.post('/ncr-mark', requireOps('Routine EOD', 'Verify'), validate({ body
 })
 
 // Monthly EOD (§5.5)
+// Stored Monthly EOD master (eod_monthly_rows): list + on-demand generate / refresh (the daily job refreshes too)
+eodRouter.get('/monthly-master', requireOps('Monthly EOD', 'View'), validate({ query: paginationQuery.extend({ month: zMonth.optional(), funding: z.enum(['Full Funding', 'Self Funding']).optional(), status: z.string().max(40).optional(), atmId: z.string().max(40).optional() }) }), async (req, res) => {
+  const q = req.valid.query
+  const f = { ...(q.month ? { month: q.month } : {}), ...(q.funding ? { funding: q.funding } : {}), ...(q.status ? { status: q.status } : {}), ...(q.atmId ? { atmId: q.atmId.toUpperCase() } : {}) }
+  res.json(await paginate(MonthlyEodRow, f, q, { defaultSort: '-month', projection: { _id: 0, days: 0 } }))
+})
+eodRouter.post('/monthly-master/refresh', requireOps('Monthly EOD', 'Verify', 'Reconcile', 'Approve'), validate({ body: z.object({ month: zMonth, siteId: z.string().max(40).optional() }) }), async (req, res) => {
+  res.json(await m.refreshMonthlyMaster(req.valid.body.month, req.valid.body.siteId ? { siteId: req.valid.body.siteId } : {}))
+})
 eodRouter.get('/monthly', requireOps('Monthly EOD', 'View'), validate({ query: monthQuery }), async (req, res) => {
   res.json(await m.listMonthly(req.valid.query))
 })

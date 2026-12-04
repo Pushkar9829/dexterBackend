@@ -5,6 +5,8 @@ import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
 import { CbrDaily, qtyPaise } from '../cbr/model.js'
+import { CashLoadingRecord } from '../cashloading/model.js'
+import { TxnRecord } from '../txndata/model.js'
 import { daysBetween, isoAdd } from '../cbr/shared.js'
 import { Site } from '../sites/model.js'
 import { ALF_MAX_DAYS, AlfForecast, CashForecast, type AlfForecastDoc, type CashForecastDoc, type ForecastKind, type ForecastStatus } from './model.js'
@@ -106,13 +108,15 @@ export async function listForecasts(q: ForecastQuery, scope: Record<string, unkn
 
 /**
  * Suggested required indent (PROVISIONAL rule, to be confirmed with Operations): average daily dispense of the last
- * 7 days (FFM: daily CBR; BM: earlier forecasts) × 2 days of cover − morning balance, rounded up to ₹10,000.
+ * 7 days (FFM: daily CBR; SF: approved Cash Loading withdrawals; BM: earlier forecasts) × 2 days of cover − morning balance, rounded up to ₹10,000.
  */
 export async function suggestIndent(kind: ForecastKind, atmId: string, date: string, morningBalancePaise = 0) {
   const site = await eligibleSite(kind, atmId)
   const from = isoAdd(date, -7)
   let samples: number[]
   if (kind === 'FFM') samples = (await CbrDaily.find({ atmId: site.atmId, date: { $gte: from, $lt: date } }).lean()).map((d) => qtyPaise(d.groups.dispensed))
+  // Self Funding: the franchise's approved Cash Loading records (cash withdrawn / dispensed per day)
+  else if (kind === 'SF') samples = (await CashLoadingRecord.find({ atmId: site.atmId, status: 'Approved', date: { $gte: from, $lt: date } }, { cashWithdrawalPaise: 1 }).lean()).map((d) => d.cashWithdrawalPaise)
   else samples = (await CashForecast.find({ kind, atmId: site.atmId, date: { $gte: from, $lt: date } }).lean()).map((d) => d.dispensedPaise)
   const avg = samples.length ? Math.round(samples.reduce((s, x) => s + x, 0) / samples.length) : 0
   const step = 10_000_00
@@ -209,5 +213,51 @@ export async function listAlfFc(q: { status?: string; atmId?: string; from?: str
   return {
     items,
     kpi: { total: items.length, pendingApproval: items.filter((r) => r.status === 'Submitted').length, approvedPaise: items.filter((r) => r.status === 'Approved').reduce((s, r) => s + r.amountPaise, 0), livePaise: live.reduce((s, r) => s + r.amountPaise, 0) },
+  }
+}
+
+// ── Business forecasting (§15 capability 12, server-side) ──
+const pctOf = (a: number, b: number) => (b ? Math.round(((a - b) / b) * 100) : 0)
+const daysInMonth = (m: string) => new Date(Date.UTC(Number(m.slice(0, 4)), Number(m.slice(5, 7)), 0)).getUTCDate()
+
+/**
+ * Expected transactions and business for a month from verified Transaction Data: month-to-date run rate × days in
+ * the month, compared with the previous month; plus the cash forecasts on file (by kind / status) that feed indent
+ * and ALF planning. Default month = the latest month with transaction data.
+ */
+export async function businessForecast(q: { month?: string; funding?: string; frId?: string }) {
+  const base: Record<string, unknown> = { verification: 'Verified' }
+  if (q.funding) base.funding = q.funding
+  if (q.frId) base.frId = q.frId
+  const month = q.month ?? (await TxnRecord.findOne(base, { month: 1 }).sort({ month: -1 }).lean())?.month ?? new Date().toISOString().slice(0, 7)
+  const prevMonth = isoAdd(`${month}-01`, -1).slice(0, 7)
+  const agg = async (m: string) => {
+    const [r] = await TxnRecord.aggregate<{ n: number; amt: number; days: string[]; atms: string[] }>([
+      { $match: { ...base, month: m } },
+      { $group: { _id: null, n: { $sum: '$txnCount' }, amt: { $sum: '$amountPaise' }, days: { $addToSet: '$txnDate' }, atms: { $addToSet: '$atmId' } } },
+    ])
+    return { txns: r?.n ?? 0, amountPaise: r?.amt ?? 0, days: r?.days.length ?? 0, atms: r?.atms.length ?? 0 }
+  }
+  const [cur, prev] = await Promise.all([agg(month), agg(prevMonth)])
+  const dim = daysInMonth(month)
+  const projTxns = cur.days ? Math.round((cur.txns / cur.days) * dim) : cur.txns
+  const projAmountPaise = cur.days ? Math.round((cur.amountPaise / cur.days) * dim) : cur.amountPaise
+  const fc = await CashForecast.aggregate<{ _id: { kind: string; status: string }; n: number; required: number }>([
+    { $match: { date: { $gte: `${month}-01`, $lte: `${month}-31` }, ...(q.frId ? { frId: q.frId } : {}) } },
+    { $group: { _id: { kind: '$kind', status: '$status' }, n: { $sum: 1 }, required: { $sum: '$requiredIndentPaise' } } },
+  ])
+  const forecasts = fc.map((f) => ({ kind: f._id.kind, status: f._id.status, count: f.n, requiredIndentPaise: f.required }))
+  const approved = forecasts.filter((f) => f.status === 'Approved').reduce((s, f) => s + f.count, 0)
+  const total = forecasts.reduce((s, f) => s + f.count, 0)
+  const vsPrev = prev.txns ? pctOf(projTxns, prev.txns) : null
+  return {
+    month, prevMonth, daysInMonth: dim, basis: 'Verified transaction data (month-to-date run rate) + cash forecasts on file', rule: 'PROVISIONAL: month-to-date ÷ days with data × days in month',
+    current: cur, previous: prev,
+    projection: { txns: projTxns, amountPaise: projAmountPaise, vsPreviousPct: vsPrev },
+    forecasts, forecastTotals: { total, approved },
+    findings: [
+      `Expected ${month} transactions ≈ ${projTxns.toLocaleString('en-IN')} (${inr(projAmountPaise)}) from ${cur.days} day(s) of data${vsPrev !== null ? ` — ${vsPrev > 0 ? '+' : ''}${vsPrev}% vs ${prevMonth} (${prev.txns.toLocaleString('en-IN')})` : ''}.`,
+      `${total} BM / FFM / SF cash forecasts on file for ${month}, ${approved} approved — basis for indent and ALF planning.`,
+    ],
   }
 }

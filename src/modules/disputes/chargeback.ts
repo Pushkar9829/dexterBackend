@@ -13,7 +13,8 @@ import { HOUR } from '../../lib/misc.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
 import { audit } from '../audit/service.js'
-import { findCashSource } from '../cbr/lookup.js'
+import { findCashSource, findEodSource, findEvidenceSources } from '../cbr/lookup.js'
+import { chargebackExtractor, patternExtractor } from './extractors.js'
 import { Site } from '../sites/model.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { applyCorrection, assertVisible, attachFile, franchiseName, frScope, fundingOf, hist, isFranchisee, maskTail, normDate, opsGuard, parseTable, rupeesToPaise, sendCsv, tableUpload } from '../opsintel/shared.js'
@@ -27,44 +28,14 @@ const REVIEW = opsGuard(M, ['Review'])
 const APPROVE = opsGuard(M, ['Approve'])
 const HIDE = { _id: 0 } as const
 
-// ── Extraction (rule-based "AI agent" parser; values are always human-verified) ──
-type Key = 'atmId' | 'rrn' | 'amount' | 'txnDate' | 'txnTime' | 'reason' | 'cardNumber' | 'caseRef'
-const RX: Record<Key, RegExp[]> = {
-  atmId: [/\b(?:ATM|Terminal)\s*(?:ID|No\.?|Number)?\s*[:#-]?\s*([A-Z]{2,}[A-Z0-9-]{3,})/i, /\b(DX[A-Z]{2}\d{4,6}|DX-[A-Z]{2}-\d{4,6})\b/],
-  rrn: [/\bRRN\s*(?:No\.?|Number)?\s*[:#-]?\s*(\d{12})\b/i, /\b(\d{12})\b/],
-  amount: [/\b(?:Dispute\s*Amount|Disputed\s*Amount|Chargeback\s*Amount|Txn\s*Amount|Transaction\s*Amount|Amount|Amt)\s*(?:\((?:Rs\.?|INR|₹)\))?\s*[:#-]?\s*(?:Rs\.?|INR|₹)?\s*([\d,]+(?:\.\d{1,2})?)/i],
-  txnDate: [/\b(?:Txn|Transaction)?\s*Date\s*(?:of\s*Txn)?\s*[:#-]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})/i],
-  txnTime: [/\b(?:Txn|Transaction)?\s*Time\s*[:#-]?\s*(\d{1,2}:\d{2}(?::\d{2})?)/i],
-  reason: [/\b(?:Dispute\s*Reason|Reason\s*Code|Reason|Error\s*Description|Nature\s*of\s*Dispute)\s*[:#-]\s*(.+)/i],
-  cardNumber: [/\bCard\s*(?:No\.?|Number)?\s*[:#-]?\s*([0-9Xx*]{4,}[0-9Xx* ]{2,}[0-9]{2,4})/i],
-  caseRef: [/\b(?:Case|Complaint|Dispute|Ticket)\s*(?:No\.?|ID|Number|Ref)\s*[:#-]?\s*([A-Z0-9/-]{4,})/i],
-}
-export function extractFromText(text: string): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const k of Object.keys(RX) as Key[])
-    for (const rx of RX[k]) {
-      const m = rx.exec(text)
-      if (m?.[1]) {
-        out[k] = k === 'atmId' ? m[1].trim().toUpperCase() : k === 'reason' ? m[1].trim().slice(0, 160) : m[1].trim()
-        break
-      }
-    }
-  return out
-}
-const COLS: Record<Key, RegExp> = { atmId: /atm|terminal/, rrn: /rrn|retrieval/, amount: /amount|amt/, txnDate: /date/, txnTime: /time/, reason: /reason|error|description|nature/, cardNumber: /card|pan/, caseRef: /case|ref|ticket|complaint/ }
-export function extractFromRow(row: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {}
-  const heads = Object.keys(row)
-  for (const k of Object.keys(COLS) as Key[]) {
-    const h = k === 'amount' ? (heads.find((x) => /dispute.*(amount|amt)/.test(x)) ?? heads.find((x) => COLS.amount.test(x))) : heads.find((x) => COLS[k].test(x) && !(k === 'txnDate' && /time/.test(x)))
-    if (h && row[h]) out[k] = row[h]!.trim()
-  }
-  return out
-}
+// ── Extraction: pluggable extractor (./extractors.ts; default = text patterns). Values are always human-verified ──
+/** Pattern extraction (kept for callers that need it synchronously). */
+export const extractFromText = (text: string) => patternExtractor.fromText(text) as Record<string, string>
+export const extractFromRow = (row: Record<string, string>) => patternExtractor.fromRow(row) as Record<string, string>
 export const detectSource = (text: string): 'NPCI' | 'Bank' => (/\bNPCI\b|\bNFS\b|\bUPI\b/i.test(text) ? 'NPCI' : 'Bank')
 
-type Draft = { line: number; extracted: Record<string, string>; errors: string[]; atmId?: string }
-async function checkDrafts(items: Record<string, string>[]): Promise<Draft[]> {
+export type Draft = { line: number; extracted: Record<string, string>; errors: string[]; atmId?: string }
+export async function checkDrafts(items: Record<string, string>[]): Promise<Draft[]> {
   const refs = [...new Set(items.map((e) => (e.atmId ?? '').toUpperCase()).filter(Boolean))]
   const sites = await Site.find({ atmId: { $in: refs } }, { atmId: 1 }).lean()
   const known = new Set(sites.map((s) => s.atmId))
@@ -82,7 +53,7 @@ async function checkDrafts(items: Record<string, string>[]): Promise<Draft[]> {
 
 const vars = (r: Pick<ChargebackDoc, 'siteId' | 'atmId' | 'franchiseName'>, status: string) => ({ Site_ID: r.siteId, ATM_ID: r.atmId, Franchise_Name: r.franchiseName, Current_Status: status })
 
-async function createDrafts(drafts: Draft[], intake: { kind: IntakeKind; fileName?: string; raw: string }, source: 'NPCI' | 'Bank', receivedAt: Date) {
+export async function createDrafts(drafts: Draft[], intake: { kind: IntakeKind; fileName?: string; raw: string; messageId?: string; from?: string; subject?: string }, source: 'NPCI' | 'Bank', receivedAt: Date) {
   return withTransaction(async () => {
     const actor = currentActor()
     const ids: string[] = []
@@ -94,10 +65,10 @@ async function createDrafts(drafts: Draft[], intake: { kind: IntakeKind; fileNam
       const [cb] = await Chargeback.create(
         [{
           cbId, source, caseRef: e.caseRef ?? '', receivedAt, responseDueAt: new Date(receivedAt.getTime() + RESPONSE_WINDOW_HOURS * HOUR),
-          intake: { ...intake, raw: intake.raw.slice(0, 4000), importedBy: actor.userId, importedByName: actor.name, row: intake.kind === 'File' ? d.line : undefined }, extracted: e,
+          intake: { ...intake, raw: intake.raw.slice(0, 4000), importedBy: actor.userId, importedByName: actor.name, row: intake.kind === 'File' ? d.line : undefined, extractor: chargebackExtractor().version }, extracted: e,
           atmId: site.atmId, siteId: site.siteId, frId: site.frId, franchiseName: await franchiseName(site.frId), funding: fundingOf(site.siteType), cardNumber: maskTail(e.cardNumber), rrn: e.rrn,
           txnAmountPaise: amt, disputeAmountPaise: amt, txnDate: normDate(e.txnDate), txnTime: e.txnTime ?? '', txnType: 'Withdrawal - Card', reason: e.reason ?? '',
-          status: 'Awaiting Franchise Response', priorEvidence: [], followUps: [], version: 1, versions: [], cashSource: await findCashSource(site.atmId, normDate(e.txnDate)),
+          status: 'Awaiting Franchise Response', priorEvidence: [], followUps: [], version: 1, versions: [], cashSource: await findCashSource(site.atmId, normDate(e.txnDate)), eodSource: await findEodSource(site.atmId, normDate(e.txnDate)),
           history: [hist(`${source} ${intake.kind.toLowerCase()} received${intake.fileName ? ` (${intake.fileName})` : ''} — draft created; franchise response due within ${RESPONSE_WINDOW_HOURS} h`)],
         }],
         sess(),
@@ -117,7 +88,8 @@ chargebackRouter.post('/import', CRM, tableUpload.single('file'), validate({ que
   const f = req.file
   if (!f) throw badRequest('Attach the bank / NPCI file in the "file" field', undefined, 'FILE_REQUIRED')
   const isText = f.originalname.toLowerCase().endsWith('.txt')
-  const items = isText ? [extractFromText(f.buffer.toString('utf8'))] : (await parseTable(f.buffer, f.originalname)).map(extractFromRow)
+  const x = chargebackExtractor()
+  const items: Record<string, string>[] = isText ? [await x.fromText(f.buffer.toString('utf8'))] : await Promise.all((await parseTable(f.buffer, f.originalname)).map((row) => x.fromRow(row)))
   if (!items.length) throw badRequest('No rows found in the file', undefined, 'EMPTY_FILE')
   const drafts = await checkDrafts(items)
   const source = req.valid.query.source ?? detectSource(isText ? f.buffer.toString('utf8') : f.originalname)
@@ -133,7 +105,7 @@ chargebackRouter.post('/intake', CRM, validate({ body: z.object({ text: z.string
   // the intake channel implies the source when none is given (NPCI portal → NPCI, bank dispute file → Bank)
   if (!b.source && b.kind === 'NPCI') b.source = 'NPCI'
   if (!b.source && b.kind === 'Bank File') b.source = 'Bank'
-  const drafts = await checkDrafts([extractFromText(b.text)])
+  const drafts = await checkDrafts([await chargebackExtractor().fromText(b.text)])
   if (b.dryRun) return void res.json({ dryRun: true, source: b.source ?? detectSource(b.text), drafts })
   if (drafts[0]!.errors.length) throw badRequest(drafts[0]!.errors[0]!, drafts[0], 'EXTRACTION_INCOMPLETE')
   const ids = await createDrafts(drafts, { kind: b.kind, raw: b.text }, b.source ?? detectSource(b.text), b.receivedAt ? new Date(b.receivedAt) : new Date())
@@ -197,7 +169,10 @@ chargebackRouter.post('/:id/verify-data', CRM, validate({ body: z.object({ patch
     for (const k of keys) if (k !== 'atmId') (r as any)[k] = patch[k]
     if (r.funding !== 'Full Funding' && r.funding !== 'Self Funding') throw badRequest('Chargebacks apply to Full Funding or Self Funding sites only', undefined, 'FUNDING_NOT_ELIGIBLE')
     if (!/^\d{12}$/.test(r.rrn) || !(r.disputeAmountPaise > 0) || !r.txnDate || !r.reason) throw badRequest('ATM ID, 12-digit RRN, dispute amount, txn date and reason must be valid before verification', undefined, 'INVALID_DATA')
-    if (keys.includes('txnDate') || keys.includes('atmId')) r.cashSource = await findCashSource(r.atmId, r.txnDate)
+    if (keys.includes('txnDate') || keys.includes('atmId')) {
+      r.cashSource = await findCashSource(r.atmId, r.txnDate)
+      r.eodSource = await findEodSource(r.atmId, r.txnDate)
+    }
     const a = currentActor()
     r.dataVerified = { by: a.userId, byName: a.name, at: new Date() }
     const diff = keys.map((k) => ({ field: String(k), from: (before as any)[k], to: (r as any)[k] }))
@@ -243,10 +218,16 @@ chargebackRouter.post('/:id/evidence-check', CRM, validate({ body: z.object({ re
     if (!r.dataVerified) throw conflict('Verify the extracted data first', 'DATA_NOT_VERIFIED')
     assertNotOwnRecord({ submittedBy: r.evidence?.submittedBy }, 'this evidence')
     if (req.valid.body.result === 'Mismatch' && !req.valid.body.note) throw badRequest('Explain the mismatch', undefined, 'NOTE_REQUIRED')
-    r.cashSource = (await findCashSource(r.atmId, r.txnDate)) ?? r.cashSource ?? null
+    // §11.3: the master record (CBR for Full Funding, Cash Loading for Self Funding) AND the EOD of the same date
+    const src = await findEvidenceSources(r.atmId, r.txnDate)
+    r.cashSource = src.cash ?? r.cashSource ?? null
+    r.eodSource = src.eod ?? r.eodSource ?? null
     const a = currentActor()
-    const against = r.cashSource ? `${r.cashSource.kind} ${r.cashSource.refId} (${r.cashSource.status})` : `${r.funding === 'Full Funding' ? 'CBR' : 'Cash Loading'} record not found`
-    r.evidenceCheck = { against, result: req.valid.body.result, note: req.valid.body.note, by: a.userId, byName: a.name, at: new Date() }
+    const cashTxt = r.cashSource ? `${r.cashSource.kind} ${r.cashSource.refId} (${r.cashSource.status})` : `${r.funding === 'Full Funding' ? 'CBR' : 'Cash Loading'} record not found`
+    const eodTxt = r.eodSource ? `EOD ${r.eodSource.refId} (${r.eodSource.status})` : 'EOD not found'
+    const against = `${cashTxt} + ${eodTxt}`
+    if (req.valid.body.result === 'Matched' && !(r.cashSource && r.eodSource) && !req.valid.body.note) throw badRequest('Matched without both the cash record and the EOD needs a note explaining the evidence used', { cash: !!r.cashSource, eod: !!r.eodSource }, 'NOTE_REQUIRED')
+    r.evidenceCheck = { against, result: req.valid.body.result, note: req.valid.body.note, by: a.userId, byName: a.name, at: new Date(), cashRef: r.cashSource?.refId, eodRef: r.eodSource?.refId, sourcesComplete: !!(r.cashSource && r.eodSource) }
     r.status = 'Evidence Verified'
     r.history.push(hist(`Evidence ${req.valid.body.result.toLowerCase()} against ${against}${req.valid.body.note ? ` — ${req.valid.body.note}` : ''}`))
     await r.save(sess())
