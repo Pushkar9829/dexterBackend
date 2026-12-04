@@ -14,7 +14,7 @@ import { emitWorkflow } from '../workflow/service.js'
 import { escapeRegex } from '../../lib/pagination.js'
 import {
   DOC_META, DOC_SEQUENCE, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc, LegalSiteProfile, OTHER_REASON_STATUSES, PVC_LOCKED_STATUSES, SITE_LEGAL_KEY,
-  type AuditSource, type ChequeDoc, type CourierEntry, type DocKind, type LegalDocDoc, type OtherDocDoc, type OtherStatus, type PvcDoc, type Signatory, type SignedUpload,
+  type AuditSource, type ChequeDoc, type CourierEntry, type FileRef, type DocKind, type LegalDocDoc, type OtherDocDoc, type OtherStatus, type PvcDoc, type Signatory, type SignedUpload,
 } from './model.js'
 
 const actorRole = () => {
@@ -455,6 +455,50 @@ export async function updateCheque(chequeId: string, patch: Partial<ChequeDoc>) 
     await logEvent({ ref: chequeId, siteId: d.siteId, event: 'Updated', outcome: d.acknowledgement, context: Object.keys(rest).join(', ') })
     await audit({ entity: 'LegalCheque', ref: chequeId, action: 'Cheque record updated', before, after: d.toObject() })
     return d.toObject()
+  })
+}
+/**
+ * Franchisee sends a security cheque from the app (UAT 04.12.2026): cheque no., bank, a/c, purpose (amount is always 0
+ * for a security cheque), the scanned cheque, and how it was dispatched (courier / Speed Post, docket no., receipt photo).
+ * The site's cheque record gets the new entry (one is created if the site has none); acknowledgement goes back to
+ * Pending so the Postal team → Legal / cheque team → Admin chain picks it up, and the CRM gets a task.
+ */
+export async function myAddCheque(frId: string, x: { siteId: string; chequeNumber: string; bankName: string; accountNumber: string; allottedTo: ChequeDoc['chequeEntries'][number]['allottedTo']; purpose: string; courierName: string; docketNumber: string; dispatchDate: string; chequeFile?: FileRef; receiptFile?: FileRef }) {
+  return withTransaction(async () => {
+    const { site: _s, ...sf } = await siteFields(x.siteId)
+    if (sf.frId !== frId) throw forbidden('This site is not mapped to your franchise')
+    const a = currentActor()
+    const entry = { bankName: x.bankName, accountNumber: x.accountNumber, chequeNumber: x.chequeNumber, allottedTo: x.allottedTo, purpose: x.purpose, amount: 0, source: 'Mobile app' }
+    const dispatch = { frBankName: x.bankName, frPod: x.docketNumber, frPodDate: x.dispatchDate, courierName: x.courierName, ...(x.receiptFile ? { courierReceipt: x.receiptFile } : {}), acknowledgement: 'Pending' as const, dispatchedBy: a.name }
+    const docs = x.chequeFile ? [x.chequeFile] : []
+    let d = (await LegalCheque.findOne({ siteId: sf.siteId, frId, deleted: false }, null, sess())) ?? undefined
+    if (d) {
+      if (d.chequeEntries.some((e) => e.chequeNumber === x.chequeNumber)) throw conflict(`Cheque ${x.chequeNumber} is already on this site's record`, 'DUPLICATE')
+      const before = d.toObject()
+      d.chequeEntries.push({ ...entry, sn: d.chequeEntries.length + 1 })
+      d.documents.push(...docs)
+      Object.assign(d, dispatch, { remark: `${x.purpose} · sent by ${x.courierName} ${x.docketNumber} (franchise app)`, updatedBy: a.userId })
+      await d.save(sess())
+      await audit({ entity: 'LegalCheque', ref: d.chequeId, action: 'Cheque added from the franchise app', before, after: d.toObject() })
+    } else {
+      const chequeId = await bizId('LEGCHQ', 'CHQ', 5)
+      ;[d] = await LegalCheque.create(
+        [{
+          ...sf, chequeId, franchiseeName: await franchiseName(frId), mobileNumber: '', model: '', type: 'FR', hitachiChequeNumber: x.allottedTo === 'Hitachi' || x.allottedTo === 'Both' ? x.chequeNumber : '', dexterChequeNumber: x.allottedTo === 'Dexter' || x.allottedTo === 'Both' ? x.chequeNumber : '',
+          podToBank: '', bankPodDate: '', receivedBy: '', documentType: 'Cheque Scan PDF', documents: docs, handoverStaff: '', remark: `${x.purpose} · sent by ${x.courierName} ${x.docketNumber} (franchise app)`,
+          chequeEntries: [{ ...entry, sn: 1 }], ...dispatch, deleted: false, createdBy: a.userId,
+        }],
+        sess(),
+      )
+      await audit({ entity: 'LegalCheque', ref: d!.chequeId, action: 'Cheque record created from the franchise app', after: d!.toObject() })
+    }
+    await logEvent({ ref: d!.chequeId, siteId: sf.siteId, event: 'Submitted', outcome: 'Pending', context: `Cheque ${x.chequeNumber} (${x.bankName}) sent by ${x.courierName}, docket ${x.docketNumber}`, source: 'Mobile app' })
+    await emitWorkflow({
+      module: 'Legal', event: 'Submit', refId: d!.chequeId, frId,
+      vars: { Site_ID: sf.siteId, ATM_ID: sf.atmId, Franchise_Name: await franchiseName(frId), Current_Status: 'Pending', Pending_Action: `Receive security cheque ${x.chequeNumber}` },
+      nextAction: { title: `Receive security cheque ${x.chequeNumber} (${x.courierName} ${x.docketNumber}) for ${sf.siteId}`, dueHours: 72 },
+    })
+    return d!.toObject()
   })
 }
 /** Soft delete of a legal register record (cheque / PVC / other document): reason mandatory, audited, event logged. */

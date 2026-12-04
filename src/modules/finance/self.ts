@@ -124,6 +124,9 @@ async function ownFiles(req: Request, ids: string[]) {
   const missing = ids.filter((id) => !found.some((f) => f.fileId === id))
   if (missing.length) throw badRequest(`Unknown file id(s): ${missing.join(', ')} — upload via /files first`, { missing }, 'UNKNOWN_FILE')
 }
+/** Fields the franchise never sees (e.g. the SD e-mail conversation PDF kept for the CRM, UAT 04.12.2026). */
+const STAFF_ONLY = ['conversationPdfFileId']
+const staffOnly = (d: Record<string, any>) => (d?.data ? { ...d, data: Object.fromEntries(Object.entries(d.data).filter(([k]) => !STAFF_ONLY.includes(k))) } : d)
 const VIEW = { _id: 0, recordId: 1, module: 1, status: 1, data: 1, siteId: 1, atmId: 1, frId: 1, version: 1, rejectReason: 1, approvedAt: 1, createdAt: 1, updatedAt: 1, 'ext.irn': 1, 'ext.irnStatus': 1 } as const
 
 export const myFinanceRouter = Router()
@@ -138,12 +141,13 @@ myFinanceRouter.get('/summary', async (req, res) => {
 myFinanceRouter.get('/:kind', validate({ params: z.object({ kind: kindZ }), query: paginationQuery.extend({ status: z.enum(FIN_STATUSES).optional(), atmId: z.string().optional() }) }), async (req, res) => {
   const q = req.valid.query
   const filter: Record<string, unknown> = { frId: frOf(req), ...(q.status ? { status: q.status } : {}), ...(q.atmId ? { atmId: String(q.atmId).toUpperCase() } : {}) }
-  res.json(await paginate(KINDS[req.valid.params.kind as Kind].mod.model as any, filter, q, { projection: VIEW as any }))
+  const page = await paginate(KINDS[req.valid.params.kind as Kind].mod.model as any, filter, q, { projection: VIEW as any })
+  res.json({ ...page, items: (page.items as Record<string, any>[]).map(staffOnly) })
 })
 myFinanceRouter.get('/:kind/:id', validate({ params: z.object({ kind: kindZ, id: z.string().max(40) }) }), async (req, res) => {
   const d = await (KINDS[req.valid.params.kind as Kind].mod.model as any).findOne({ recordId: req.valid.params.id, frId: frOf(req) }, VIEW).lean()
   if (!d) throw notFound('Record')
-  res.json(d)
+  res.json(staffOnly(d))
 })
 myFinanceRouter.post('/:kind', validate({ params: z.object({ kind: kindZ }) }), async (req, res) => {
   const k = KINDS[req.valid.params.kind as Kind]
@@ -155,5 +159,5 @@ myFinanceRouter.post('/:kind', validate({ params: z.object({ kind: kindZ }) }), 
   const rec = await (k.mod.create as (i: any) => Promise<any>)({ ...data, ...k.fixed, atmId: site.atmId, submit: true })
   const { _id, trail: _t, versions: _v, ...view } = rec
   void _id
-  res.status(201).json(view)
+  res.status(201).json(staffOnly(view))
 })

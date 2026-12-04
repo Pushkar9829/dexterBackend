@@ -7,9 +7,13 @@ import { logger } from '../../lib/logger.js'
 import { HOUR, MIN } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
 import { activeEmployee, emitWorkflow } from '../workflow/service.js'
+import { Notification } from '../workflow/model.js'
+import { User } from '../users/model.js'
+import { Franchise } from '../franchises/model.js'
+import { Employee } from '../employees/model.js'
 import { assertOwnSite, assertVisible, franchiseName, hist, isFranchisee, resolveSite } from '../opsintel/shared.js'
 import {
-  CATEGORIES, channelFor, Complaint, DEFAULT_COMPONENT, DEPARTMENT_FOR, MaintenanceTask, RESPONSE_MIN,
+  CATEGORIES, channelFor, Complaint, DEFAULT_COMPONENT, DEPARTMENT_FOR, FlmLog, MaintenanceTask, RESPONSE_MIN,
   type ComplaintDoc, type Department, type Priority,
 } from './model.js'
 import { complaintSlaHoursFor } from './sla.js'
@@ -18,6 +22,7 @@ import { escalationTarget } from './escalation.js'
 export type ComplaintInput = {
   atmOrSite: string; category: string; subcategory: string; priority: Priority; title: string; details: string; reportingAuthority?: string; component?: string; department?: Department
   impact?: 'Down' | 'Degraded' | 'None'; attachments?: string[]; receivedAt?: Date
+  flm?: 'Done' | 'Not Done'; evidenceGeo?: { fileId?: string; kind: 'photo' | 'video'; lat: number; lng: number; accuracyM?: number; at?: Date }[]
 }
 const vars = (c: Pick<ComplaintDoc, 'siteId' | 'atmId' | 'franchiseName' | 'status' | 'subStatus'>) => ({ Site_ID: c.siteId, ATM_ID: c.atmId, Franchise_Name: c.franchiseName, Current_Status: `${c.status} · ${c.subStatus}` })
 
@@ -48,13 +53,72 @@ export async function createComplaint(input: ComplaintInput, req: Request) {
         category: input.category, subcategory: input.subcategory, priority: input.priority, slaHours, slaStartAt: receivedAt, slaDueAt: new Date(receivedAt.getTime() + slaHours * HOUR),
         responseDueAt: new Date(receivedAt.getTime() + RESPONSE_MIN[input.priority] * MIN), title: input.title.trim(), details: input.details.trim(), attachments: input.attachments ?? [],
         department: input.department ?? DEPARTMENT_FOR[input.category] ?? 'HD Team', docket: `DKT-${complaintId.slice(4)}`, status: 'Open', subStatus: 'New', impact: input.impact ?? 'None',
+        ...(input.flm ? { flm: input.flm } : {}), evidenceGeo: (input.evidenceGeo ?? []).map((g) => ({ ...g, at: g.at ?? new Date() })),
         updates: [], proposedFix: '', frSignOff: false, hdValidation: false, slaBreached: false, escalationLevel: 1, escalations: [], reopens: [], history: [hist(`Complaint logged via ${channelFor(authority)}`)],
       }],
       sess(),
     )
     await audit({ entity: 'Complaint', ref: complaintId, action: 'Complaint created', after: c!.toObject() })
     await emitWorkflow({ module: 'Complaint', event: 'Submit', refId: complaintId, frId: site.frId, vars: vars(c!), nextAction: { title: `Assign complaint ${complaintId} (${site.atmId} · ${input.subcategory})`, dueHours: Math.max(1, RESPONSE_MIN[input.priority] / 60), priority: input.priority } })
+    // UAT 04.12.2026: the franchisee gets an in-app alert as soon as the complaint is registered.
+    const frUsers = await User.find({ franchiseId: site.frId, role: 'Franchisee', status: 'Active' }, { userId: 1, email: 1 }).lean()
+    for (const u of frUsers) {
+      await Notification.create([{ notificationId: await nextId('NTF', 6), at: new Date(), to: u.email ?? '', userId: u.userId, channel: 'In-app', module: 'Complaint', refId: complaintId, text: `Your complaint has been registered: ${complaintId} · ${site.atmId} · ${input.subcategory}. The ticket number follows by e-mail within 3–5 hours.`, read: false }], sess())
+    }
     return c!.toObject()
+  })
+}
+
+/** CRM records the external ticket number received by e-mail (stops the 4-hour "no ticket" alert). */
+export async function setTicketNo(id: string, ticketNo: string) {
+  return withTransaction(async () => {
+    const c = await loadComplaint(id)
+    const prev = c.ticketNo
+    c.ticketNo = ticketNo.trim()
+    c.ticketAt = new Date()
+    c.history.push(hist(prev ? `Ticket number changed ${prev} → ${c.ticketNo}` : `Ticket number ${c.ticketNo} received`))
+    await c.save(sess())
+    await audit({ entity: 'Complaint', ref: c.complaintId, action: 'Ticket number recorded', before: { ticketNo: prev }, after: { ticketNo: c.ticketNo } })
+    const frUsers = await User.find({ franchiseId: c.frId, role: 'Franchisee', status: 'Active' }, { userId: 1, email: 1 }).lean()
+    for (const u of frUsers) await Notification.create([{ notificationId: await nextId('NTF', 6), at: new Date(), to: u.email ?? '', userId: u.userId, channel: 'In-app', module: 'Complaint', refId: c.complaintId, text: `Ticket number ${c.ticketNo} received for complaint ${c.complaintId} (${c.atmId}).`, read: false }], sess())
+    return c.toObject()
+  })
+}
+
+/**
+ * Every 15 min (UAT 04.12.2026): an open complaint with no ticket number 4 h after it was raised → alert the CRM
+ * (the owner if assigned, plus the franchise's CRM executive / reporting manager) once, so they send a reminder.
+ */
+export async function ticketOverdueJob(nowMs = Date.now()) {
+  const due = await Complaint.find({ status: 'Open', ticketNo: { $in: [null, ''] }, ticketAlertAt: null, receivedAt: { $lte: new Date(nowMs - 4 * HOUR) } }).limit(500)
+  let sent = 0
+  for (const c of due) {
+    const fr = await Franchise.findOne({ frId: c.frId }, { reportingManager: 1 }).lean()
+    const ids = [...new Set([c.owner, fr?.reportingManager].filter((x): x is string => !!x))]
+    const emps = ids.length ? await Employee.find({ employeeId: { $in: ids } }, { employeeId: 1, email: 1, userId: 1 }).lean() : []
+    const text = `No ticket number yet for complaint ${c.complaintId} (${c.atmId} · ${c.subcategory}) — 4 hours since it was raised. Send a reminder to the bank / vendor.`
+    for (const e of emps) {
+      await Notification.create({ notificationId: await nextId('NTF', 6), at: new Date(), to: e.email ?? '', userId: (e as { userId?: string }).userId, channel: 'In-app', module: 'Complaint', refId: c.complaintId, text, read: false })
+      sent++
+    }
+    c.ticketAlertAt = new Date(nowMs)
+    c.history.push(hist('No ticket number after 4 h — CRM alerted'))
+    await c.save()
+  }
+  if (due.length) logger.info({ complaints: due.length, alerts: sent }, 'complaints: ticket-overdue alerts')
+  return { complaints: due.length, alerts: sent }
+}
+
+/** FLM fixed it: no complaint, no ticket, no visit — only a log line per ATM (UAT 04.12.2026). */
+export async function logFlm(input: { atmOrSite: string; category: string; subcategory: string; engineer?: string; engineerType?: string; remark: string }, req: Request) {
+  return withTransaction(async () => {
+    const site = await resolveSite(input.atmOrSite)
+    assertOwnSite(req, site)
+    const a = currentActor()
+    const flmId = await nextId('FLM', 6)
+    const [d] = await FlmLog.create([{ flmId, atmId: site.atmId, siteId: site.siteId, frId: site.frId, franchiseName: await franchiseName(site.frId), category: input.category, subcategory: input.subcategory, engineer: input.engineer, engineerType: input.engineerType, remark: input.remark.trim(), resolved: true, at: new Date(), by: a.userId, byName: a.name }], sess())
+    await audit({ entity: 'FlmLog', ref: flmId, action: 'FLM resolved on call', after: d!.toObject() })
+    return d!.toObject()
   })
 }
 

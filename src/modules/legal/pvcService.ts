@@ -641,7 +641,11 @@ const EVENT_OF: Record<PvcNotificationType, string> = { '30_DAY': 'PVC_30_DAY_NO
 /** Send one PVC reminder (idempotent per person + type + dedupeKey). Returns null when it was already sent. */
 export async function sendPvcNotification(p: PvcPersonDoc, x: { type: PvcNotificationType; priority: PvcNotificationDoc['priority']; text: string; dedupeKey: string; certId?: string; daysRemaining?: number }) {
   if (await PvcNotification.exists({ personId: p.personId, type: x.type, dedupeKey: x.dedupeKey }).session(sess().session ?? null)) return null
-  const recipients = await personRecipients(p)
+  // UAT 04.12.2026: franchise PVC reminders (30 / 15 / 7 days, daily, after expiry) reach the franchisee AND the
+  // franchise's CRM executive (reporting manager) from the first one, not only on escalation.
+  const own = await personRecipients(p)
+  const crm = p.frId ? await employeeRecipients([await managerOf(p)]) : []
+  const recipients = [...own, ...crm.filter((c) => !own.some((o) => (o.userId && o.userId === c.userId) || (o.email && o.email === c.email)))]
   const now = new Date()
   const ids = await inApp(recipients, p.personId, x.text)
   const notificationId = await bizId('PVCNTF', 'PVN', 6)

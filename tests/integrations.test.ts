@@ -170,6 +170,18 @@ describe('SES email', () => {
     const failing = new SesEmailProvider({ region: 'ap-south-1', from: 'x@example.test' }, { send: async () => Promise.reject(new Error('MessageRejected')) })
     expect(await failing.send({ to: ['a@example.test'], subject: 'S', text: 'T' })).toEqual({ ok: false, error: 'MessageRejected' })
   })
+  it('sends attachments as raw MIME (PDF reaches the recipient)', async () => {
+    const sendFn = vi.fn(async () => ({ MessageId: 'ses-raw' }))
+    const p = new SesEmailProvider({ region: 'ap-south-1', from: 'no-reply@example.test' }, { send: sendFn })
+    expect(await p.send({ to: ['a@example.test'], bcc: ['b@example.test'], subject: 'Statement', text: 'See attached', attachments: [{ filename: 'statement.pdf', content: Buffer.from('%PDF-1.4 test'), contentType: 'application/pdf' }] })).toEqual({ ok: true, providerId: 'ses-raw' })
+    const input = (sendFn.mock.calls[0]! as unknown as [{ input: any }])[0].input
+    expect(input.Content.Simple).toBeUndefined()
+    const raw = Buffer.from(input.Content.Raw.Data).toString()
+    expect(raw).toContain('filename=statement.pdf')
+    expect(raw).toContain('application/pdf')
+    expect(raw).not.toContain('b@example.test') // Bcc only in the envelope
+    expect(input.Destination.BccAddresses).toEqual(['b@example.test'])
+  })
 })
 
 describe('S3 storage', () => {

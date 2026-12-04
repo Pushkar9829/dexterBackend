@@ -217,7 +217,7 @@ legalRouter.post('/other-docs/:id/verify', requireRight('Legal', 'Approve'), val
 export const myLegalRouter = Router()
 myLegalRouter.use(franchiseeOnly)
 myLegalRouter.get('/docs', async (req, res) => {
-  const docs = await LegalDocument.find({ frId: req.auth!.franchiseId }, { _id: 0, docId: 1, siteId: 1, atmId: 1, kind: 1, status: 1, version: 1, dueDate: 1, instructions: 1, feedback: 1, versions: 1, 'uploads.uploadId': 1, 'uploads.version': 1, 'uploads.file': 1, 'uploads.uploadedAt': 1, 'uploads.decision': 1, 'uploads.reason': 1 }).sort('siteId').lean()
+  const docs = await LegalDocument.find({ frId: req.auth!.franchiseId }, { _id: 0, docId: 1, siteId: 1, atmId: 1, kind: 1, status: 1, version: 1, dueDate: 1, instructions: 1, feedback: 1, versions: 1, 'uploads.uploadId': 1, 'uploads.version': 1, 'uploads.file': 1, 'uploads.uploadedAt': 1, 'uploads.decision': 1, 'uploads.reason': 1, 'couriers.direction': 1, 'couriers.courier': 1, 'couriers.awb': 1, 'couriers.dispatchedAt': 1, 'couriers.status': 1, 'couriers.deliveredAt': 1 }).sort('siteId').lean()
   res.json({ items: docs.map((d) => ({ ...d, meta: DOC_META[d.kind] })) })
 })
 myLegalRouter.post('/docs/:docId/upload', validate({ body: z.object({ fileId: z.string().max(40).optional(), name: z.string().trim().min(1).max(200), sizeKb: z.number().int().min(1).max(1_000_000) }) }), async (req, res) => {
@@ -241,6 +241,28 @@ myLegalRouter.get('/cheques/:id', async (req, res) => {
   if (!d) throw notFound('Cheque record')
   res.json(d)
 })
+/** Franchisee sends a security cheque (cheque details + courier / Speed Post docket + receipt photo). */
+myLegalRouter.post(
+  '/cheques',
+  validate({
+    body: z.object({
+      siteId: z.string().trim().min(1).max(40),
+      chequeNumber: z.string().trim().regex(/^\d{6}$/, 'Cheque number: 6 digits'),
+      bankName: z.string().trim().min(2).max(120),
+      accountNumber: z.string().trim().regex(/^\d{9,18}$/, 'Account number: 9 to 18 digits'),
+      allottedTo: z.enum(['Hitachi', 'Dexter', 'Bank', 'Both']).default('Dexter'),
+      purpose: z.string().trim().min(2).max(200),
+      courierName: z.string().trim().min(2).max(80),
+      docketNumber: z.string().trim().min(3).max(40),
+      dispatchDate: zIsoDate,
+      chequeFile: fileRef.optional(),
+      receiptFile: fileRef.optional(),
+    }),
+  }),
+  async (req, res) => {
+    res.status(201).json(await svc.myAddCheque(req.auth!.franchiseId!, req.valid.body))
+  },
+)
 myLegalRouter.get('/pvc', validate({ query: myList }), async (req, res) => {
   const q = req.valid.query
   res.json(await paginate(LegalPvc, own(req.auth!.franchiseId, pickFilters(q, ['siteId'])), q, { defaultSort: '-createdAt', projection: { updatedBy: 0, createdBy: 0 } }))

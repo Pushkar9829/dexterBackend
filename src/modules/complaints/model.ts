@@ -67,6 +67,15 @@ export type ComplaintDoc = {
   attachments: string[]
   department: Department
   docket: string
+  /** External ticket number (bank / MSP / vendor) received by e-mail, usually within 3–5 h (UAT 04.12.2026). */
+  ticketNo?: string
+  ticketAt?: Date
+  /** When the CRM was alerted that no ticket number came within 4 h. */
+  ticketAlertAt?: Date
+  /** FLM tried by the franchisee with the engineer on the phone before raising (Done / Not Done). */
+  flm?: 'Done' | 'Not Done'
+  /** GPS where the photo / video evidence was captured in the app. */
+  evidenceGeo?: { fileId?: string; kind: 'photo' | 'video'; lat: number; lng: number; accuracyM?: number; at: Date }[]
   owner?: string
   ownerName?: string
   assignedAt?: Date
@@ -117,6 +126,11 @@ const ComplaintSchema = new Schema<ComplaintDoc>(
     attachments: [String],
     department: { type: String, enum: DEPARTMENTS },
     docket: String,
+    ticketNo: String,
+    ticketAt: Date,
+    ticketAlertAt: Date,
+    flm: { type: String, enum: ['Done', 'Not Done'] },
+    evidenceGeo: [{ _id: false, fileId: String, kind: { type: String, enum: ['photo', 'video'] }, lat: Number, lng: Number, accuracyM: Number, at: Date }],
     owner: { type: String, index: true },
     ownerName: String,
     assignedAt: Date,
@@ -141,6 +155,33 @@ const ComplaintSchema = new Schema<ComplaintDoc>(
   { versionKey: false, timestamps: true },
 )
 export const Complaint = mongoose.model<ComplaintDoc>('Complaint', ComplaintSchema, 'complaints')
+
+/**
+ * FLM (first level maintenance) log (UAT 04.12.2026): problems the franchisee fixed with the engineer on the phone,
+ * so no complaint / ticket / site visit was needed. Kept per ATM to see how often each problem comes back.
+ */
+export type FlmLogDoc = { flmId: string; atmId: string; siteId: string; frId: string; franchiseName: string; category: string; subcategory: string; engineer?: string; engineerType?: string; remark: string; resolved: boolean; complaintId?: string; at: Date; by: string; byName: string }
+const FlmLogSchema = new Schema<FlmLogDoc>(
+  {
+    flmId: { type: String, required: true, unique: true },
+    atmId: { type: String, required: true, index: true },
+    siteId: String,
+    frId: { type: String, index: true },
+    franchiseName: String,
+    category: { type: String, index: true },
+    subcategory: String,
+    engineer: String,
+    engineerType: String,
+    remark: String,
+    resolved: { type: Boolean, default: true },
+    complaintId: String,
+    at: { type: Date, required: true, index: true },
+    by: String,
+    byName: String,
+  },
+  { versionKey: false, timestamps: true },
+)
+export const FlmLog = mongoose.model<FlmLogDoc>('FlmLog', FlmLogSchema, 'complaint_flm_logs')
 
 export type MaintenanceDoc = { maintenanceId: string; atmId: string; siteId: string; frId: string; title: string; owner: string; ownerName: string; due: string; source: string; complaintId?: string; status: 'Open' | 'Done'; doneAt?: Date; createdBy: string; history: Hist[] }
 const MaintenanceSchema = new Schema<MaintenanceDoc>(

@@ -11,11 +11,11 @@ import { audit } from '../audit/service.js'
 import { complaintGuard, type ComplaintAccess } from './access.js'
 import { Site } from '../sites/model.js'
 import { assertVisible, frScope, hist, isFranchisee, resolveSite, sendCsv } from '../opsintel/shared.js'
-import { CATEGORIES, COMPONENTS, Complaint, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, IMPACTS, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
+import { CATEGORIES, COMPONENTS, Complaint, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, FlmLog, IMPACTS, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
 import { complaintSlaHours, complaintSlaHoursFor } from './sla.js'
 import { COMPLAINT_SLA_CATEGORY } from '../setupcfg/model.js'
 import { complaintExtrasRouter } from './extras.js'
-import { addUpdate, assignComplaint, closeComplaint, createComplaint, createMaintenance, loadComplaint, reopenComplaint, resolveComplaint, returnComplaint } from './service.js'
+import { addUpdate, assignComplaint, closeComplaint, createComplaint, createMaintenance, loadComplaint, logFlm, setTicketNo, reopenComplaint, resolveComplaint, returnComplaint } from './service.js'
 
 export const complaintsRouter = Router()
 const HIDE = { _id: 0 } as const
@@ -125,9 +125,25 @@ const createBody = z.object({
   atmOrSite: z.string().trim().min(1), category: z.string().min(1), subcategory: z.string().min(1), priority: z.enum(PRIORITIES), title: z.string().trim().min(3).max(200), details: z.string().trim().max(4000).default(''),
   reportingAuthority: z.enum(REPORTING_AUTHORITIES as [string, ...string[]]).optional(), component: z.string().optional(), department: z.enum(DEPARTMENTS).optional(), impact: z.enum(IMPACTS).optional(),
   attachments: z.array(z.string()).max(10).optional(), receivedAt: z.coerce.date().optional(),
+  flm: z.enum(['Done', 'Not Done']).optional(),
+  evidenceGeo: z.array(z.object({ fileId: z.string().max(40).optional(), kind: z.enum(['photo', 'video']), lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180), accuracyM: z.number().min(0).max(100_000).optional(), at: z.coerce.date().optional() })).max(10).optional(),
 })
 complaintsRouter.post('/', guard('raise', 'raise'), validate({ body: createBody }), async (req, res) => {
   res.status(201).json(await createComplaint(req.valid.body, req))
+})
+
+/** FLM fixed on the call (no complaint): franchise app logs it; CRM / ops see the per-ATM history. */
+complaintsRouter.post('/flm', guard('raise', 'raise'), validate({ body: z.object({ atmOrSite: z.string().trim().min(1), category: z.string().min(1), subcategory: z.string().min(1), engineer: z.string().max(120).optional(), engineerType: z.string().max(40).optional(), remark: z.string().trim().min(3).max(1000) }) }), async (req, res) => {
+  res.status(201).json(await logFlm(req.valid.body, req))
+})
+complaintsRouter.get('/flm', guard('view'), validate({ query: paginationQuery.extend({ atmId: z.string().toUpperCase().optional(), category: z.string().optional() }) }), async (req, res) => {
+  const q = req.valid.query
+  const scope = req.auth!.role === 'Franchisee' ? { frId: req.auth!.franchiseId ?? '__none__' } : {}
+  res.json(await paginate(FlmLog, { ...scope, ...pickFilters(q, ['atmId', 'category']) }, q, { defaultSort: '-at', projection: { _id: 0 } }))
+})
+/** CRM records the external ticket number received by e-mail. */
+complaintsRouter.post('/:id/ticket', guard('work'), validate({ body: z.object({ ticketNo: z.string().trim().min(2).max(60) }) }), async (req, res) => {
+  res.json(await setTicketNo(String(req.params.id), req.valid.body.ticketNo))
 })
 
 complaintsRouter.get('/:id', VIEW, async (req, res) => {

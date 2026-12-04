@@ -149,7 +149,10 @@ export type ChequeDoc = {
   documents: FileRef[]
   handoverStaff: string
   remark: string
-  chequeEntries: { sn: number; bankName: string; accountNumber: string; chequeNumber: string; allottedTo: (typeof CHEQUE_ALLOTTED)[number] }[]
+  /** Courier / Speed Post the franchisee sent the cheques with (frPod = its POD / docket no.) + receipt photo. */
+  courierName?: string
+  courierReceipt?: FileRef
+  chequeEntries: { sn: number; bankName: string; accountNumber: string; chequeNumber: string; allottedTo: (typeof CHEQUE_ALLOTTED)[number]; purpose?: string; amount?: number; source?: string }[]
   deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string
   createdBy: string
   updatedBy?: string
@@ -181,7 +184,9 @@ const ChequeSchema = new Schema<ChequeDoc>(
     documents: [FileRefSchema],
     handoverStaff: String,
     remark: String,
-    chequeEntries: [{ _id: false, sn: Number, bankName: String, accountNumber: String, chequeNumber: String, allottedTo: { type: String, enum: CHEQUE_ALLOTTED } }],
+    courierName: String,
+    courierReceipt: FileRefSchema,
+    chequeEntries: [{ _id: false, sn: Number, bankName: String, accountNumber: String, chequeNumber: String, allottedTo: { type: String, enum: CHEQUE_ALLOTTED }, purpose: String, amount: Number, source: String }],
     deleted: { type: Boolean, default: false, index: true },
     deletedAt: Date,
     deletedBy: String,
@@ -234,7 +239,7 @@ const PvcSchema = new Schema<PvcDoc>(
 export const LegalPvc = mongoose.model<PvcDoc>('LegalPvc', PvcSchema, 'legal_pvc')
 
 // ── Other legal documents ──
-export const OTHER_CATEGORIES = ['Bank Mandate', 'Power of Attorney', 'NOC Clearance', 'Indemnity Bond', 'Rent Agreement', 'Board Resolution', 'Property Deed', 'Other'] as const
+export const OTHER_CATEGORIES = ['Bank Mandate', 'Power of Attorney', 'NOC Clearance', 'Indemnity Bond', 'Rent Agreement', 'Board Resolution', 'Property Deed', 'Legal Notice', 'Other'] as const
 /** 'Action Required' is shown as "Returned" in the UI. Archived = kept for the record, no longer in use. */
 export const OTHER_STATUSES = ['Verified', 'Pending Review', 'Action Required', 'Expired', 'Archived'] as const
 export type OtherStatus = (typeof OTHER_STATUSES)[number]

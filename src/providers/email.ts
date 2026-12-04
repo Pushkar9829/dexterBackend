@@ -3,7 +3,8 @@ import nodemailer, { type Transporter } from 'nodemailer'
 import { env, type Env } from '../config/env.js'
 import { logger } from '../lib/logger.js'
 
-export type EmailMessage = { to: string[]; cc?: string[]; bcc?: string[]; subject: string; text: string; html?: string }
+export type EmailAttachment = { filename: string; content: Buffer | string; contentType?: string }
+export type EmailMessage = { to: string[]; cc?: string[]; bcc?: string[]; subject: string; text: string; html?: string; attachments?: EmailAttachment[] }
 export type SendResult = { ok: boolean; providerId?: string; error?: string }
 
 export interface EmailProvider {
@@ -37,7 +38,7 @@ export class SmtpEmailProvider implements EmailProvider {
   }
   async send(msg: EmailMessage): Promise<SendResult> {
     try {
-      const info = await this.transporter.sendMail({ from: env.EMAIL_FROM, to: msg.to, cc: msg.cc, bcc: msg.bcc, subject: msg.subject, text: msg.text, html: msg.html, attachments: (msg as { attachments?: { filename: string; content: Buffer | string; contentType?: string }[] }).attachments })
+      const info = await this.transporter.sendMail({ from: env.EMAIL_FROM, to: msg.to, cc: msg.cc, bcc: msg.bcc, subject: msg.subject, text: msg.text, html: msg.html, attachments: msg.attachments })
       return { ok: true, providerId: info.messageId }
     } catch (err) {
       logger.error({ err }, 'SMTP send failed')
@@ -74,9 +75,22 @@ export class SesEmailProvider implements EmailProvider {
       ConfigurationSetName: this.opts.configurationSet,
     })
   }
+  /**
+   * A message with attachments (e.g. the PDF of a statement / letter): SES "Simple" content cannot carry files, so
+   * the full MIME message is built with nodemailer and sent as Raw content (Bcc stays in Destination only).
+   */
+  async rawCommand(msg: EmailMessage) {
+    const built = await nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'unix' }).sendMail({ from: this.opts.from, to: msg.to, cc: msg.cc, subject: msg.subject, text: msg.text, html: msg.html, attachments: msg.attachments })
+    return new SendEmailCommand({
+      FromEmailAddress: this.opts.from,
+      Destination: { ToAddresses: msg.to, CcAddresses: msg.cc?.length ? msg.cc : undefined, BccAddresses: msg.bcc?.length ? msg.bcc : undefined },
+      Content: { Raw: { Data: new Uint8Array(built.message as Buffer) } },
+      ConfigurationSetName: this.opts.configurationSet,
+    })
+  }
   async send(msg: EmailMessage): Promise<SendResult> {
     try {
-      const out = await this.client.send(this.command(msg))
+      const out = await this.client.send(msg.attachments?.length ? await this.rawCommand(msg) : this.command(msg))
       return { ok: true, providerId: out.MessageId }
     } catch (err) {
       logger.error({ err: (err as Error).message }, 'SES send failed')

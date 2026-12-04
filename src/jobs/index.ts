@@ -18,6 +18,7 @@ import { applyDueFundingChanges } from '../modules/sites/fundingChange.js'
 import { monthlyMasterJob } from '../modules/eod/monthly.js'
 import { pollMailbox } from '../modules/disputes/mailbox.js'
 import { overLimitAlerts } from '../modules/finance/clfLimit.js'
+import { ticketOverdueJob } from '../modules/complaints/service.js'
 
 /** Run a job body, logging (never throwing). */
 const safe = (name: string, fn: () => Promise<unknown>) => async () => {
@@ -91,6 +92,7 @@ export function startJobs() {
     cron.schedule('5 0 * * *', safe('sites.applyFundingChanges', () => applyDueFundingChanges()), { timezone: 'Asia/Kolkata' }),
     cron.schedule('45 23 * * *', safe('eod.monthlyMaster', () => monthlyMasterJob()), { timezone: 'Asia/Kolkata' }),
     cron.schedule('*/15 * * * *', safe('disputes.pollMailbox', () => pollMailbox())),
+    cron.schedule('*/15 * * * *', safe('complaints.ticketOverdue', () => ticketOverdueJob())), // no ticket no. 4 h after raising -> alert CRM
   ]
   logger.info({ escalation: env.ESCALATION_CRON }, 'background jobs started')
 }

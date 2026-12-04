@@ -32,6 +32,8 @@ const body = z.object({
   frIfsc: zIfsc,
   branchName: zText(120).optional(),
   attachmentFileId: z.string().optional(),
+  /** PDF of the e-mail conversation behind the approval (UAT 04.12.2026): CRM only, never sent to the franchise app. */
+  conversationPdfFileId: z.string().max(40).optional(),
   franchiseeName: zText(120).optional(),
   franchiseeNo: zText(40).optional(),
   receiptNo: zText(40).optional(),
@@ -63,7 +65,7 @@ export const sd = financeModule({
   hooks: {
     async prepare(d, { site, existing }) {
       if (d.paymentType === 'Cash' && d.amount > 20_000_000) throw badRequest('Cash deposits above ₹2,00,000 are not accepted (Income Tax s.269ST)', undefined, 'CASH_LIMIT')
-      await requireFiles([d.attachmentFileId])
+      await requireFiles([d.attachmentFileId, d.conversationPdfFileId])
       if (!existing && !d.attachmentFileId && d.paymentType !== 'Cash') throw badRequest('Attach the deposit proof (bank receipt / UTR screenshot)', { fields: ['attachmentFileId'] }, 'PROOF_REQUIRED')
       const fr = site ? await requireFranchise(site.frId) : null
       const g = await groupOf(site?.frId)
