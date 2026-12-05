@@ -9,7 +9,7 @@ import { ocrForFile } from '../opsintel/ocr.js'
 import { inspectStoredFile, mimeLabels } from '../opsintel/fileChecks.js'
 import type { FileMime } from '../files/model.js'
 import { assertOwnSite, attachFile, franchiseName, hist, isFranchisee, maskTail, resolveSite } from '../opsintel/shared.js'
-import { REVIEW_KEYS, WLA_WITHDRAWABLE, WlaStatement, type WlaCheck, type WlaReview } from './model.js'
+import { REVIEW_KEYS, WLA_WITHDRAWABLE, type WLA_ACTIONS, WlaStatement, type WlaCheck, type WlaReview } from './model.js'
 
 export const periodRange = (p: string) => {
   const [y, m] = p.split('-').map(Number)
@@ -20,7 +20,7 @@ export const periodRange = (p: string) => {
 /** Bank statement formats accepted for a WLA statement (scans or the bank's export). */
 export const WLA_FILE_TYPES: FileMime[] = ['application/pdf', 'image/jpeg', 'image/png', 'text/csv', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']
 
-export type WlaUploadInput = { site: string; period: string; fileId: string; passwordProtected: boolean; readable: boolean; remarks?: string; replacingId?: string }
+export type WlaUploadInput = { site: string; period: string; fileId: string; passwordProtected: boolean; readable: boolean; remarks?: string; replacingId?: string; hitachiCode?: string; clDate?: string; actionTaken?: (typeof WLA_ACTIONS)[number] }
 
 /**
  * Upload (franchise via mobile, or CRM on behalf) → validation checks → OCR suggestion compared with the
@@ -68,6 +68,7 @@ export async function uploadWla(input: WlaUploadInput, req: Request) {
         passwordProtected: input.passwordProtected, readable: input.readable, checks,
         ocr: { provider: ocr.provider, fields: ocr.fields, confidence: ocr.confidence, confirmedBy: actor.name, confirmedAt: now, mismatches },
         channel: isFranchisee(req) ? 'Mobile App' : 'Web (on behalf)', uploadedBy: actor.userId, uploadedByName: actor.name, uploadedAt: now, status: 'Pending Verification', remarks: input.remarks?.trim() || undefined,
+        hitachiCode: input.hitachiCode?.trim() || undefined, clDate: input.clDate, actionTaken: input.actionTaken,
         history: [hist(prev ? `Uploaded as replacement of ${prev.wlaId}` : 'Uploaded')], access: [],
       }],
       sess(),

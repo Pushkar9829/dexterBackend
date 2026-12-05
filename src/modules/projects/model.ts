@@ -137,6 +137,9 @@ export type InstallPhoto = {
 }
 export type PhotoCheck = { code: string; level: 'error' | 'warning'; message: string }
 export type Activation = { techLive: 'Pending' | 'Live'; techLiveDate: string; cashLive: 'Pending' | 'Live'; cashLiveDate: string; projectionDate: string; remarks: string; crmReview: ItemReview; crmRemark?: string }
+/** Sumit 8d8afe2 "6. Engineers Contact Details" (ATM / UPS / Network engineer name + number). */
+export type InstallEngineers = { atmEngineerName: string; atmEngineerNumber: string; upsEngineerName: string; upsEngineerNumber: string; networkEngineerName: string; networkEngineerNumber: string }
+export const ENGINEER_FIELDS = ['atmEngineerName', 'atmEngineerNumber', 'upsEngineerName', 'upsEngineerNumber', 'networkEngineerName', 'networkEngineerNumber'] as const
 export type InstallHistory = { at: Date; by: string; role: ActorRole; action: string; detail?: string }
 export type ApprovedVersion = { version: number; approvedAt: Date; approvedBy: string; remarks: string; snapshot: unknown; reopenedAt?: Date; reopenedBy?: string; reopenReason?: string }
 
@@ -159,6 +162,9 @@ export type InstallDoc = {
   activation: Activation
   photos: InstallPhoto[]
   finalRemarks: string
+  /** Sumit 8d8afe2 "5. Final Status › Status Date" (free text, DD.MM.YYYY). */
+  statusDate?: string
+  engineers?: Partial<InstallEngineers>
   status: InstallStatus
   franchiseSubmittedAt?: Date
   submittedBy?: string
@@ -202,6 +208,8 @@ const InstallSchema = new Schema<InstallDoc>(
     activation: { type: Schema.Types.Mixed, default: {} },
     photos: [PhotoSchema],
     finalRemarks: { type: String, default: '' },
+    statusDate: { type: String, default: '' },
+    engineers: new Schema(Object.fromEntries(ENGINEER_FIELDS.map((k) => [k, { type: String, default: '' }])), { _id: false }),
     status: { type: String, enum: INSTALL_STATUSES, index: true },
     franchiseSubmittedAt: Date,
     submittedBy: String,

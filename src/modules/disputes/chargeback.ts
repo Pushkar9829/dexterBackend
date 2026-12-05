@@ -18,7 +18,7 @@ import { chargebackExtractor, patternExtractor } from './extractors.js'
 import { Site } from '../sites/model.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { applyCorrection, assertVisible, attachFile, franchiseName, frScope, fundingOf, hist, isFranchisee, maskTail, normDate, opsGuard, parseTable, rupeesToPaise, sendCsv, tableUpload } from '../opsintel/shared.js'
-import { CB_OUTCOMES, CB_STATUSES, Chargeback, EVIDENCE_KINDS, type IntakeKind, RESPONSE_WINDOW_HOURS, REVIEW_DECISIONS, TXN_CONFIRMATIONS, type ChargebackDoc } from './model.js'
+import { CB_OUTCOMES, CB_STATUSES, Chargeback, EVIDENCE_KINDS, type IntakeKind, NATURES_OF_INCIDENT, RESPONSE_WINDOW_HOURS, REVIEW_DECISIONS, SF_NATURE_OF_INCIDENT, TXN_CONFIRMATIONS, type ChargebackDoc } from './model.js'
 
 export const chargebackRouter = Router()
 const M = 'Chargeback Dispute' as const
@@ -81,7 +81,7 @@ export async function createDrafts(drafts: Draft[], intake: { kind: IntakeKind; 
   })
 }
 
-chargebackRouter.get('/meta', VIEW, (_req, res) => res.json({ statuses: CB_STATUSES, evidenceKinds: EVIDENCE_KINDS, txnConfirmations: TXN_CONFIRMATIONS, reviewDecisions: REVIEW_DECISIONS, outcomes: CB_OUTCOMES, responseWindowHours: RESPONSE_WINDOW_HOURS }))
+chargebackRouter.get('/meta', VIEW, (_req, res) => res.json({ statuses: CB_STATUSES, evidenceKinds: EVIDENCE_KINDS, txnConfirmations: TXN_CONFIRMATIONS, reviewDecisions: REVIEW_DECISIONS, outcomes: CB_OUTCOMES, responseWindowHours: RESPONSE_WINDOW_HOURS, naturesOfIncident: NATURES_OF_INCIDENT }))
 
 /** Bank / NPCI file import (CSV / XLSX / TXT). dryRun=true shows the extraction for human checking first. */
 chargebackRouter.post('/import', CRM, tableUpload.single('file'), validate({ query: z.object({ dryRun: z.enum(['true', 'false']).optional(), source: z.enum(['NPCI', 'Bank']).optional(), receivedAt: z.string().datetime().optional() }) }), async (req, res) => {
@@ -144,6 +144,26 @@ async function load(id: string, req?: Request) {
 }
 const LOCKED = (r: ChargebackDoc) => ['Approved', 'Submitted to Bank', 'Closed'].includes(r.status)
 
+/** "Charge Back Dispute Details" extras + "Communication & Remarks" (Sumit's franchise app / CRM web form). */
+const COMMS_KEYS = ['natureOfIncident', 'adjustedAmountPaise', 'hitachiEmailDate', 'emailResponseDate', 'frRemark', 'wlaoRemark'] as const
+const commsBody = z.object({
+  natureOfIncident: z.enum([...NATURES_OF_INCIDENT, SF_NATURE_OF_INCIDENT]).optional(),
+  adjustedAmountPaise: z.number().int().min(0).optional(),
+  hitachiEmailDate: z.string().trim().max(20).optional(),
+  emailResponseDate: z.string().trim().max(20).optional(),
+  frRemark: z.string().trim().max(500).optional(),
+  wlaoRemark: z.string().trim().max(500).optional(),
+})
+type CommsBody = z.infer<typeof commsBody>
+/** Applies the given communication fields; returns the field diff (empty when nothing changed). */
+function applyComms(r: InstanceType<typeof Chargeback>, b: CommsBody) {
+  if (b.adjustedAmountPaise !== undefined && b.adjustedAmountPaise > r.txnAmountPaise) throw badRequest('Adjusted amount cannot exceed the transaction amount', undefined, 'INVALID_AMOUNT')
+  const keys = COMMS_KEYS.filter((k) => b[k] !== undefined && b[k] !== (r as any)[k])
+  const diff = keys.map((k) => ({ field: k, from: (r as any)[k], to: b[k] }))
+  for (const k of keys) (r as any)[k] = b[k]
+  return diff
+}
+
 /** CRM verification of the extracted data against the email / file; any change needs a reason. */
 const dataPatch = z.object({
   atmId: z.string().optional(), rrn: z.string().regex(/^\d{12}$/).optional(), txnAmountPaise: z.number().int().positive().optional(), disputeAmountPaise: z.number().int().positive().optional(),
@@ -186,7 +206,7 @@ chargebackRouter.post('/:id/verify-data', CRM, validate({ body: z.object({ patch
 
 /** Franchise evidence (own franchise only). Allowed after the window lapsed too (flagged late). */
 /** Franchise evidence; CRM staff may submit it on the franchise's behalf (reason mandatory, recorded as such). */
-chargebackRouter.post('/:id/evidence', opsGuard(M, ['Respond', 'Verify', 'Process']), validate({ body: z.object({ txnConfirmation: z.enum(TXN_CONFIRMATIONS), eodDetails: z.string().trim().min(2).max(2000), remarks: z.string().max(2000).default(''), files: z.array(z.object({ fileId: z.string(), kind: z.enum(EVIDENCE_KINDS) })).min(1).max(20), onBehalfReason: z.string().trim().max(500).optional() }) }), async (req, res) => {
+chargebackRouter.post('/:id/evidence', opsGuard(M, ['Respond', 'Verify', 'Process']), validate({ body: z.object({ txnConfirmation: z.enum(TXN_CONFIRMATIONS), eodDetails: z.string().trim().min(2).max(2000), remarks: z.string().max(2000).default(''), files: z.array(z.object({ fileId: z.string(), kind: z.enum(EVIDENCE_KINDS) })).min(1).max(20), onBehalfReason: z.string().trim().max(500).optional() }).merge(commsBody) }), async (req, res) => {
   const onBehalf = !isFranchisee(req)
   if (onBehalf && (req.valid.body.onBehalfReason ?? '').length < 3) throw badRequest('Submitting evidence on behalf of the franchise needs a reason', undefined, 'REASON_REQUIRED')
   const out = await withTransaction(async () => {
@@ -200,11 +220,26 @@ chargebackRouter.post('/:id/evidence', opsGuard(M, ['Respond', 'Verify', 'Proces
     const late = Date.now() > r.responseDueAt.getTime()
     r.evidence = { txnConfirmation: b.txnConfirmation, eodDetails: b.eodDetails, remarks: b.remarks, files, submittedAt: new Date(), submittedBy: a.userId, submittedByName: a.name, late, ...(onBehalf ? { onBehalf: true, onBehalfReason: b.onBehalfReason } : {}) }
     r.markModified('evidence')
+    const comms = applyComms(r, b)
     r.status = 'Evidence Submitted'
-    r.history.push(hist(`${onBehalf ? `Evidence submitted by ${a.name} on behalf of the franchise (${b.onBehalfReason})` : 'Franchise evidence submitted'} (${files.length} file(s))${late ? ' — after the 24 h window' : ''}`))
+    r.history.push(hist(`${onBehalf ? `Evidence submitted by ${a.name} on behalf of the franchise (${b.onBehalfReason})` : 'Franchise evidence submitted'} (${files.length} file(s))${late ? ' — after the 24 h window' : ''}`, comms.length ? comms : undefined))
     await r.save(sess())
     await audit({ entity: 'Chargeback', ref: r.cbId, action: onBehalf ? 'Chargeback evidence submitted on behalf of franchise' : 'Chargeback evidence submitted', detail: [onBehalf ? b.onBehalfReason : '', late ? 'late' : ''].filter(Boolean).join(' · ') || undefined })
     await emitWorkflow({ module: 'Reconciliation', event: 'Submit', refId: r.cbId, frId: r.frId, vars: vars(r, 'Evidence submitted'), nextAction: { title: `Check franchise evidence for chargeback ${r.cbId} against ${r.funding === 'Full Funding' ? 'CBR' : 'Cash Loading'}`, ownerId: 'EMP-005', dueHours: 12, priority: 'High' } })
+    return r.toObject()
+  })
+  res.json(out)
+})
+
+/** Communication & Remarks (WLAO / FR remarks, Hitachi email + response dates, nature of incident, adjusted amount). */
+chargebackRouter.post('/:id/communication', opsGuard(M, ['Respond', 'Verify', 'Process']), validate({ body: commsBody }), async (req, res) => {
+  const out = await withTransaction(async () => {
+    const r = await load(String(req.params.id), req)
+    const diff = applyComms(r, req.valid.body)
+    if (!diff.length) throw badRequest('Nothing changed', undefined, 'NO_CHANGE')
+    r.history.push(hist(`Communication & remarks updated (${diff.map((d) => d.field).join(', ')})`, diff))
+    await r.save(sess())
+    await audit({ entity: 'Chargeback', ref: r.cbId, action: 'Chargeback communication updated', before: Object.fromEntries(diff.map((d) => [d.field, d.from])), after: Object.fromEntries(diff.map((d) => [d.field, d.to])) })
     return r.toObject()
   })
   res.json(out)

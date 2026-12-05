@@ -6,7 +6,7 @@ import { providers } from '../../providers/index.js'
 import { StoredFile } from '../files/model.js'
 import { ocrForFile } from '../opsintel/ocr.js'
 import { assertVisible, frScope, isFranchisee, opsGuard, sendCsv } from '../opsintel/shared.js'
-import { WLA_STATUSES, WlaStatement } from './model.js'
+import { WLA_ACTIONS, WLA_STATUSES, WlaStatement } from './model.js'
 import { logWlaAccess, processWla, reviewWla, uploadWla, withdrawWla } from './service.js'
 import { notFound } from '../../lib/errors.js'
 
@@ -41,6 +41,7 @@ wlaRouter.post('/ocr-preview', UPLOAD, validate({ body: z.object({ fileId: z.str
 const uploadBody = z.object({
   site: z.string().trim().min(1), period: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/), fileId: z.string().min(1), passwordProtected: z.boolean().default(false), readable: z.boolean(),
   remarks: z.string().max(500).optional(), replacingId: z.string().optional(),
+  hitachiCode: z.string().trim().max(40).optional(), clDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD').optional(), actionTaken: z.enum(WLA_ACTIONS).optional(),
 })
 wlaRouter.post('/', UPLOAD, validate({ body: uploadBody }), async (req, res) => {
   res.status(201).json(await uploadWla(req.valid.body, req))

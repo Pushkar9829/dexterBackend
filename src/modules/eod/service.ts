@@ -11,7 +11,7 @@ import { plain } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
 import { assertNotOwnRecord, emitWorkflow, getConfig, type RecordVars } from '../workflow/service.js'
 import { docRefs, findSite, franchiseNameOf, fundingOf, makeAck, todayIst, type AckLang } from '../cbr/shared.js'
-import { AUDIT_REASONS, EOD_CATEGORIES, EodHistory, EodRecord, ledgerOf, type EodFunding, type EodRecordDoc, type EodType } from './model.js'
+import { AUDIT_REASONS, CBR_DENOMS, CBR_PARTICULARS, EOD_CATEGORIES, EodHistory, EodRecord, ledgerOf, type EodFunding, type EodRecordDoc, type EodType } from './model.js'
 
 /**
  * §5.3 points 3–4 — "the counter slip must show ₹40,000". Interpretation pending confirmation with Operations, so the
@@ -61,6 +61,21 @@ export type EodRequestInput = {
   declaredCashPaise: number
   ackLang: AckLang
   exceptionalReason?: string
+  mobileNo?: string
+  remark?: string
+  counterFileId?: string
+  cbrSummary?: { matrix: Partial<Record<(typeof CBR_PARTICULARS)[number], number[]>>; remarks?: string }
+}
+
+/** Row total of the CBR physical cash summary: counts × ₹200 / ₹100 / ₹500 / ₹2,000 (in rupees, as in the source form). */
+const cbrRowTotal = (row?: number[]) => (row ?? []).reduce((s, n, i) => s + (Number(n) || 0) * (CBR_DENOMS[i] ?? 0), 0)
+function cbrSummaryOf(c: EodRequestInput['cbrSummary']) {
+  if (!c) return undefined
+  return {
+    matrix: c.matrix, remarks: c.remarks?.trim() || undefined,
+    physicalTotal: cbrRowTotal(c.matrix.physical), replenishTotal: cbrRowTotal(c.matrix.replenishment), dispensedTotal: cbrRowTotal(c.matrix.dispensed), closingTotal: cbrRowTotal(c.matrix.closing),
+    submittedAt: new Date(),
+  }
 }
 
 /** UAT 8 — create a Routine / Cash Audit EOD request (franchise app, or CRM exceptional on the web). */
@@ -82,6 +97,7 @@ export async function createEodRequest(i: EodRequestInput, channel: EodRecordDoc
       errors.eodDate = `A ${i.type} EOD already exists for this ATM on this date`
     if (Object.keys(errors).length) throw badRequest('EOD request is incomplete', errors, 'EOD_VALIDATION')
     const [slip] = await docRefs([i.slipFileId], actor, 'EodRecord')
+    const [counter] = i.counterFileId ? await docRefs([i.counterFileId], actor, 'EodRecord') : []
     const rule = checkCounterSlip(i.slipAmountPaise)
     const eodId = await nextId(i.type === 'Routine' ? 'EOD-RT' : 'EOD-CA', 4)
     const ack = makeAck(i.ackLang, actor, false)
@@ -93,6 +109,8 @@ export async function createEodRequest(i: EodRequestInput, channel: EodRecordDoc
         channel, exceptionalReason: i.exceptionalReason?.trim() || undefined,
         counterSlip: { fileId: slip!.fileId, name: slip!.name, size: slip!.size, slipNo: i.slipNo.trim(), slipDate: i.slipDate, amountPaise: i.slipAmountPaise },
         declaredCashPaise: i.declaredCashPaise, rule: { ...rule, checkedAt: new Date() }, events: [],
+        mobileNo: i.mobileNo?.trim() || undefined, remark: i.remark?.trim() || undefined,
+        counterFile: counter ? { fileId: counter.fileId, name: counter.name, size: counter.size } : undefined, cbrSummary: cbrSummaryOf(i.cbrSummary),
         stage: rule.passed ? 'Pending Verification' : 'Exception Review', status: rule.passed ? 'Pending Verification' : 'In Progress',
         trail: { createdBy: actor.userId, createdByName: actor.name, createdAt: new Date(), submittedBy: actor.userId, submittedByName: actor.name, submittedAt: new Date(), acknowledgement: ack },
         modifications: [], taskRefs: [],

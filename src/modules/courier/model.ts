@@ -12,6 +12,10 @@ export type InwardStatus = (typeof INWARD_STATUSES)[number]
 export const DELIVERY_STATUSES = ['Dispatched', 'In Transit', 'Delivered', 'Returned'] as const
 export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number]
 export const PAID_BY_KINDS = ['Employee', 'Department', 'Company'] as const
+// Sumit build (8d8afe2) Daak fields: receiving / dispatching branch or hub, cheque link types and verification states
+export const DAK_BRANCHES = ['Delhi Central Hub', 'Agra Zonal Office', 'Jaipur Regional Office', 'Mumbai Headquarters (BKC)', 'Lucknow Operations Hub', 'Patna Regional Office']
+export const CHEQUE_LINK_TYPES = ['CONTAINS', 'REPLACEMENT_FOR', 'SUPPORTING_DOC'] as const
+export const CHEQUE_VERIFICATION = ['Verified', 'Under Custody', 'Deposited', 'Awaiting Receipt', 'Discrepancy'] as const
 
 export type DakFile = { fileId: string; name: string; kind: string; at: Date; by: string }
 export type CustodyEvent = { at: Date; by: string; action: string; from?: string; to?: string; location?: string; note?: string }
@@ -43,10 +47,12 @@ export const addressSnapshot = (a: Pick<AddressDoc, 'name' | 'organization' | 'l
 export type InwardDakDoc = {
   dakId: string
   receivedAt: Date
+  /** Receiving Branch / Hub */
+  branch?: string
   mode: (typeof DAK_MODES)[number]
   courierCompany: string
   docketNo: string
-  sender: { name: string; organization: string; address: string; phone: string }
+  sender: { name: string; organization: string; address: string; phone: string; email?: string }
   envelope: { number: string; type: string; identification: string }
   documentType: string
   description: string
@@ -58,6 +64,10 @@ export type InwardDakDoc = {
   register: string
   mapping: { legalRef: string; siteId: string; atmId: string; frId: string }
   tags: string[]
+  /** Cheque Included? */
+  chequeIncluded?: boolean
+  /** Remarks / Condition Notes */
+  remarks?: string
   status: InwardStatus
   custodian: string
   outwardRef?: string
@@ -68,10 +78,11 @@ const InwardSchema = new Schema<InwardDakDoc>(
   {
     dakId: { type: String, required: true, unique: true },
     receivedAt: { type: Date, required: true },
+    branch: { type: String, default: '' },
     mode: { type: String, enum: DAK_MODES },
     courierCompany: String,
     docketNo: { type: String, index: true },
-    sender: { name: String, organization: String, address: String, phone: String },
+    sender: { name: String, organization: String, address: String, phone: String, email: String },
     envelope: { number: String, type: { type: String }, identification: String },
     documentType: String,
     description: String,
@@ -83,6 +94,8 @@ const InwardSchema = new Schema<InwardDakDoc>(
     register: String,
     mapping: { legalRef: String, siteId: String, atmId: String, frId: String },
     tags: [String],
+    chequeIncluded: { type: Boolean, default: false },
+    remarks: { type: String, default: '' },
     status: { type: String, enum: INWARD_STATUSES, index: true },
     custodian: String,
     outwardRef: String,
@@ -97,10 +110,14 @@ export const InwardDak = mongoose.model<InwardDakDoc>('InwardDak', InwardSchema,
 export type OutwardDakDoc = {
   dakId: string
   dispatchDate: string
+  /** Dispatching Branch / Hub */
+  branch?: string
   recipientName: string
+  recipientPhone?: string
+  recipientEmail?: string
   addressId: string
   addressSnapshot: string
-  document: { name: string; type: string; reference: string }
+  document: { name: string; type: string; reference: string; particulars?: string }
   copy?: DakFile
   courierCompany: string
   awb: string
@@ -109,6 +126,10 @@ export type OutwardDakDoc = {
   paymentProof?: DakFile
   department: string
   costCentre: string
+  /** Handled By Staff */
+  handledBy?: string
+  /** Dispatch Remarks / Bag Barcode */
+  remarks?: string
   mapping?: { siteId?: string; atmId?: string; frId?: string }
   deliveryStatus: DeliveryStatus
   deliveredAt?: Date
@@ -128,10 +149,13 @@ const OutwardSchema = new Schema<OutwardDakDoc>(
   {
     dakId: { type: String, required: true, unique: true },
     dispatchDate: { type: String, required: true, index: true },
+    branch: { type: String, default: '' },
     recipientName: String,
+    recipientPhone: { type: String, default: '' },
+    recipientEmail: { type: String, default: '' },
     addressId: String,
     addressSnapshot: String,
-    document: { name: String, type: { type: String }, reference: String },
+    document: { name: String, type: { type: String }, reference: String, particulars: String },
     copy: FileSchema,
     courierCompany: String,
     awb: { type: String, index: true },
@@ -140,6 +164,8 @@ const OutwardSchema = new Schema<OutwardDakDoc>(
     paymentProof: FileSchema,
     department: String,
     costCentre: String,
+    handledBy: { type: String, default: '' },
+    remarks: { type: String, default: '' },
     mapping: { siteId: String, atmId: String, frId: String },
     deliveryStatus: { type: String, enum: DELIVERY_STATUSES, index: true },
     deliveredAt: Date,
@@ -158,3 +184,54 @@ const OutwardSchema = new Schema<OutwardDakDoc>(
   { versionKey: false, timestamps: true },
 )
 export const OutwardDak = mongoose.model<OutwardDakDoc>('OutwardDak', OutwardSchema, 'dak_outward')
+
+// ── Cheques in custody (Sumit 8d8afe2 "Cheque Linking Studio") ─────────
+// A physical cheque found in an inward dak, linked back to its originating dak / docket / courier.
+export type DakChequeDoc = {
+  chequeId: string
+  chequeNumber: string
+  bankName: string
+  branchName: string
+  amountPaise: number
+  partyName: string
+  franchiseeId: string
+  atmId: string
+  chequeDate: string
+  linkType: (typeof CHEQUE_LINK_TYPES)[number]
+  verificationStatus: (typeof CHEQUE_VERIFICATION)[number]
+  custodian: string
+  vaultLocation: string
+  notes: string
+  originatingDakId: string
+  originatingDocket: string
+  courier: string
+  receivedDate: string
+  createdBy: string
+  createdByName: string
+}
+const ChequeSchema = new Schema<DakChequeDoc>(
+  {
+    chequeId: { type: String, required: true, unique: true },
+    chequeNumber: { type: String, required: true },
+    bankName: { type: String, required: true },
+    branchName: { type: String, default: '' },
+    amountPaise: { type: Number, min: 0, required: true },
+    partyName: { type: String, required: true },
+    franchiseeId: { type: String, default: '' },
+    atmId: { type: String, default: '' },
+    chequeDate: { type: String, default: '' },
+    linkType: { type: String, enum: CHEQUE_LINK_TYPES, required: true },
+    verificationStatus: { type: String, enum: CHEQUE_VERIFICATION, default: 'Verified' },
+    custodian: { type: String, default: '' },
+    vaultLocation: { type: String, default: '' },
+    notes: { type: String, default: '' },
+    originatingDakId: { type: String, required: true, index: true },
+    originatingDocket: { type: String, default: '' },
+    courier: { type: String, default: '' },
+    receivedDate: { type: String, default: '' },
+    createdBy: String,
+    createdByName: String,
+  },
+  { versionKey: false, timestamps: true },
+)
+export const DakCheque = mongoose.model<DakChequeDoc>('DakCheque', ChequeSchema, 'dak_cheques')

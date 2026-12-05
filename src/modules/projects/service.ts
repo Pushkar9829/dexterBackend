@@ -13,8 +13,8 @@ import { Task } from '../workflow/model.js'
 import { activeEmployee, assertNotOwnRecord, emitWorkflow, getConfig } from '../workflow/service.js'
 import { bizId, isoDay, notifyRecipients, resolveSite } from './common.js'
 import {
-  BizProject, DEFAULT_CHECKLISTS, DOC_FIELDS, InstallChecklistConfig, ProjectEvent, SiteInstallation, STAGES,
-  type ActorRole, type ChecklistEntry, type ChecklistItem, type EntryStage, type InstallDoc, type InstallPhoto, type Lifecycle, type PhotoStage, type ProjectDoc, type StageKey,
+  BizProject, DEFAULT_CHECKLISTS, DOC_FIELDS, ENGINEER_FIELDS, InstallChecklistConfig, ProjectEvent, SiteInstallation, STAGES,
+  type ActorRole, type ChecklistEntry, type ChecklistItem, type EntryStage, type InstallDoc, type InstallEngineers, type InstallPhoto, type Lifecycle, type PhotoStage, type ProjectDoc, type StageKey,
 } from './model.js'
 import { checkPhoto, photoFacts, photoSummary } from './photoChecks.js'
 import { inScope, scopeOfActor } from './roles.js'
@@ -549,6 +549,38 @@ export async function setFinalRemarks(installId: string, text: string) {
     r.history.unshift(hist('CRM', 'Final remarks updated (team-only)'))
     await r.save(sess())
     await audit({ entity: 'SiteInstallation', ref: installId, action: 'Final remarks updated' })
+    return r.toObject()
+  })
+}
+
+/** Sumit 8d8afe2 "Status Date" + "6. Engineers Contact Details" (team-side, editable until locked). */
+export async function setFinalDetails(installId: string, next: { statusDate?: string; engineers?: Partial<InstallEngineers> }) {
+  return withTransaction(async () => {
+    const r = await loadInstall(installId)
+    assertEditable(r)
+    const cur = r.toObject()
+    const prev = { statusDate: cur.statusDate ?? '', engineers: { ...(cur.engineers ?? {}) } }
+    const changes: string[] = []
+    if (next.statusDate !== undefined && next.statusDate !== prev.statusDate) {
+      r.statusDate = next.statusDate
+      changes.push(`Status Date: ${prev.statusDate || '—'} → ${next.statusDate || '—'}`)
+    }
+    if (next.engineers) {
+      const eng: Partial<InstallEngineers> = { ...prev.engineers }
+      for (const k of ENGINEER_FIELDS) {
+        const v = next.engineers[k]
+        if (v !== undefined && v !== (eng[k] ?? '')) {
+          changes.push(`${k}: ${eng[k] || '—'} → ${v || '—'}`)
+          eng[k] = v
+        }
+      }
+      r.engineers = eng
+      r.markModified('engineers')
+    }
+    if (!changes.length) return r.toObject()
+    r.history.unshift(hist('CRM', 'Final status / engineers contact details updated', changes.join(', ')))
+    await r.save(sess())
+    await audit({ entity: 'SiteInstallation', ref: installId, action: 'Final details updated', before: prev, after: { statusDate: r.statusDate, engineers: r.engineers } })
     return r.toObject()
   })
 }

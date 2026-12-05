@@ -14,7 +14,7 @@ import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { ocrForFile } from '../opsintel/ocr.js'
 import { inspectStoredFile } from '../opsintel/fileChecks.js'
 import { assertVisible, attachFile, frScope, hist, isFranchisee, opsGuard, sendCsv } from '../opsintel/shared.js'
-import { TDS_DOC_TYPES, TDS_PERIODS, TDS_STATUSES, TdsDoc } from './model.js'
+import { TDS_ACTIONS, TDS_DOC_TYPES, TDS_PERIODS, TDS_STATUSES, TdsDoc } from './model.js'
 
 export const tdsRouter = Router()
 const VIEW = opsGuard('TDS Letter', ['View', 'View Own'])
@@ -32,8 +32,8 @@ const QUARTER_OF: Record<string, string> = { Q1: 'Q1 (Apr–Jun)', Q2: 'Q2 (Jul�
 /** Franchise users only see Active documents of their own franchise. */
 const scope = (req: Request) => (isFranchisee(req) ? { ...frScope(req), status: 'Active' } : {})
 
-const listQuery = paginationQuery.extend({ frId: z.string().optional(), fy: z.string().optional(), period: z.string().optional(), docType: z.string().optional(), status: z.enum(TDS_STATUSES).optional() })
-const filterOf = (req: any) => ({ ...pickFilters(req.valid.query, ['frId', 'fy', 'period', 'docType', 'status']), ...textFilter(req.valid.query.q, ['tdsId', 'franchiseName', 'frId']), ...scope(req) })
+const listQuery = paginationQuery.extend({ frId: z.string().optional(), fy: z.string().optional(), period: z.string().optional(), docType: z.string().optional(), status: z.enum(TDS_STATUSES).optional(), hitachiCode: z.string().max(40).optional() })
+const filterOf = (req: any) => ({ ...pickFilters(req.valid.query, ['frId', 'fy', 'period', 'docType', 'status', 'hitachiCode']), ...textFilter(req.valid.query.q, ['tdsId', 'franchiseName', 'frId']), ...scope(req) })
 
 tdsRouter.get('/', VIEW, validate({ query: listQuery }), async (req, res) => {
   res.json(await paginate(TdsDoc, filterOf(req), req.valid.query, { defaultSort: '-uploadedAt', projection: { ...HIDE, access: 0, ...(isFranchisee(req) ? { checks: 0, ocr: 0, history: 0 } : {}) } }))
@@ -55,6 +55,7 @@ tdsRouter.post('/ocr-preview', UPLOAD, validate({ body: z.object({ fileId: z.str
 const uploadBody = z.object({
   frId: z.string().trim().min(1), fy: zFy, period: z.enum(TDS_PERIODS), docType: z.enum(TDS_DOC_TYPES), tdsAmountPaise: z.number().int().min(0).optional(), fileId: z.string().min(1),
   remarks: z.string().max(500).optional(), replacingId: z.string().optional(),
+  hitachiCode: z.string().trim().max(40).optional(), clDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD').optional(), actionTaken: z.enum(TDS_ACTIONS).optional(),
 })
 /** Upload (CRM / Finance) → franchise + FY mapping → validation → master. A duplicate needs an explicit replacement (old version superseded). */
 tdsRouter.post('/', UPLOAD, validate({ body: uploadBody }), async (req, res) => {
@@ -93,7 +94,8 @@ tdsRouter.post('/', UPLOAD, validate({ body: uploadBody }), async (req, res) => 
         ],
         ocr: { provider: ocr.provider, fields: ocr.fields, confidence: ocr.confidence, confirmedBy: actor.name, confirmedAt: now, mismatches },
         uploadedBy: actor.userId, uploadedByName: actor.name, uploaderRole: actor.role, uploadedAt: now, status: 'Active', version: prev ? prev.version + 1 : 1, replaces: prev?.tdsId,
-        remarks: b.remarks?.trim() || undefined, history: [hist(prev ? `Uploaded as replacement of ${prev.tdsId}` : 'Uploaded')], access: [],
+        remarks: b.remarks?.trim() || undefined, hitachiCode: b.hitachiCode?.trim() || undefined, clDate: b.clDate, actionTaken: b.actionTaken,
+        history: [hist(prev ? `Uploaded as replacement of ${prev.tdsId}` : 'Uploaded')], access: [],
       }],
       sess(),
     )

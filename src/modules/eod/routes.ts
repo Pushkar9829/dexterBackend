@@ -7,7 +7,7 @@ import { blockFranchisee } from '../../middleware/rbac.js'
 import { can } from '../rbac/service.js'
 import { ACK_TEXT, ACK_VERSION, todayIst, zAck, zDate, zMonth, zPaise, zPosPaise } from '../cbr/shared.js'
 import { assertOps, requireOps } from '../opsperm/middleware.js'
-import { AUDIT_REASONS, EOD_CATEGORIES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, MonthlyEodRow, type EodType } from './model.js'
+import { AUDIT_REASONS, BALANCE_KEYS, CBR_PARTICULARS, EOD_CATEGORIES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, MonthlyEodRow, type EodType } from './model.js'
 import * as m from './monthly.js'
 import * as svc from './service.js'
 
@@ -18,6 +18,12 @@ const requestBody = z.object({
   type: z.enum(EOD_TYPES), atmId: z.string().trim().min(1).max(40), eodDate: zDate, category: z.enum(EOD_CATEGORIES).optional(), auditReason: z.enum(AUDIT_REASONS).optional(),
   auditReasonOther: z.string().trim().max(500).optional(), slipFileId: z.string().min(1).max(40), slipNo: z.string().trim().min(1).max(60), slipDate: zDate,
   slipAmountPaise: zPosPaise, declaredCashPaise: zPosPaise, ack: zAck,
+  // CRM EOD docket fields (Sumit 8d8afe2): Mobile No., Remark, Counter (reading file), CBR - For Physical Cash Summary
+  mobileNo: z.string().trim().max(20).optional(), remark: z.string().trim().max(500).optional(), counterFileId: z.string().min(1).max(40).optional(),
+  cbrSummary: z.object({
+    matrix: z.record(z.enum(CBR_PARTICULARS), z.array(z.number().int().min(0).max(1_000_000)).length(4)),
+    remarks: z.string().trim().max(500).optional(),
+  }).strict().optional(),
 }).strict()
 const eventBody = z.object({
   date: zDate, boltOpenedAt: z.string().regex(/^\d{2}:\d{2}$/, 'Vault / bolt opening time is mandatory (HH:mm)'), boltClosedAt: z.string().regex(/^\d{2}:\d{2}$/).optional(),
@@ -32,6 +38,9 @@ const listQuery = paginationQuery.extend({ type: z.enum(EOD_TYPES).optional(), s
 const histQuery = paginationQuery.extend({ ledger: z.enum(['CBR History', 'Cash Loading History']).optional(), atmId: z.string().max(40).optional(), frId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
 const monthQuery = paginationQuery.extend({ month: zMonth.default(() => todayIst().slice(0, 7)), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional() })
 const monthParams = z.object({ site: z.string().min(1).max(40), month: zMonth })
+/** Monthly balance positions in integer paise (overage may be negative). */
+const zBal = z.number().int('Amounts are integer paise').min(-1e13).max(1e13).optional()
+const balancesBody = z.object({ ...(Object.fromEntries(BALANCE_KEYS.map((k) => [k, zBal])) as Record<(typeof BALANCE_KEYS)[number], typeof zBal>), state: z.string().trim().max(60).optional() }).strict()
 
 const mod = svc.opsModuleOf
 const ownId = (req: Request) => req.auth!.franchiseId ?? '__none__'
@@ -179,6 +188,14 @@ eodRouter.post(
 eodRouter.post('/monthly/:site/:month/accept', requireOps('Monthly EOD', 'Verify', 'Reconcile'), validate({ params: monthParams, body: z.object({ date: zDate, reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
   res.json(await m.acceptDifference(req.valid.params.site, req.valid.params.month, req.valid.body.date, req.valid.body.reason))
 })
+eodRouter.post(
+  '/monthly/:site/:month/balances',
+  requireOps('Monthly EOD', 'Verify', 'Reconcile'),
+  validate({ params: monthParams, body: balancesBody }),
+  async (req, res) => {
+    res.json(await m.saveBalances(req.valid.params.site, req.valid.params.month, req.valid.body))
+  },
+)
 eodRouter.post('/monthly/:site/:month/verify', requireOps('Monthly EOD', 'Verify'), validate({ params: monthParams }), async (req, res) => {
   res.json(await m.verifyMonthly(req.valid.params.site, req.valid.params.month))
 })

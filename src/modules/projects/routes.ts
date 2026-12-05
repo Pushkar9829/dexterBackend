@@ -206,6 +206,15 @@ installationsRouter.patch('/:id/activation', requireInstall('Edit'), installInSc
 installationsRouter.put('/:id/final-remarks', requireInstall('Edit'), installInScope, validate({ body: z.object({ text: z.string().max(2000) }) }), async (req, res) => {
   res.json(await svc.setFinalRemarks(p(req.params.id), req.valid.body.text))
 })
+// Sumit 8d8afe2 "5. Final Status › Status Date" and "6. Engineers Contact Details"
+const engineerText = z.string().trim().max(100).optional()
+const finalDetailsBody = z.object({
+  statusDate: z.string().trim().max(20).optional(),
+  engineers: z.object({ atmEngineerName: engineerText, atmEngineerNumber: engineerText, upsEngineerName: engineerText, upsEngineerNumber: engineerText, networkEngineerName: engineerText, networkEngineerNumber: engineerText }).strict().optional(),
+}).strict()
+installationsRouter.patch('/:id/final-details', requireInstall('Edit'), installInScope, validate({ body: finalDetailsBody }), async (req, res) => {
+  res.json(await svc.setFinalDetails(p(req.params.id), req.valid.body))
+})
 const photoBody = z.object({
   stage: z.enum(PHOTO_STAGES), itemKey: z.string().max(40), name: z.string().trim().min(1).max(200), fileId: z.string().max(40).optional(), source: z.enum(['GPS Camera', 'Gallery', 'CRM Upload']).default('CRM Upload'), gps: z.string().max(60).optional(), replacesId: z.string().max(60).optional(),
   // optional facts for the rule-based checks when no stored file is linked (a linked file's own type / size / hash win)

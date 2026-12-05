@@ -17,7 +17,7 @@ import { CbrDaily, CbrRecord, qtyPaise } from '../cbr/model.js'
 import { franchiseNameOf, isoAdd, todayIst } from '../cbr/shared.js'
 import { Site, type SiteDoc } from '../sites/model.js'
 import { emitWorkflow, getConfig } from '../workflow/service.js'
-import { EodHistory, MonthlyEod, MonthlyEodRow, type MonthlyMetaDoc, type MoneyKey } from './model.js'
+import { EodHistory, MonthlyEod, MonthlyEodRow, type MonthlyBalances, type MonthlyMetaDoc, type MoneyKey } from './model.js'
 import { eodFundingOf } from './service.js'
 
 export const FORMULA_PENDING_NOTE = 'Exact matching formula, closing logic and exception handling are pending Finance / Operations finalisation (spec §5.5).'
@@ -233,6 +233,16 @@ export function acceptDifference(siteRef: string, month: string, date: string, r
     m.accepted = [...m.accepted.filter((x) => x.date !== date), { date, reason, by: a.userId, byName: a.name, at: new Date() }]
     return `${date}: ${reason}`
   }, 'Monthly EOD difference accepted')
+}
+
+/** Save the month's balance positions (opening / fund movements / closing) for the site. Locked once verified. */
+export function saveBalances(siteRef: string, month: string, b: Omit<MonthlyBalances, 'at' | 'by' | 'byName'>) {
+  return mutate(siteRef, month, (m) => {
+    lockedGuard(m)
+    const a = currentActor()
+    m.balances = { ...b, at: new Date(), by: a.userId, byName: a.name }
+    return 'Monthly balances saved'
+  }, 'Monthly EOD balances saved')
 }
 
 export function verifyMonthly(siteRef: string, month: string) {

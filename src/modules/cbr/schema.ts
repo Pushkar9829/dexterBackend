@@ -5,6 +5,10 @@ import { AckSchemaDef, DocSchemaDef, SnapshotSchemaDef, type Ack, type CashKind,
 
 export const DENOS = [100, 200, 500, 1000, 2000] as const
 export type Denomination = { denomination: number; count: number }
+/** Sumit's "Cash & Transaction Details" grid: particular key → note counts for Type 1-4 (₹200, ₹100, ₹500, ₹2,000). */
+export const CASH_DETAIL_TYPES = [200, 100, 500, 2000] as const
+export const CASH_DETAIL_KEYS = ['opening', 'dispensed', 'purge', 'cassettes', 'physical', 'overage', 'shortage', 'replenishment', 'loading', 'closing', 'switch'] as const
+export type CashDetails = Partial<Record<(typeof CASH_DETAIL_KEYS)[number], (number | null)[]>>
 /** Σ denomination × count, in paise. */
 export const denominationsPaise = (d: Denomination[]) => d.reduce((s, x) => s + x.denomination * x.count * 100, 0)
 
@@ -48,6 +52,13 @@ export type CashRecordDoc = SiteSnapshot & {
   cashWithdrawalPaise: number
   openingBalancePaise: number
   remarks: string
+  // Web form fields matched to Sumit's build (8d8afe2) — all optional so the franchise app keeps working
+  eodTime?: string // CBR Time / Loading Time (HH:mm)
+  craName?: string
+  lastDayTxnCount?: number
+  lastDayTxnAmountPaise?: number
+  withdrawalIndent?: string
+  cashDetails?: CashDetails
   documents: DocRef[]
   docHistory: DocHistory[]
   status: CashStatus
@@ -79,6 +90,12 @@ export function cashRecordSchema() {
       cashWithdrawalPaise: { type: Number, default: 0 },
       openingBalancePaise: { type: Number, default: 0 },
       remarks: { type: String, default: '' },
+      eodTime: String,
+      craName: String,
+      lastDayTxnCount: Number,
+      lastDayTxnAmountPaise: Number,
+      withdrawalIndent: String,
+      cashDetails: Schema.Types.Mixed,
       documents: [new Schema(DocSchemaDef, { _id: false })],
       docHistory: [{ _id: false, at: Date, by: String, name: String, fileId: String, action: String, reason: String }],
       status: { type: String, enum: CASH_STATUSES, default: 'Draft', index: true },

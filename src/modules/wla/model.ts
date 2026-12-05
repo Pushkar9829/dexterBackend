@@ -1,6 +1,8 @@
 import mongoose, { Schema } from 'mongoose'
 import { HistSchema, type Hist } from '../opsintel/shared.js'
 
+/** "Action Taken" options of the source WLA statement register (Sumit 8d8afe2). */
+export const WLA_ACTIONS = ['Verified', 'Send Reminder', 'Review', 'Follow Up'] as const
 export const WLA_STATUSES = ['Pending Verification', 'Accepted', 'Returned', 'Rejected', 'Replaced', 'Processed', 'Withdrawn'] as const
 /** Statuses from which the uploader may still withdraw (anything not yet processed / closed). */
 export const WLA_WITHDRAWABLE: WlaStatus[] = ['Pending Verification', 'Returned', 'Accepted']
@@ -37,6 +39,10 @@ export type WlaStatementDoc = {
   uploadedAt: Date
   status: WlaStatus
   remarks?: string
+  /** Sumit 8d8afe2 WLA statement register columns: Hitachi Code, CL Date, Action Taken. */
+  hitachiCode?: string
+  clDate?: string
+  actionTaken?: (typeof WLA_ACTIONS)[number]
   review?: WlaReview
   reason?: string
   verifiedBy?: string
@@ -83,6 +89,9 @@ const WlaSchema = new Schema<WlaStatementDoc>(
     remarks: String,
     review: new Schema({ readable: Boolean, accountVisible: Boolean, periodVisible: Boolean, chequeVisible: Boolean, documentCorrect: Boolean }, { _id: false }),
     reason: String,
+    hitachiCode: { type: String, index: true },
+    clDate: String,
+    actionTaken: { type: String, enum: WLA_ACTIONS },
     verifiedBy: String,
     verifiedByName: String,
     verifiedAt: Date,

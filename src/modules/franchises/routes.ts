@@ -4,7 +4,7 @@ import { notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { requireRight, scopeFilter } from '../../middleware/rbac.js'
-import { ENTITY_TYPES, Franchise, KYC_STATUSES, NETWORK_STATUSES, PARENT_KINDS, TIERS } from './model.js'
+import { DOSSIER_KEYS, ENTITY_TYPES, Franchise, KYC_STATUSES, NETWORK_STATUSES, PARENT_KINDS, TIERS } from './model.js'
 import * as svc from './service.js'
 import { addDocument, documentBody, listDocuments, profileFields, viewFranchise } from './profile.js'
 import { franchiseRequestsRouter, listForFranchiseHandler, raiseBody, raiseHandler } from './requests.js'
@@ -28,7 +28,9 @@ const createBody = z.object({
   contactEmail: z.string().email().optional(),
   contactMobile: z.string().regex(/^[6-9]\d{9}$/).optional(),
 })
-const updateBody = createBody.omit({ tier: true, parent: true }).partial().extend({ nocPending: z.boolean().optional(), kyc: z.enum(KYC_STATUSES).optional(), ...profileFields }).strict()
+/** Dossier fields (strings; '' clears a field). */
+const dossierBody = z.object(Object.fromEntries(DOSSIER_KEYS.map((k) => [k, z.string().trim().max(500).optional()])) as Record<(typeof DOSSIER_KEYS)[number], z.ZodOptional<z.ZodString>>).strict()
+const updateBody = createBody.omit({ tier: true, parent: true }).partial().extend({ nocPending: z.boolean().optional(), kyc: z.enum(KYC_STATUSES).optional(), ...profileFields, dossier: dossierBody.optional() }).strict()
 
 const listQuery = paginationQuery.extend({
   tier: z.enum(TIERS).optional(),

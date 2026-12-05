@@ -103,6 +103,9 @@ export const TXN_CONFIRMATIONS = ['Successful — cash dispensed', 'Failed — c
 export const REVIEW_DECISIONS = ['Representment — transaction successful', 'Accept chargeback — debit franchise', 'Accept chargeback — overage found', 'Partial representment'] as const
 export const CB_OUTCOMES = ['Won — representment accepted', 'Lost — chargeback debited', 'Partially accepted', 'Withdrawn by issuer'] as const
 export const RESPONSE_WINDOW_HOURS = 24
+/** Nature of Incident (Full Funding / FFM only); Self Funding cases are recorded as "Chargeback Raised". */
+export const NATURES_OF_INCIDENT = ['Pre-Arbitration Raise', 'Good Faith Claim', 'Chargeback Representation'] as const
+export const SF_NATURE_OF_INCIDENT = 'Chargeback Raised'
 
 export type CbReminder = { at: Date; audience: 'Franchise' | 'CRM'; seq: number; of: number; windowDueAt: Date; to: string[]; emailId?: string }
 export type CbEvidence = { txnConfirmation: string; eodDetails: string; files: FileRef[]; remarks: string; submittedAt: Date; submittedBy: string; submittedByName: string; late: boolean; returnedReason?: string; onBehalf?: boolean; onBehalfReason?: string }
@@ -127,6 +130,13 @@ export type ChargebackDoc = {
   txnTime: string
   txnType: string
   reason: string
+  /** Sumit's "Charge Back Dispute Details" / "Communication & Remarks" fields (franchise app + CRM web). */
+  natureOfIncident?: string
+  adjustedAmountPaise?: number
+  hitachiEmailDate?: string
+  emailResponseDate?: string
+  frRemark?: string
+  wlaoRemark?: string
   status: CbStatus
   dataVerified?: { by: string; byName: string; at: Date }
   escalation?: { at: Date; level: number; note: string }
@@ -170,6 +180,12 @@ const CbSchema = new Schema<ChargebackDoc>(
     txnTime: String,
     txnType: String,
     reason: String,
+    natureOfIncident: String,
+    adjustedAmountPaise: { type: Number, min: 0 },
+    hitachiEmailDate: String,
+    emailResponseDate: String,
+    frRemark: String,
+    wlaoRemark: String,
     status: { type: String, enum: CB_STATUSES, index: true },
     dataVerified: new Schema({ by: String, byName: String, at: Date }, { _id: false }),
     escalation: new Schema({ at: Date, level: Number, note: String }, { _id: false }),

@@ -11,7 +11,7 @@ import { addHrmsExpense } from '../hrms/api.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { attachFile, opsGuard, resolveSite, sendCsv } from '../opsintel/shared.js'
 import {
-  addressSnapshot, COURIER_COMPANIES, DAK_DEPARTMENTS, DAK_MODES, DAK_TAGS, DakAddress, DELIVERY_STATUSES, DOCUMENT_TYPES, ENVELOPE_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
+  addressSnapshot, CHEQUE_LINK_TYPES, CHEQUE_VERIFICATION, COURIER_COMPANIES, DAK_BRANCHES, DAK_DEPARTMENTS, DakCheque, DAK_MODES, DAK_TAGS, DakAddress, DELIVERY_STATUSES, DOCUMENT_TYPES, ENVELOPE_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
   type CustodyEvent, type DakFile, type InwardStatus,
 } from './model.js'
 
@@ -25,7 +25,7 @@ const HIDE = { _id: 0 } as const
 const ev = (action: string, extra: Partial<CustodyEvent> = {}): CustodyEvent => ({ at: new Date(), by: currentActor().name, action, ...extra })
 
 courierRouter.get('/meta', VIEW, (_req, res) => {
-  res.json({ modes: DAK_MODES, courierCompanies: COURIER_COMPANIES, envelopeTypes: ENVELOPE_TYPES, documentTypes: DOCUMENT_TYPES, departments: DAK_DEPARTMENTS, tags: DAK_TAGS, racks: RACKS, inwardStatuses: INWARD_STATUSES, deliveryStatuses: DELIVERY_STATUSES, paidByKinds: PAID_BY_KINDS })
+  res.json({ modes: DAK_MODES, courierCompanies: COURIER_COMPANIES, envelopeTypes: ENVELOPE_TYPES, documentTypes: DOCUMENT_TYPES, departments: DAK_DEPARTMENTS, tags: DAK_TAGS, racks: RACKS, inwardStatuses: INWARD_STATUSES, deliveryStatuses: DELIVERY_STATUSES, paidByKinds: PAID_BY_KINDS, branches: DAK_BRANCHES, chequeLinkTypes: CHEQUE_LINK_TYPES, chequeVerification: CHEQUE_VERIFICATION })
 })
 
 async function files(ids: string[] | undefined, kind: string, ref: string, frId?: string): Promise<DakFile[]> {
@@ -84,16 +84,17 @@ function inwardMissing(i: { register?: string; department?: string; owner?: stri
   return null
 }
 const inwardBody = z.object({
-  receivedAt: z.coerce.date(), mode: z.enum(DAK_MODES), courierCompany: z.string().default(''), docketNo: z.string().default(''),
-  sender: z.object({ name: z.string().trim().min(2), organization: z.string().default(''), address: z.string().default(''), phone: z.string().default('') }),
+  receivedAt: z.coerce.date(), branch: z.string().trim().max(80).default(''), mode: z.enum(DAK_MODES), courierCompany: z.string().default(''), docketNo: z.string().default(''),
+  sender: z.object({ name: z.string().trim().min(2), organization: z.string().default(''), address: z.string().default(''), phone: z.string().default(''), email: z.union([z.literal(''), z.string().trim().email()]).default('') }),
   envelope: z.object({ number: z.string().default(''), type: z.string().default(''), identification: z.string().default('') }).default({}),
   documentType: z.string().min(2), description: z.string().default(''), scanFileIds: z.array(z.string()).max(20).optional(), receivedBy: z.string().trim().min(2),
   department: z.string().default(''), owner: z.string().default(''), rack: z.string().default(''), register: z.string().default(''),
   mapping: z.object({ legalRef: z.string().default(''), siteId: z.string().optional(), atmId: z.string().optional() }).default({}), tags: z.array(z.string()).default([]),
+  chequeIncluded: z.boolean().default(false), remarks: z.string().trim().max(1000).default(''),
 })
-courierRouter.get('/inward', VIEW, validate({ query: paginationQuery.extend({ status: z.enum(INWARD_STATUSES).optional(), department: z.string().optional(), atmId: z.string().optional() }) }), async (req, res) => {
+courierRouter.get('/inward', VIEW, validate({ query: paginationQuery.extend({ status: z.enum(INWARD_STATUSES).optional(), department: z.string().optional(), branch: z.string().optional(), courierCompany: z.string().optional(), atmId: z.string().optional() }) }), async (req, res) => {
   const q = req.valid.query
-  const f = { ...pickFilters(q, ['status', 'department']), ...(q.atmId ? { 'mapping.atmId': q.atmId.toUpperCase() } : {}), ...textFilter(q.q, ['dakId', 'docketNo', 'sender.name', 'sender.organization', 'description']) }
+  const f = { ...pickFilters(q, ['status', 'department', 'branch', 'courierCompany']), ...(q.atmId ? { 'mapping.atmId': q.atmId.toUpperCase() } : {}), ...textFilter(q.q, ['dakId', 'docketNo', 'sender.name', 'sender.organization', 'description']) }
   res.json(await paginate(InwardDak, f, q, { defaultSort: '-receivedAt', projection: HIDE }))
 })
 courierRouter.post('/inward', WRITE, validate({ body: inwardBody }), async (req, res) => {
@@ -124,7 +125,7 @@ courierRouter.get('/inward/:dakId', VIEW, async (req, res) => {
   res.json(d)
 })
 /** Edit an inward dak (not once dispatched): receipt details, sender / envelope, routing and the Site Master mapping. */
-courierRouter.patch('/inward/:dakId', WRITE, validate({ body: inwardBody.pick({ receivedAt: true, mode: true, courierCompany: true, docketNo: true, sender: true, envelope: true, receivedBy: true, department: true, owner: true, rack: true, register: true, description: true, tags: true, documentType: true }).partial().extend({ mapping: z.object({ legalRef: z.string().default(''), siteId: z.string().optional(), atmId: z.string().optional() }).optional(), reason: z.string().trim().min(3) }) }), async (req, res) => {
+courierRouter.patch('/inward/:dakId', WRITE, validate({ body: inwardBody.pick({ receivedAt: true, branch: true, chequeIncluded: true, remarks: true, mode: true, courierCompany: true, docketNo: true, sender: true, envelope: true, receivedBy: true, department: true, owner: true, rack: true, register: true, description: true, tags: true, documentType: true }).partial().extend({ mapping: z.object({ legalRef: z.string().default(''), siteId: z.string().optional(), atmId: z.string().optional() }).optional(), reason: z.string().trim().min(3) }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const d = await InwardDak.findOne({ dakId: String(req.params.dakId) }, null, sess())
     if (!d) throw notFound('Inward dak')
@@ -189,15 +190,17 @@ courierRouter.post('/inward/:dakId/scans', WRITE, validate({ body: z.object({ fi
 
 // ── Outward ─────────────────────────────────────────────────────────────
 const outwardBody = z.object({
-  dispatchDate: zIsoDate, recipientName: z.string().trim().min(2), addressId: z.string().min(1),
-  document: z.object({ name: z.string().trim().min(2), type: z.string().default('Other'), reference: z.string().default('') }), copyFileId: z.string().optional(),
+  dispatchDate: zIsoDate, branch: z.string().trim().max(80).default(''), recipientName: z.string().trim().min(2), addressId: z.string().min(1),
+  recipientPhone: z.string().trim().max(20).default(''), recipientEmail: z.union([z.literal(''), z.string().trim().email()]).default(''),
+  document: z.object({ name: z.string().trim().min(2), type: z.string().default('Other'), reference: z.string().default(''), particulars: z.string().trim().max(500).default('') }), copyFileId: z.string().optional(),
   courierCompany: z.enum(COURIER_COMPANIES), awb: z.string().trim().default(''), chargesPaise: z.number().int().min(0).default(0),
   paidBy: z.object({ kind: z.enum(PAID_BY_KINDS), name: z.string().trim().min(2) }), paymentProofFileId: z.string().optional(), department: z.enum(DAK_DEPARTMENTS), costCentre: z.string().default(''),
   mapping: z.object({ siteId: z.string().optional(), atmId: z.string().optional() }).optional(), inwardRef: z.string().optional(),
+  handledBy: z.string().trim().max(80).default(''), remarks: z.string().trim().max(500).default(''),
 })
-courierRouter.get('/outward', VIEW, validate({ query: paginationQuery.extend({ deliveryStatus: z.enum(DELIVERY_STATUSES).optional(), approval: z.enum(['Pending', 'Approved']).optional(), courierCompany: z.string().optional(), department: z.string().optional(), from: zIsoDate.optional(), to: zIsoDate.optional() }) }), async (req, res) => {
+courierRouter.get('/outward', VIEW, validate({ query: paginationQuery.extend({ deliveryStatus: z.enum(DELIVERY_STATUSES).optional(), approval: z.enum(['Pending', 'Approved']).optional(), courierCompany: z.string().optional(), department: z.string().optional(), branch: z.string().optional(), from: zIsoDate.optional(), to: zIsoDate.optional() }) }), async (req, res) => {
   const q = req.valid.query
-  const f: Record<string, unknown> = { ...pickFilters(q, ['deliveryStatus', 'approval', 'courierCompany', 'department']), ...textFilter(q.q, ['dakId', 'awb', 'recipientName', 'addressSnapshot', 'document.name']) }
+  const f: Record<string, unknown> = { ...pickFilters(q, ['deliveryStatus', 'approval', 'courierCompany', 'department', 'branch']), ...textFilter(q.q, ['dakId', 'awb', 'recipientName', 'addressSnapshot', 'document.name']) }
   if (q.from || q.to) f.dispatchDate = { ...(q.from ? { $gte: q.from } : {}), ...(q.to ? { $lte: q.to } : {}) }
   res.json(await paginate(OutwardDak, f, q, { defaultSort: '-dispatchDate', projection: HIDE }))
 })
@@ -319,6 +322,37 @@ courierRouter.post('/outward/:dakId/expense', WRITE, async (req, res) => {
     return o.toObject()
   })
   res.json(out)
+})
+
+// ── Cheques in custody (Sumit 8d8afe2 Cheque Linking Studio) ────────────
+courierRouter.get('/cheques', VIEW, validate({ query: paginationQuery.extend({ verificationStatus: z.enum(CHEQUE_VERIFICATION).optional(), originatingDakId: z.string().optional() }) }), async (req, res) => {
+  const q = req.valid.query
+  res.json(await paginate(DakCheque, { ...pickFilters(q, ['verificationStatus', 'originatingDakId']), ...textFilter(q.q, ['chequeId', 'chequeNumber', 'partyName', 'franchiseeId', 'atmId', 'originatingDakId']) }, q, { defaultSort: '-createdAt', projection: HIDE }))
+})
+const chequeBody = z.object({
+  chequeNumber: z.string().trim().regex(/^\d{6}$/, 'Cheque Number must be 6 digits'), bankName: z.string().trim().min(2).max(80), branchName: z.string().trim().max(80).default(''),
+  amountPaise: z.number().int().positive(), partyName: z.string().trim().min(2).max(120), franchiseeId: z.string().trim().max(40).default(''), atmId: z.string().trim().max(40).default(''),
+  chequeDate: z.union([z.literal(''), zIsoDate]).default(''), linkType: z.enum(CHEQUE_LINK_TYPES), custodian: z.string().trim().max(120).default(''), vaultLocation: z.string().trim().max(120).default(''), notes: z.string().trim().max(500).default(''),
+})
+/** Link a physical cheque found in an inward dak; the dak is marked Cheque Included. */
+courierRouter.post('/inward/:dakId/cheques', WRITE, validate({ body: chequeBody }), async (req, res) => {
+  const out = await withTransaction(async () => {
+    const d = await InwardDak.findOne({ dakId: String(req.params.dakId) }, null, sess())
+    if (!d) throw notFound('Inward dak')
+    const b = req.valid.body
+    const actor = currentActor()
+    const chequeId = await nextId(`CHQ-${new Date().getFullYear()}`, 4)
+    const [c] = await DakCheque.create(
+      [{ ...b, chequeId, verificationStatus: 'Verified', originatingDakId: d.dakId, originatingDocket: d.docketNo ?? '', courier: d.courierCompany || d.mode, receivedDate: d.receivedAt.toISOString().slice(0, 10), createdBy: actor.userId, createdByName: actor.name }],
+      sess(),
+    )
+    d.chequeIncluded = true
+    d.history.push(ev('Cheque linked', { note: `${chequeId} · #${b.chequeNumber} ${b.bankName} (${b.linkType})` }))
+    await d.save(sess())
+    await audit({ entity: 'DakCheque', ref: chequeId, action: 'Cheque linked to inward dak', after: c!.toObject(), detail: d.dakId })
+    return c!.toObject()
+  })
+  res.status(201).json(out)
 })
 
 export const courierReportRows = {

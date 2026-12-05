@@ -3,7 +3,7 @@ import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
-import { COMPANY, Franchise, TIER_CODE, type EntityType, type FranchiseDoc, type NetworkStatus, type ParentRef, type Tier } from './model.js'
+import { COMPANY, DOSSIER_KEYS, Franchise, TIER_CODE, type EntityType, type FranchiseDoc, type NetworkStatus, type ParentRef, type Tier } from './model.js'
 import { STATE_CODE, TEAM_LEADERS } from '../../seed/frontendData.js'
 import { applyProfile, auditView, type ProfilePatch } from './profile.js'
 
@@ -58,7 +58,27 @@ export async function createFranchise(input: CreateFranchiseInput) {
 }
 
 const EDITABLE = ['name', 'city', 'state', 'atms', 'entity', 'agreementNo', 'agreementDate', 'agreementValidTill', 'nocPending', 'reportingManager', 'assignedTeam', 'contactEmail', 'contactMobile', 'kyc'] as const
-export type UpdateFranchiseInput = Partial<Pick<FranchiseDoc, (typeof EDITABLE)[number]>> & ProfilePatch
+export type UpdateFranchiseInput = Partial<Pick<FranchiseDoc, (typeof EDITABLE)[number]>> & ProfilePatch & { dossier?: FranchiseDoc['dossier'] }
+
+/** Merge a dossier patch ('' clears a field). Returns the changed keys. */
+function applyDossier(f: any, p?: FranchiseDoc['dossier']): string[] {
+  if (!p) return []
+  const cur: Record<string, string | undefined> = { ...(f.dossier?.toObject?.() ?? f.dossier ?? {}) }
+  const changed: string[] = []
+  for (const k of DOSSIER_KEYS) {
+    if (p[k] === undefined) continue
+    const v = p[k] || undefined
+    if ((cur[k] ?? undefined) !== v) {
+      cur[k] = v
+      changed.push(k)
+    }
+  }
+  if (changed.length) {
+    for (const k of Object.keys(cur)) if (cur[k] === undefined) delete cur[k]
+    f.dossier = cur
+  }
+  return changed
+}
 
 /** Edit a franchise (plus the profile extras PAN / GSTIN / address / PIN / bank). The result includes the full account
  * number — routes pass it through viewFranchise(); the audit snapshot is always masked. */
@@ -71,8 +91,10 @@ export async function updateFranchise(frId: string, patch: UpdateFranchiseInput)
     if (patch.entity && patch.entity !== f.entity) f.entityHistory.push({ at: new Date(), from: f.entity, to: patch.entity, by: currentActor().name })
     for (const k of EDITABLE) if (patch[k] !== undefined) (f as any)[k] = patch[k]
     const profileChanged = applyProfile(f, patch)
+    const dossierChanged = applyDossier(f, patch.dossier)
     await f.save(sess())
-    await audit({ entity: 'Franchise', ref: frId, action: 'Franchise updated', detail: profileChanged.length ? `Profile: ${profileChanged.join(', ')}` : undefined, before: auditView(before), after: auditView(f.toObject()) })
+    const detail = [profileChanged.length ? `Profile: ${profileChanged.join(', ')}` : '', dossierChanged.length ? `Dossier: ${dossierChanged.join(', ')}` : ''].filter(Boolean).join(' · ')
+    await audit({ entity: 'Franchise', ref: frId, action: 'Franchise updated', detail: detail || undefined, before: auditView(before), after: auditView(f.toObject()) })
     return f.toObject()
   })
 }

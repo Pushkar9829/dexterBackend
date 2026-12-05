@@ -5,7 +5,7 @@ import { paginationQuery } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { blockFranchisee } from '../../middleware/rbac.js'
 import { assertOps, hasOps, requireOps } from '../opsperm/middleware.js'
-import { CASH_STATUSES, DENOS } from './schema.js'
+import { CASH_DETAIL_KEYS, CASH_DETAIL_TYPES, CASH_STATUSES, DENOS } from './schema.js'
 import { CORRECTABLE, type CashEngine } from './engine.js'
 import { ACK_TEXT, ACK_VERSION, checkSiteFor, zAck, zDate, zPaise } from './shared.js'
 
@@ -20,6 +20,13 @@ const baseInput = {
   cashWithdrawalPaise: zPaise.optional(),
   openingBalancePaise: zPaise.optional(),
   remarks: z.string().trim().max(1000).optional(),
+  // Sumit-build fields (optional; the franchise app does not send them)
+  eodTime: z.union([z.string().trim().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Time must be HH:mm'), z.literal('')]).optional(),
+  craName: z.string().trim().max(80).optional(),
+  lastDayTxnCount: z.number().int().nonnegative().max(1_000_000).nullable().optional(),
+  lastDayTxnAmountPaise: zPaise.nullable().optional(),
+  withdrawalIndent: z.string().trim().max(60).optional(),
+  cashDetails: z.record(z.enum(CASH_DETAIL_KEYS), z.array(z.number().int().nonnegative().max(1_000_000).nullable()).length(CASH_DETAIL_TYPES.length)).optional(),
   fileIds: z.array(z.string().min(1).max(40)).max(20).optional(),
 }
 const createBody = z.object({ atmId: z.string().trim().min(1).max(40), ...baseInput, onBehalfOfFranchise: z.boolean().optional() }).strict()

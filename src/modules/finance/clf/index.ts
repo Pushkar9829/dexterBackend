@@ -29,6 +29,8 @@ const body = z.object({
   ifscCode: zIfsc.optional(),
   utr: zUtr,
   senderName: zText(120).optional(),
+  /** Field 5 "Sender Contact" of the franchise-app CLF form (v1 numbering). */
+  senderContact: zText(20).optional(),
   senderAccountNumber: zAcc.optional(),
   senderIfsc: zIfsc.optional(),
   receiptFileId: z.string().optional(),

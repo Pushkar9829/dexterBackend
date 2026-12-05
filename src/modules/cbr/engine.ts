@@ -13,7 +13,7 @@ import { plain } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
 import type { WfModule } from '../workflow/model.js'
 import { assertIndependentApprover, assertNotOwnRecord, emitWorkflow, getConfig } from '../workflow/service.js'
-import { CASH_STATUSES, denominationsPaise, type CashChannel, type CashRecordDoc, type CashStatus, type Denomination } from './schema.js'
+import { CASH_STATUSES, denominationsPaise, type CashChannel, type CashDetails, type CashRecordDoc, type CashStatus, type Denomination } from './schema.js'
 import { findCashSubmission, markSubmissionUsed } from './indentSubmissions.js'
 import { checkSiteFor, docRefs, KIND_META, makeAck, type AckLang, type CashKind } from './shared.js'
 
@@ -29,7 +29,16 @@ export type CashInput = {
   openingBalancePaise?: number
   remarks?: string
   fileIds?: string[]
+  eodTime?: string
+  craName?: string
+  lastDayTxnCount?: number | null
+  lastDayTxnAmountPaise?: number | null
+  withdrawalIndent?: string
+  cashDetails?: CashDetails
 }
+/** Optional web-form fields (Sumit's build); null clears a number. */
+const EXTRA_KEYS = ['eodTime', 'craName', 'lastDayTxnCount', 'lastDayTxnAmountPaise', 'withdrawalIndent', 'cashDetails'] as const
+const extrasOf = (input: Partial<CashInput>) => Object.fromEntries(EXTRA_KEYS.filter((k) => input[k] !== undefined).map((k) => [k, input[k] ?? undefined]))
 export type CorrectableKey = 'date' | 'lastDate' | 'amountPaise' | 'dailyIndentPaise' | 'cashWithdrawalPaise' | 'openingBalancePaise' | 'remarks' | 'formName'
 export const CORRECTABLE: { key: CorrectableKey; label: string; num?: boolean; kinds?: CashKind[] }[] = [
   { key: 'amountPaise', label: 'Injection / Loading Amount', num: true },
@@ -45,7 +54,7 @@ const editable = (s: CashStatus) => s === 'Draft' || s === 'Returned for Correct
 const ACTIVE_FOR_DUP: CashStatus[] = ['Pending Verification', 'Returned for Correction', 'Pending Approval', 'Approved']
 
 /** Fields captured in a version snapshot (controlled-correction history). */
-const SNAP_KEYS = ['formName', 'date', 'lastDate', 'amountPaise', 'denominations', 'dailyIndentPaise', 'cashWithdrawalPaise', 'openingBalancePaise', 'remarks', 'documents'] as const
+const SNAP_KEYS = ['formName', 'date', 'lastDate', 'amountPaise', 'denominations', 'dailyIndentPaise', 'cashWithdrawalPaise', 'openingBalancePaise', 'remarks', 'eodTime', 'craName', 'lastDayTxnCount', 'lastDayTxnAmountPaise', 'withdrawalIndent', 'cashDetails', 'documents'] as const
 const snapshot = (r: CashRecordDoc) => plain(Object.fromEntries(SNAP_KEYS.map((k) => [k, (r as any)[k]])))
 
 export type ListQuery = PaginationQuery & { status?: string; frId?: string; atmId?: string; siteId?: string; from?: string; to?: string; locked?: boolean }
@@ -101,7 +110,7 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
         [{
           ...snap, recordId, kind, formName: input.formName ?? meta.formNames[0], date: input.date, lastDate: input.lastDate, amountPaise, denominations,
           dailyIndentPaise: input.dailyIndentPaise ?? 0, cashWithdrawalPaise: input.cashWithdrawalPaise ?? 0, openingBalancePaise: kind === 'Cash Loading' ? (input.openingBalancePaise ?? 0) : 0,
-          remarks: input.remarks ?? '', documents: docs, docHistory: docs.map((d) => ({ at: d.at, by: actor.name, name: d.name, fileId: d.fileId, action: 'Uploaded' })),
+          remarks: input.remarks ?? '', ...extrasOf(input), documents: docs, docHistory: docs.map((d) => ({ at: d.at, by: actor.name, name: d.name, fileId: d.fileId, action: 'Uploaded' })),
           status: 'Draft', locked: false, version: 1, channel: opts.channel,
           trail: { createdBy: actor.userId, createdByName: actor.name, createdAt: new Date() },
           statusLog: [{ at: new Date(), by: actor.name, status: 'Draft' }], modifications: [], versions: [], taskRefs: [],
@@ -128,6 +137,7 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
       }
       for (const k of ['formName', 'date', 'lastDate', 'dailyIndentPaise', 'cashWithdrawalPaise', 'remarks'] as const) if (input[k] !== undefined) (r as any)[k] = input[k]
       if (kind === 'Cash Loading' && input.openingBalancePaise !== undefined) r.openingBalancePaise = input.openingBalancePaise
+      for (const k of EXTRA_KEYS) if (input[k] !== undefined) r.set(k, input[k] ?? undefined)
       const amt = resolveAmount(input, before)
       r.amountPaise = amt.amountPaise
       r.denominations = amt.denominations

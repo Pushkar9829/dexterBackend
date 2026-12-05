@@ -13,6 +13,21 @@ export const NETWORK_STATUSES = ['Draft', 'Pending Approval', 'Active', 'Inactiv
 export type NetworkStatus = (typeof NETWORK_STATUSES)[number]
 export const KYC_STATUSES = ['Pending', 'In review', 'Verified'] as const
 
+/** Dossier fields of the v1 franchise dossier (Sumit's numbered fields 1–46, unit franchise) and of the master form
+ * (17 Proposed Operational Territory, 22 Applicant Type, 146 Dexter ERP User ID). Name (14), contact number (16), email (18)
+ * and bank name / account / IFSC (20, 22, 23) are the franchise's own name / contactMobile / contactEmail / bank fields. */
+export const DOSSIER_KEYS = [
+  'siteName', 'district', 'pinCode', 'landmark', 'rbiCategory', 'siteAddress', 'latitude', 'longitude',
+  'siteType', 'tisType', 'projectType', 'businessType', 'plan', 'existingAtmId',
+  'nameOnCheque', 'alternateNumber', 'branchName',
+  'shopStatus', 'totalArea', 'offeredArea', 'carpetArea', 'depth', 'width', 'height', 'totalFrontage', 'frontageOffered', 'signageWidth', 'signageHeight',
+  'lSignage', 'vsat', 'acOdu', 'shutter', 'powerAvailable', 'powerHours',
+  'craCoverage', 'craAgency', 'proposedBranch', 'branchManager', 'branchManagerNumber', 'solIfsc', 'branchDistance',
+  'proposedOperationalTerritory', 'applicantType', 'dexterErpUserId',
+] as const
+export type DossierKey = (typeof DOSSIER_KEYS)[number]
+export type FranchiseDossier = Partial<Record<DossierKey, string>>
+
 export type MappingHistory = { id: string; from?: ParentRef; to: ParentRef; at: Date; by: string; approvedBy?: string; reason: string; transferId?: string }
 
 /** Franchise registry + network node (frontend data/franchises.ts Franchise + data/network.ts NetworkNode). */
@@ -44,6 +59,7 @@ export type FranchiseDoc = {
   registeredAddress?: string
   pin?: string
   bank?: { name?: string; ifsc?: string; accountNo?: string }
+  dossier?: FranchiseDossier
   mappingHistory: MappingHistory[]
   entityHistory: { at: Date; from: EntityType; to: EntityType; by: string }[]
   statusHistory: { at: Date; from: NetworkStatus; to: NetworkStatus; by: string; reason?: string }[]
@@ -53,6 +69,8 @@ export type FranchiseDoc = {
 }
 
 const ParentSchema = new Schema<ParentRef>({ kind: { type: String, enum: PARENT_KINDS, required: true }, id: { type: String, required: true }, name: String }, { _id: false })
+
+const DossierSchema = new Schema<FranchiseDossier>(Object.fromEntries(DOSSIER_KEYS.map((k) => [k, String])), { _id: false })
 
 const FranchiseSchema = new Schema<FranchiseDoc>(
   {
@@ -82,6 +100,7 @@ const FranchiseSchema = new Schema<FranchiseDoc>(
     registeredAddress: String,
     pin: String,
     bank: { name: String, ifsc: String, accountNo: { type: String, select: false } },
+    dossier: { type: DossierSchema, default: undefined },
     mappingHistory: [{ _id: false, id: String, from: ParentSchema, to: ParentSchema, at: Date, by: String, approvedBy: String, reason: String, transferId: String }],
     entityHistory: [{ _id: false, at: Date, from: String, to: String, by: String }],
     statusHistory: [{ _id: false, at: Date, from: String, to: String, by: String, reason: String }],

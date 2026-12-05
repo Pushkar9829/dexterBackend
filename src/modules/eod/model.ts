@@ -47,6 +47,19 @@ export type AuditEvent = {
 }
 export type Otc = { code: string; generatedAt: Date; generatedBy: string; generatedByUserId: string; designation: string; mobile: string; purpose: string; linkToken: string }
 
+/** "CBR - For Physical Cash Summary": note counts per particular for ₹200 / ₹100 / ₹500 / ₹2,000 (in that column order). */
+export const CBR_PARTICULARS = ['opening', 'dispensed', 'purge', 'cassettes', 'physical', 'overage', 'shortage', 'replenishment', 'closing', 'switch'] as const
+export const CBR_DENOMS = [200, 100, 500, 2000] as const
+export type CbrSummary = {
+  matrix: Partial<Record<(typeof CBR_PARTICULARS)[number], number[]>>
+  remarks?: string
+  physicalTotal: number
+  replenishTotal: number
+  dispensedTotal: number
+  closingTotal: number
+  submittedAt: Date
+}
+
 export type EodRecordDoc = {
   eodId: string
   type: EodType
@@ -65,6 +78,11 @@ export type EodRecordDoc = {
   exceptionalReason?: string
   counterSlip: { fileId: string; name: string; size: number; slipNo: string; slipDate: string; amountPaise: number }
   declaredCashPaise: number
+  /** CRM EOD docket fields (Sumit 8d8afe2 CrmEodDocketForm): franchise mobile, remark, counter reading file, CBR physical cash summary. */
+  mobileNo?: string
+  remark?: string
+  counterFile?: { fileId: string; name: string; size: number }
+  cbrSummary?: CbrSummary
   rule: { passed: boolean; message: string; checkedAt: Date; reviewedBy?: string; reviewedByName?: string; reviewedAt?: Date; decision?: 'Cleared' | 'Returned'; remark?: string }
   docket?: { no: string; at: Date; by: string; byName: string; emailId?: string }
   otcLinkToken?: string
@@ -110,6 +128,10 @@ const EodSchema = new Schema<EodRecordDoc>(
     exceptionalReason: String,
     counterSlip: { fileId: String, name: String, size: Number, slipNo: String, slipDate: String, amountPaise: Number },
     declaredCashPaise: Number,
+    mobileNo: String,
+    remark: String,
+    counterFile: new Schema({ fileId: String, name: String, size: Number }, { _id: false }),
+    cbrSummary: new Schema({ matrix: Schema.Types.Mixed, remarks: String, physicalTotal: Number, replenishTotal: Number, dispensedTotal: Number, closingTotal: Number, submittedAt: Date }, { _id: false }),
     rule: { passed: Boolean, message: String, checkedAt: Date, reviewedBy: String, reviewedByName: String, reviewedAt: Date, decision: String, remark: String },
     docket: new Schema({ no: String, at: Date, by: String, byName: String, emailId: String }, { _id: false }),
     otcLinkToken: { type: String, index: true, sparse: true },
@@ -176,6 +198,8 @@ HistorySchema.index({ refId: 1, source: 1 }, { unique: true, partialFilterExpres
 export const EodHistory = mongoose.model<HistoryDoc>('EodHistory', HistorySchema, 'eod_history')
 
 // ── Monthly EOD (§5.5): only reviews / corrections / sign-offs are persisted; rows are derived on the fly ──
+export const BALANCE_KEYS = ['openDms', 'openPhys', 'openOverage', 'hpyFund', 'frLoading', 'apnaDispense', 'actualMachine', 'closeDms', 'closePhys', 'closeOverage'] as const
+export type MonthlyBalances = Partial<Record<(typeof BALANCE_KEYS)[number], number>> & { state?: string; at?: Date; by?: string; byName?: string }
 export type MoneyKey = 'opening' | 'loaded' | 'dispensed' | 'closing'
 export type MonthlyMetaDoc = {
   monthlyId: string
@@ -186,6 +210,8 @@ export type MonthlyMetaDoc = {
   corrections: { date: string; field: MoneyKey; oldPaise: number; valuePaise: number; reason: string; by: string; byName: string; at: Date }[]
   accepted: { date: string; reason: string; by: string; byName: string; at: Date }[]
   reviews: { at: Date; by: string; byName: string; text: string; kind: 'Review' | 'Reconcile' }[]
+  /** Month-end balance positions (Sumit 8d8afe2 MonthlyEodList "Add Monthly EOD Record"), all in paise. */
+  balances?: MonthlyBalances
   reconciledBy?: string
   reconciledByName?: string
   reconciledAt?: Date
@@ -202,6 +228,7 @@ const MonthlySchema = new Schema<MonthlyMetaDoc>(
     corrections: [{ _id: false, date: String, field: String, oldPaise: Number, valuePaise: Number, reason: String, by: String, byName: String, at: Date }],
     accepted: [{ _id: false, date: String, reason: String, by: String, byName: String, at: Date }],
     reviews: [{ _id: false, at: Date, by: String, byName: String, text: String, kind: String }],
+    balances: new Schema({ ...Object.fromEntries(BALANCE_KEYS.map((k) => [k, Number])), state: String, at: Date, by: String, byName: String }, { _id: false }),
     reconciledBy: String, reconciledByName: String, reconciledAt: Date, verifiedBy: String, verifiedByName: String, verifiedAt: Date, approvedBy: String, approvedByName: String, approvedAt: Date,
   },
   { versionKey: false, timestamps: true },

@@ -5,6 +5,8 @@ import type { OcrSnapshot } from '../wla/model.js'
 export const TDS_DOC_TYPES = ['TDS Certificate (Form 16A)', 'TDS Deduction Letter', 'TDS Statement Summary'] as const
 export const TDS_PERIODS = ['Q1 (Apr–Jun)', 'Q2 (Jul–Sep)', 'Q3 (Oct–Dec)', 'Q4 (Jan–Mar)', 'Annual'] as const
 export const TDS_STATUSES = ['Active', 'Superseded', 'Withdrawn'] as const
+/** "Action Taken" options of the source TDS letters register (Sumit 8d8afe2). */
+export const TDS_ACTIONS = ['Verified', 'Send Reminder', 'Review', 'Follow Up'] as const
 export type TdsAccess = { at: Date; by: string; action: 'View' | 'Download'; channel: 'Mobile App' | 'Web'; frId?: string }
 
 /** TDS Document Master (Operations spec §7). Visible only to the mapped franchise; every access is logged. */
@@ -28,6 +30,10 @@ export type TdsDocDoc = {
   replaces?: string
   supersededBy?: string
   remarks?: string
+  /** Sumit 8d8afe2 TDS letters register columns: Hitachi Code, CL Date, Action Taken. */
+  hitachiCode?: string
+  clDate?: string
+  actionTaken?: (typeof TDS_ACTIONS)[number]
   withdrawnReason?: string
   reviewedBy?: string
   reviewedByName?: string
@@ -58,6 +64,9 @@ const TdsSchema = new Schema<TdsDocDoc>(
     replaces: String,
     supersededBy: String,
     remarks: String,
+    hitachiCode: { type: String, index: true },
+    clDate: String,
+    actionTaken: { type: String, enum: TDS_ACTIONS },
     withdrawnReason: String,
     reviewedBy: String,
     reviewedByName: String,
