@@ -11,7 +11,7 @@ import { addHrmsExpense } from '../hrms/api.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { attachFile, opsGuard, resolveSite, sendCsv } from '../opsintel/shared.js'
 import {
-  addressSnapshot, CHEQUE_LINK_TYPES, CHEQUE_VERIFICATION, COURIER_COMPANIES, DAK_BRANCHES, DAK_DEPARTMENTS, DakCheque, DAK_MODES, DAK_TAGS, DakAddress, DELIVERY_STATUSES, DOCUMENT_TYPES, ENVELOPE_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
+  addressSnapshot, ATTACHMENT_DOCUMENT_TYPES, BY_HAND_COURIERS, CHEQUE_LINK_TYPES, CHEQUE_VERIFICATION, COURIER_COMPANIES, DAK_BRANCHES, DAK_DEPARTMENTS, DakCheque, DAK_MODES, DAK_TAGS, DakAddress, DELIVERY_STATUSES, DOCUMENT_CATEGORIES, DOCUMENT_TYPES, ENVELOPE_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
   type CustodyEvent, type DakFile, type InwardStatus,
 } from './model.js'
 
@@ -25,7 +25,7 @@ const HIDE = { _id: 0 } as const
 const ev = (action: string, extra: Partial<CustodyEvent> = {}): CustodyEvent => ({ at: new Date(), by: currentActor().name, action, ...extra })
 
 courierRouter.get('/meta', VIEW, (_req, res) => {
-  res.json({ modes: DAK_MODES, courierCompanies: COURIER_COMPANIES, envelopeTypes: ENVELOPE_TYPES, documentTypes: DOCUMENT_TYPES, departments: DAK_DEPARTMENTS, tags: DAK_TAGS, racks: RACKS, inwardStatuses: INWARD_STATUSES, deliveryStatuses: DELIVERY_STATUSES, paidByKinds: PAID_BY_KINDS, branches: DAK_BRANCHES, chequeLinkTypes: CHEQUE_LINK_TYPES, chequeVerification: CHEQUE_VERIFICATION })
+  res.json({ modes: DAK_MODES, courierCompanies: COURIER_COMPANIES, envelopeTypes: ENVELOPE_TYPES, documentTypes: DOCUMENT_TYPES, documentCategories: DOCUMENT_CATEGORIES, attachmentDocumentTypes: ATTACHMENT_DOCUMENT_TYPES, departments: DAK_DEPARTMENTS, tags: DAK_TAGS, racks: RACKS, inwardStatuses: INWARD_STATUSES, deliveryStatuses: DELIVERY_STATUSES, paidByKinds: PAID_BY_KINDS, branches: DAK_BRANCHES, chequeLinkTypes: CHEQUE_LINK_TYPES, chequeVerification: CHEQUE_VERIFICATION })
 })
 
 async function files(ids: string[] | undefined, kind: string, ref: string, frId?: string): Promise<DakFile[]> {
@@ -217,7 +217,7 @@ courierRouter.post('/outward', WRITE, validate({ body: outwardBody }), async (re
   const out = await withTransaction(async () => {
     const addr = await DakAddress.findOne({ addressId: b.addressId, active: true }, null, sess()).lean()
     if (!addr) throw badRequest('Pick an active dispatch address from the Address Master', undefined, 'ADDRESS_NOT_FOUND')
-    if (b.courierCompany !== 'By Hand' && !b.awb) throw badRequest('AWB / tracking number is required for courier and postal dispatch', undefined, 'AWB_REQUIRED')
+    if (!BY_HAND_COURIERS.includes(b.courierCompany) && !b.awb) throw badRequest('AWB / tracking number is required for courier and postal dispatch', undefined, 'AWB_REQUIRED')
     if (b.chargesPaise > 0 && b.paidBy.kind === 'Employee' && !b.paymentProofFileId) throw badRequest('Attach the payment proof for charges paid by an employee', undefined, 'PROOF_REQUIRED')
     const inward = b.inwardRef ? await InwardDak.findOne({ dakId: b.inwardRef }, null, sess()) : null
     if (b.inwardRef && !inward) throw notFound('Inward dak')

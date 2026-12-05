@@ -49,6 +49,8 @@ export type SiteDoc = {
   plan: string
   siteType: string
   machineType: string
+  /** Sumit 8d8afe2 "Model No." (ATM model, e.g. HYN0108947) — shown on the franchise EOD form. */
+  modelNo?: string
   location: string
   address: string
   state: string
@@ -99,6 +101,7 @@ const SiteSchema = new Schema<SiteDoc>(
     plan: String,
     siteType: { type: String, index: true },
     machineType: String,
+    modelNo: String,
     location: String,
     address: String,
     state: { type: String, index: true },

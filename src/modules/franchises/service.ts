@@ -2,6 +2,7 @@ import { nextSeq } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
+import { logger } from '../../lib/logger.js'
 import { audit } from '../audit/service.js'
 import { COMPANY, DOSSIER_KEYS, Franchise, TIER_CODE, type EntityType, type FranchiseDoc, type NetworkStatus, type ParentRef, type Tier } from './model.js'
 import { STATE_CODE, TEAM_LEADERS } from '../../seed/frontendData.js'
@@ -35,6 +36,33 @@ export type CreateFranchiseInput = Pick<FranchiseDoc, 'name' | 'tier' | 'state' 
   reportingManager?: string; assignedTeam?: string; contactEmail?: string; contactMobile?: string
 }
 
+/** Sumit 8d8afe2 "146 Dexter ERP User ID" — system provisioned, DXT-<state code>-<SMF|MF|FR><4-digit no.>. */
+async function newErpUserId(tier: Tier, state: string) {
+  const prefix = `${TIER_CODE[tier]}`
+  const sc = STATE_CODE[state] ?? 'IN'
+  let id = ''
+  do id = `DXT-${sc}-${prefix}${String(await nextSeq(`ERPID-${prefix}`, 100)).padStart(4, '0')}`
+  while (await Franchise.exists({ 'dossier.dexterErpUserId': id }).session(sess().session ?? null))
+  return id
+}
+
+/** Give every franchise without one its ERP User ID (API startup; idempotent). Returns how many were set. */
+export async function provisionMissingErpIds(): Promise<number> {
+  let n = 0
+  try {
+    const missing = await Franchise.find({ $or: [{ 'dossier.dexterErpUserId': { $exists: false } }, { 'dossier.dexterErpUserId': '' }] }, { frId: 1, tier: 1, state: 1 }).lean()
+    for (const f of missing) {
+      const id = await newErpUserId(f.tier, f.state)
+      const r = await Franchise.updateOne({ frId: f.frId, $or: [{ 'dossier.dexterErpUserId': { $exists: false } }, { 'dossier.dexterErpUserId': '' }] }, { $set: { 'dossier.dexterErpUserId': id } })
+      n += r.modifiedCount
+    }
+    if (n) logger.info({ count: n }, 'franchises: provisioned Dexter ERP User IDs')
+  } catch (err) {
+    logger.error({ err }, 'franchises: ERP User ID provisioning failed')
+  }
+  return n
+}
+
 export async function createFranchise(input: CreateFranchiseInput) {
   return withTransaction(async () => {
     const parent = await resolveParent(input.tier, input.parent)
@@ -44,10 +72,11 @@ export async function createFranchise(input: CreateFranchiseInput) {
     while (await Franchise.exists({ frId }).session(sess().session ?? null))
     const n = await nextSeq(`CODE-${TIER_CODE[input.tier]}`, input.tier === 'Franchise' ? 11_074 : input.tier === 'Master' ? 186 : 24)
     const code = input.tier === 'Franchise' ? `FR-${n}` : `${TIER_CODE[input.tier]}-${String(n).padStart(4, '0')}`
+    const dexterErpUserId = await newErpUserId(input.tier, input.state)
     const actor = currentActor()
     const [f] = await Franchise.create(
       [{
-        ...input, frId, code, partnerCode: `PC-${sc}-NEW`, parent, atms: input.atms ?? 0, kyc: 'Pending', status: 'Pending Approval', owner: actor.name, entity: input.entity ?? 'Individual', nocPending: false,
+        ...input, dossier: { ...((input as { dossier?: object }).dossier ?? {}), dexterErpUserId }, frId, code, partnerCode: `PC-${sc}-NEW`, parent, atms: input.atms ?? 0, kyc: 'Pending', status: 'Pending Approval', owner: actor.name, entity: input.entity ?? 'Individual', nocPending: false,
         mappingHistory: [{ id: `MAP-${frId}-0`, to: parent, at: new Date(), by: actor.name, reason: 'Created' }], entityHistory: [], statusHistory: [], createdBy: actor.userId,
       }],
       sess(),
@@ -66,7 +95,7 @@ function applyDossier(f: any, p?: FranchiseDoc['dossier']): string[] {
   const cur: Record<string, string | undefined> = { ...(f.dossier?.toObject?.() ?? f.dossier ?? {}) }
   const changed: string[] = []
   for (const k of DOSSIER_KEYS) {
-    if (p[k] === undefined) continue
+    if (p[k] === undefined || k === 'dexterErpUserId') continue // 146 is system provisioned
     const v = p[k] || undefined
     if ((cur[k] ?? undefined) !== v) {
       cur[k] = v

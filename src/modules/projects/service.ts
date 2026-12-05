@@ -13,7 +13,7 @@ import { Task } from '../workflow/model.js'
 import { activeEmployee, assertNotOwnRecord, emitWorkflow, getConfig } from '../workflow/service.js'
 import { bizId, isoDay, notifyRecipients, resolveSite } from './common.js'
 import {
-  BizProject, DEFAULT_CHECKLISTS, DOC_FIELDS, ENGINEER_FIELDS, InstallChecklistConfig, ProjectEvent, SiteInstallation, STAGES,
+  BizProject, DEFAULT_CHECKLISTS, DOC_FIELDS, DONE_STATUSES, NA_STATUSES, ENGINEER_FIELDS, InstallChecklistConfig, ProjectEvent, SiteInstallation, STAGES,
   type ActorRole, type ChecklistEntry, type ChecklistItem, type EntryStage, type InstallDoc, type InstallEngineers, type InstallPhoto, type Lifecycle, type PhotoStage, type ProjectDoc, type StageKey,
 } from './model.js'
 import { checkPhoto, photoFacts, photoSummary } from './photoChecks.js'
@@ -285,8 +285,10 @@ export async function setChecklists(input: { readiness: ChecklistItem[]; equipme
 }
 
 const blank = (status = 'Pending'): ChecklistEntry => ({ status, crmReview: 'Not Reviewed' })
-export const isNA = (s?: string) => s === 'N/A'
-export const isDone = (s?: string) => !!s && s !== 'Pending' && s !== 'N/A' && s !== 'Submitted'
+/** N/A and Sumit's "Not Required" are excluded from completion. */
+export const isNA = (s?: string) => !!s && NA_STATUSES.includes(s)
+/** Only finished values count (Done / Complete / Received / Delivered / Installation Done / …); In Progress, Under Review etc. stay open. */
+export const isDone = (s?: string) => !!s && DONE_STATUSES.includes(s)
 type Cfg = Pick<typeof DEFAULT_CHECKLISTS, 'readiness' | 'equipment'>
 const items = (cfg: Cfg, stage: 'readiness' | 'equipment') => cfg[stage].filter((i) => i.active)
 export const activePhotos = (r: Pick<InstallDoc, 'photos'>, stage?: PhotoStage, itemKey?: string) => r.photos.filter((p) => !p.deleted && !p.replacedById && (!stage || p.stage === stage) && (!itemKey || p.itemKey === itemKey))

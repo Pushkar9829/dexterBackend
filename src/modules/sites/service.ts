@@ -23,7 +23,7 @@ async function load(siteId: string) {
   return s
 }
 
-export type CreateSiteInput = Pick<SiteDoc, 'siteId' | 'atmId' | 'frId' | 'projectType' | 'plan' | 'siteType' | 'machineType' | 'location' | 'address' | 'state' | 'district' | 'pin'> & { projectId?: string; investment?: number; city?: string }
+export type CreateSiteInput = Pick<SiteDoc, 'siteId' | 'atmId' | 'frId' | 'projectType' | 'plan' | 'siteType' | 'machineType' | 'modelNo' | 'location' | 'address' | 'state' | 'district' | 'pin'> & { projectId?: string; investment?: number; city?: string }
 
 /** Site ID is entered manually (§2) and ATM ID is the base for everything — both must be unique. */
 export async function createSite(input: CreateSiteInput) {
@@ -49,7 +49,7 @@ export async function createSite(input: CreateSiteInput) {
   })
 }
 
-const BASE_EDITABLE = ['projectType', 'plan', 'siteType', 'machineType', 'location', 'address', 'state', 'district', 'city', 'pin', 'investment', 'operational', 'monthlyTxns', 'projectId'] as const
+const BASE_EDITABLE = ['projectType', 'plan', 'siteType', 'machineType', 'modelNo', 'location', 'address', 'state', 'district', 'city', 'pin', 'investment', 'operational', 'monthlyTxns', 'projectId'] as const
 export async function updateSiteBase(siteId: string, patch: Partial<Pick<SiteDoc, (typeof BASE_EDITABLE)[number]>> & { atmId?: string }) {
   return withTransaction(async () => {
     const s = await load(siteId)

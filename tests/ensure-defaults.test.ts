@@ -4,6 +4,7 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import { SLA_HOURS } from '../src/modules/complaints/model.js'
 import { complaintSlaHours } from '../src/modules/complaints/sla.js'
+import { DEFAULT_CHECKLISTS, InstallChecklistConfig, LEGACY_CHECKLIST_STATUSES } from '../src/modules/projects/model.js'
 import { COMPLAINT_DEFAULT_HOURS, DEFAULT_COMPLAINT_SLA_RULES } from '../src/modules/setupcfg/defaults.js'
 import { COMPLAINT_SLA_CATEGORY, SetupSeedMark, SlaRule } from '../src/modules/setupcfg/model.js'
 import { EmailTemplate } from '../src/modules/workflow/model.js'
@@ -77,5 +78,29 @@ describe('ensure defaults', () => {
     expect(r.kept).toContain('slaRule:SLA-CR-CRITICAL')
     expect(await SlaRule.exists({ ruleCode: 'SLA-CR-CRITICAL' })).toBeNull()
     expect((await snapshot()).rules.map((x) => x.ruleCode)).toEqual(['SLA-CR-HIGH', 'SLA-CR-LOW', 'SLA-CR-MEDIUM', 'SLA-MY-CRIT'])
+  })
+
+  it("moves the installation checklist to Sumit's status lists only where the old default statuses are untouched, once", async () => {
+    const legacy = (stage: 'readiness' | 'equipment') => DEFAULT_CHECKLISTS[stage].map((it) => ({ ...it, statuses: LEGACY_CHECKLIST_STATUSES[stage][it.key] ?? it.statuses }))
+    const readiness = legacy('readiness').map((it) => (it.key === 'grouting' ? { ...it, statuses: ['Complete', 'Pending', 'Cured'] } : it)) // admin-edited
+    const equipment = [...legacy('equipment'), { key: 'earthing', label: 'Earthing', statuses: ['Done', 'Pending'], photos: 'Optional' as const, mandatory: false, active: true }] // admin-added
+    await InstallChecklistConfig.findOneAndUpdate({ _id: 'default' }, { readiness, equipment, version: 4 }, { upsert: true })
+    await SetupSeedMark.deleteMany({ _id: /^ensure:/ })
+    const r = await ensureDefaults()
+    expect(r.updated).toContain('installChecklist:readiness.signage_board')
+    expect(r.updated).not.toContain('installChecklist:readiness.grouting')
+    const cfg = (await InstallChecklistConfig.findById('default').lean())!
+    expect(cfg.version).toBe(5)
+    const st = (stage: 'readiness' | 'equipment', key: string) => cfg[stage].find((i) => i.key === key)!.statuses
+    expect(st('readiness', 'signage_board')).toEqual(['Done', 'Pending', 'Fabrication Pending'])
+    expect(st('readiness', 'tis_status')).toEqual(['Complete', 'Pending', 'Under Verification'])
+    expect(st('readiness', 'grouting')).toEqual(['Complete', 'Pending', 'Cured'])
+    expect(st('equipment', 'vsat')).toEqual(DEFAULT_CHECKLISTS.equipment.find((i) => i.key === 'vsat')!.statuses)
+    expect(st('equipment', 'atm_type')).toEqual(['Delivered', 'Pending'])
+    expect(st('equipment', 'earthing')).toEqual(['Done', 'Pending'])
+    // idempotent, and an admin putting the old list back later is not overridden
+    await InstallChecklistConfig.updateOne({ _id: 'default' }, { $set: { 'readiness.0.statuses': ['Complete', 'Pending', 'N/A'] } })
+    expect((await ensureDefaults()).updated).toBeUndefined()
+    expect((await InstallChecklistConfig.findById('default').lean())!.readiness[0]!.statuses).toEqual(['Complete', 'Pending', 'N/A'])
   })
 })

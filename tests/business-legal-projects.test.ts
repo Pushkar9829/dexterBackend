@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import { LegalDocument } from '../src/modules/legal/model.js'
-import { BizProject, SiteInstallation } from '../src/modules/projects/model.js'
+import { BizProject, DEFAULT_CHECKLISTS, firstDoneStatus, SiteInstallation } from '../src/modules/projects/model.js'
 import { Site } from '../src/modules/sites/model.js'
 import { Notification, Task } from '../src/modules/workflow/model.js'
 import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
@@ -153,11 +153,11 @@ describe('projects + site installation', () => {
     expect(bad.body.error.code).toBe('VALIDATION_FAILED')
     const cl = (await api().get(`${P}/installations/checklists`).set(auth(ph))).body
     for (const it of cl.readiness) {
-      await api().patch(`${P}/installations/${id}/entries/readiness/${it.key}`).set(auth(ph)).send({ status: 'Complete' }).expect(200)
+      await api().patch(`${P}/installations/${id}/entries/readiness/${it.key}`).set(auth(ph)).send({ status: firstDoneStatus(it.statuses) }).expect(200)
       await api().post(`${P}/installations/${id}/photos`).set(auth(ph)).send({ stage: 'readiness', itemKey: it.key, name: `${it.key}.jpg` }).expect(201)
     }
     for (const it of cl.equipment.filter((x: any) => x.mandatory)) {
-      await api().patch(`${P}/installations/${id}/entries/equipment/${it.key}`).set(auth(ph)).send({ status: it.statuses[0] }).expect(200)
+      await api().patch(`${P}/installations/${id}/entries/equipment/${it.key}`).set(auth(ph)).send({ status: firstDoneStatus(it.statuses) }).expect(200)
       await api().post(`${P}/installations/${id}/photos`).set(auth(ph)).send({ stage: 'equipment', itemKey: it.key, name: `${it.key}.jpg` }).expect(201)
     }
     expect((await api().patch(`${P}/installations/${id}/entries/equipment/atm_type`).set(auth(ph)).send({ status: 'Bogus' })).body.error.code).toBe('INVALID_STATUS')
@@ -205,7 +205,8 @@ describe('projects + site installation', () => {
     const other = await SiteInstallation.findOne({ frId: { $ne: FR } }).lean()
     expect((await api().get(`${P}/my/installations/${other!.installId}`).set(auth(fr))).status).toBe(404)
     const key = Object.keys(mineRec.readiness).find((k) => mineRec.readiness[k].status === 'Pending')!
-    const up = await api().patch(`${P}/my/installations/${mineRec.installId}/entries/readiness/${key}`).set(auth(fr)).send({ status: 'Complete', franchiseRemark: 'Done today' })
+    const done = firstDoneStatus(DEFAULT_CHECKLISTS.readiness.find((i) => i.key === key)!.statuses)
+    const up = await api().patch(`${P}/my/installations/${mineRec.installId}/entries/readiness/${key}`).set(auth(fr)).send({ status: done, franchiseRemark: 'Done today' })
     expect(up.status).toBe(200)
     const ph1 = await api().post(`${P}/my/installations/${mineRec.installId}/photos`).set(auth(fr)).send({ stage: 'readiness', itemKey: key, name: 'shot.jpg', source: 'GPS Camera', gps: '26.8, 80.9' })
     expect(ph1.status).toBe(201)

@@ -1,10 +1,17 @@
 import mongoose, { Schema } from 'mongoose'
 
 export const DAK_MODES = ['Courier', 'Speed Post', 'Registered Post', 'Ordinary Post', 'Hand Delivery'] as const
-export const COURIER_COMPANIES = ['BlueDart', 'DTDC', 'Trackon', 'Professional Couriers', 'Delhivery', 'India Post', 'By Hand'] as const
+// Sumit's Daak build (8d8afe2) option lists come first; the older v2 values stay valid for stored records.
+export const COURIER_COMPANIES = ['BlueDart', 'DTDC', 'Speed Post', 'Trackon', 'Professional Couriers', 'Hand Delivery', 'Delhivery', 'India Post', 'By Hand'] as const
+/** Courier values that need no AWB / docket (hand delivery). */
+export const BY_HAND_COURIERS: readonly string[] = ['Hand Delivery', 'By Hand']
 export const ENVELOPE_TYPES = ['Sealed envelope', 'Tamper-evident bag', 'Window envelope', 'Parcel / box', 'Folder / file', 'Open document']
 export const DOCUMENT_TYPES = ['Agreement / Stamp paper', 'Legal notice', 'Bank letter', 'NPCI / Network notice', 'Security cheque', 'KYC documents', 'Invoice / Bill', 'EOD / CBR physical copy', 'Government / Tax letter', 'Other']
-export const DAK_DEPARTMENTS = ['Operations', 'Legal', 'Finance', 'Projects', 'Administration', 'HR', 'Management'] as const
+export const DAK_DEPARTMENTS = ['Cheque Clearing Team', 'Legal & Compliance', 'ATM Operations & Logistics', 'Finance & Accounts', 'Franchise Onboarding Desk', 'Operations', 'Legal', 'Finance', 'Projects', 'Administration', 'HR', 'Management'] as const
+/** Sumit's "Documents in this Dak" categories. */
+export const DOCUMENT_CATEGORIES = ['Security Cheque', 'Franchise Agreement (Stamp Paper)', 'KYC Dossier (PAN, Aadhaar, Bank Details)', 'NOC & Bank Solvency Certificate', 'Affidavit & Indemnity Bond', 'ATM Key Handover Memo', 'Cash Loading Register physical copy', 'Welcome Kit & ATM Dongle', 'Termination & Legal Notice', 'Other Commercial Papers']
+/** Sumit's outward "Document Dropdown Menu". */
+export const ATTACHMENT_DOCUMENT_TYPES = ['Franchise Agreement (Stamp Paper)', 'WLA Franchise Application Form', 'Security Cheque Copy', 'KYC Dossier (PAN, Aadhaar, Bank Details)', 'NOC & Bank Solvency Certificate', 'Affidavit & Indemnity Bond', 'ATM Key Handover Memo', 'Cash Loading Register physical copy', 'Courier Booking Slip / Consignment Receipt (POD)', 'Postal Charges Receipt / Challan', 'Welcome Kit & ATM Dongle', 'Termination & Legal Notice', 'Tax Invoice / Bill of Supply', 'Board Resolution / Authority Letter', 'Other Commercial Document']
 export const DAK_TAGS = ['Legal', 'Cheque', 'Agreement', 'KYC', 'Bank', 'NPCI', 'Franchise', 'Site', 'Urgent', 'Confidential', 'Original', 'Copy']
 export const RACKS = ['Rack A / Shelf 1', 'Rack A / Shelf 2', 'Rack B / Shelf 1', 'Rack B / Shelf 3', 'Rack C / Box 4', 'Fireproof Safe 1', 'Fireproof Safe 2', 'Legal Cabinet L-2']
 export const INWARD_STATUSES = ['Received', 'Inwarded', 'Assigned', 'Stored', 'Dispatched'] as const

@@ -15,7 +15,7 @@ import { ReportSavedView, ReportSchedule, ReportSheetRow } from '../reports/mode
 import { Site, type SiteDoc } from '../sites/model.js'
 import { WorkTask } from '../tasks/model.js'
 import { User } from '../users/model.js'
-import { BizProject, DEFAULT_CHECKLISTS, DOC_FIELDS, InstallChecklistConfig, SiteInstallation } from './model.js'
+import { BizProject, DEFAULT_CHECKLISTS, DOC_FIELDS, firstDoneStatus, InstallChecklistConfig, SiteInstallation } from './model.js'
 
 /** Fixed clock of the demo data set. */
 const NOW = new Date('2026-11-20T04:30:00.000Z').getTime() // 20 Nov 2026, 10:00 IST
@@ -125,8 +125,8 @@ export async function seedBusiness(): Promise<Record<string, number>> {
       const started = at((50 - i) * D)
       const allDone = status === 'Pending Admin Approval' || status === 'Approved'
       const entry = (done: boolean, okStatus: string) => ({ status: done ? okStatus : 'Pending', crmReview: done && allDone ? 'Verified' : 'Not Reviewed', updatedBy: 'Franchise', updatedAt: started })
-      const readiness = Object.fromEntries(DEFAULT_CHECKLISTS.readiness.map((it, k) => [it.key, entry(allDone || k < 3 + (i % 4), 'Complete')]))
-      const equipment = Object.fromEntries(DEFAULT_CHECKLISTS.equipment.map((it, k) => [it.key, it.mandatory ? entry(allDone || k < 2 + (i % 3), it.statuses[0]!) : { status: 'N/A', crmReview: 'Not Reviewed' }]))
+      const readiness = Object.fromEntries(DEFAULT_CHECKLISTS.readiness.map((it, k) => [it.key, entry(allDone || k < 3 + (i % 4), firstDoneStatus(it.statuses))]))
+      const equipment = Object.fromEntries(DEFAULT_CHECKLISTS.equipment.map((it, k) => [it.key, it.mandatory ? entry(allDone || k < 2 + (i % 3), firstDoneStatus(it.statuses)) : { status: 'N/A', crmReview: 'Not Reviewed' }]))
       const documentation = Object.fromEntries(DOC_FIELDS.map((d) => [d.key, { status: allDone ? 'Complete' : 'Pending', crmReview: allDone ? 'Verified' : 'Not Reviewed' }]))
       const photo = (stage: string, itemKey: string, n: number) => ({ photoId: `INS-${pad(i + 1)}-PH${n}`, stage, itemKey, name: `${itemKey}_${s.siteId}.jpg`, source: 'GPS Camera', gps: `${(18 + (i % 9)).toFixed(5)}, ${(73 + (i % 7)).toFixed(5)}`, uploadedBy: 'Franchise', uploadedByUserId: 'USR-009', uploadedByRole: 'Franchise', uploadedAt: new Date(started.getTime() + 2 * D), review: allDone ? 'Accepted' : status === 'Correction Requested' && n === 1 ? 'Rejected' : 'Pending Review', reviewedBy: allDone ? 'Kiran Rao' : undefined, rejectReason: status === 'Correction Requested' && n === 1 ? 'Photo is blurred — retake in daylight' : undefined })
       const photos = allDone

@@ -209,5 +209,10 @@ describe('postal & courier', () => {
     expect(o.body.expense.status).toBe('Not applicable')
     expect((await api().get(`${P}/courier/inward/${i.body.dakId}`).set(auth(T.ops))).body).toMatchObject({ status: 'Dispatched', outwardRef: o.body.dakId })
     expect((await api().post(`${P}/courier/inward`).set(auth(T.ops)).send({ receivedAt: '2026-11-25', mode: 'Courier', sender: { name: 'X Y' }, documentType: 'Other', receivedBy: 'Neha', mapping: { atmId: 'NOPE' }, docketNo: '1' })).body.error.code).toBe('SITE_NOT_FOUND')
+    // Sumit's option lists: "Hand Delivery" needs no AWB; Sumit's departments are accepted
+    const h = await api().post(`${P}/courier/outward`).set(auth(T.ops)).send({ dispatchDate: '2026-11-25', recipientName: 'Nodal', addressId: 'ADR-001', document: { name: 'Welcome Kit & ATM Dongle' }, courierCompany: 'Hand Delivery', paidBy: { kind: 'Company', name: 'Dexter' }, department: 'ATM Operations & Logistics' })
+    expect(h.status).toBe(201)
+    const sp = await api().post(`${P}/courier/outward`).set(auth(T.ops)).send({ dispatchDate: '2026-11-25', recipientName: 'Nodal', addressId: 'ADR-001', document: { name: 'Security Cheque Copy' }, courierCompany: 'Speed Post', paidBy: { kind: 'Company', name: 'Dexter' }, department: 'Cheque Clearing Team' })
+    expect(sp.body.error.code).toBe('AWB_REQUIRED')
   })
 })

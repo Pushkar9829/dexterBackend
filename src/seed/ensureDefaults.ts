@@ -5,7 +5,10 @@
 //    later deletes is not brought back on the next start;
 //  - complaint SLA rules are skipped for a priority that already has any "Complaint Resolution" rule (an admin's own
 //    rule keeps deciding the hours).
+// One in-place update: the installation checklist (install_checklists "default") gets Sumit's per-item status lists
+// for the default items whose statuses still equal the old defaults exactly (admin-edited items are left alone).
 import { logger } from '../lib/logger.js'
+import { DEFAULT_CHECKLISTS, InstallChecklistConfig, LEGACY_CHECKLIST_STATUSES } from '../modules/projects/model.js'
 import { DEFAULT_COMPLAINT_SLA_RULES } from '../modules/setupcfg/defaults.js'
 import { COMPLAINT_SLA_CATEGORY, SetupSeedMark, SlaRule } from '../modules/setupcfg/model.js'
 import { EmailTemplate } from '../modules/workflow/model.js'
@@ -14,7 +17,7 @@ import { seedTemplateList } from '../modules/workflow/templates.js'
 /** Email template codes the server reads directly and that must exist. */
 export const ENSURED_TEMPLATE_CODES = ['TASK_ESCALATION_MANUAL'] as const
 
-export type EnsureResult = { inserted: string[]; kept: string[] }
+export type EnsureResult = { inserted: string[]; kept: string[]; /** only present when something was changed in place */ updated?: string[] }
 
 const markId = (kind: string, key: string) => `ensure:${kind}:${key}`
 const marked = async (id: string) => !!(await SetupSeedMark.exists({ _id: id }))
@@ -46,6 +49,33 @@ export async function ensureDefaults(): Promise<EnsureResult> {
     }
     await mark(id)
   }
+
+  // Installation checklist statuses → Sumit's lists (only items still on the exact old default statuses)
+  const ckMark = markId('installChecklist', 'sumitStatuses')
+  if (!(await marked(ckMark))) {
+    const cfg = await InstallChecklistConfig.findById('default').lean()
+    let done = true
+    if (cfg) {
+      const changed: string[] = []
+      const same = (a: string[] | undefined, b: string[]) => !!a && a.length === b.length && a.every((x, i) => x === b[i])
+      const next = (stage: 'readiness' | 'equipment') =>
+        (cfg[stage] ?? []).map((it) => {
+          const legacy = LEGACY_CHECKLIST_STATUSES[stage][it.key]
+          const def = DEFAULT_CHECKLISTS[stage].find((d) => d.key === it.key)
+          if (!legacy || !def || !same(it.statuses, legacy)) return it
+          changed.push(`installChecklist:${stage}.${it.key}`)
+          return { ...it, statuses: [...def.statuses] }
+        })
+      const readiness = next('readiness')
+      const equipment = next('equipment')
+      if (changed.length) {
+        const r = await InstallChecklistConfig.updateOne({ _id: 'default', version: cfg.version ?? { $exists: false } }, { $set: { readiness, equipment, updatedBy: 'System' }, $inc: { version: 1 } })
+        if (r.modifiedCount) (res.updated ??= []).push(...changed)
+        else done = false // changed meanwhile (version moved) — try again on the next start
+      }
+    }
+    if (done) await mark(ckMark)
+  }
   return res
 }
 
@@ -54,6 +84,7 @@ export async function ensureDefaultsOnStartup() {
   try {
     const r = await ensureDefaults()
     if (r.inserted.length) logger.info({ inserted: r.inserted }, 'ensure defaults: inserted missing records')
+    if (r.updated?.length) logger.info({ updated: r.updated }, 'ensure defaults: updated default installation checklist statuses')
   } catch (err) {
     logger.error({ err }, 'ensure defaults failed')
   }

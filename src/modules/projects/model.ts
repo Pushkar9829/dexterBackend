@@ -62,22 +62,51 @@ const ChecklistConfigSchema = new Schema<ChecklistConfigDoc>({ _id: String, read
 export const InstallChecklistConfig = mongoose.model<ChecklistConfigDoc>('InstallChecklistConfig', ChecklistConfigSchema, 'install_checklists')
 
 const CK = (key: string, label: string, statuses: string[], photos: ChecklistItem['photos'] = 'Multiple', mandatory = true): ChecklistItem => ({ key, label, statuses, photos, mandatory, active: true })
+// Per-item status options = Sumit's SiteInstallationForm (8d8afe2), same values and order.
+const EQ = ['Delivered', 'Installation Pending', 'Installation Done', 'Pending']
+const EQ_NR = [...EQ, 'Not Required']
 export const DEFAULT_CHECKLISTS: Pick<ChecklistConfigDoc, 'readiness' | 'equipment'> = {
-  readiness: ['TIS Status', 'Electrical Work', 'DB Box', 'Signage Board', 'Lollypop', 'Grouting', 'Monkey Cage', 'Hitachi Branding'].map((l) => CK(l.toLowerCase().replace(/\W+/g, '_'), l, ['Complete', 'Pending', 'N/A'])),
+  readiness: [
+    CK('tis_status', 'TIS Status', ['Complete', 'Pending', 'Under Verification']),
+    CK('electrical_work', 'Electrical Work', ['Complete', 'Pending', 'In Progress']),
+    CK('db_box', 'DB Box', EQ_NR),
+    CK('signage_board', 'Signage Board', ['Done', 'Pending', 'Fabrication Pending']),
+    CK('lollypop', 'Lollypop', ['Done', 'Pending', 'In Progress']),
+    CK('grouting', 'Grouting', ['Done', 'Pending', 'In Progress']),
+    CK('monkey_cage', 'Monkey Cage', ['Done', 'Pending', 'Not Required']),
+    CK('hitachi_branding', 'Hitachi Branding', ['Done', 'Pending', 'Artwork Approved']),
+  ],
   equipment: [
     CK('atm_type', 'ATM Machine Type', ['Delivered', 'Pending']),
-    CK('atm_installed', 'ATM Machine', ['Installed', 'Pending']),
-    CK('it', 'Isolation Transformer (IT)', ['Done', 'Pending']),
-    CK('stabilizer', 'Stabilizer', ['Done', 'Pending']),
-    CK('ups', 'UPS', ['Done', 'Pending']),
-    CK('battery', 'Battery', ['Delivered', 'Pending']),
-    CK('battery_cage', 'Battery Cage', ['Done', 'Pending']),
-    CK('camera', 'Camera', ['Done', 'Pending']),
-    CK('dvr', 'DVR', ['Done', 'Pending']),
-    CK('vsat', 'V-SAT / Router', ['Installed', 'Pending']),
+    CK('atm_installed', 'ATM Machine', ['Delivered / Pending / Installation Pending', ...EQ]),
+    CK('it', 'Isolation Transformer (IT)', EQ_NR),
+    CK('stabilizer', 'Stabilizer', EQ_NR),
+    CK('ups', 'UPS', EQ),
+    CK('battery', 'Battery', EQ_NR),
+    CK('battery_cage', 'Battery Cage', ['Delivered', 'Installation Done', 'Pending', 'Not Required']),
+    CK('camera', 'Camera', ['Delivered', 'Installation Pending', 'Installation Done', 'Working / Live', 'Pending', 'Not Required']),
+    CK('dvr', 'DVR', ['Delivered', 'Installation Pending', 'Installation Done', 'Configured / Live', 'Pending', 'Not Required']),
+    CK('vsat', 'V-SAT / Router', ['Delivered', 'Installation Pending', 'Installation Done', 'Router (Substitute)', 'Router (Substitute) - Delivered', 'Router (Substitute) - Installation Done', 'Pending', 'Not Required']),
     CK('vsat_company', 'V-SAT / Router Company', ['Company name', 'N/A'], 'Optional', false),
   ],
 }
+/** Statuses the defaults carried before the Sumit lists — ensureDefaults swaps an item only while it still equals these exactly. */
+export const LEGACY_CHECKLIST_STATUSES: Record<'readiness' | 'equipment', Record<string, string[]>> = {
+  readiness: Object.fromEntries(['tis_status', 'electrical_work', 'db_box', 'signage_board', 'lollypop', 'grouting', 'monkey_cage', 'hitachi_branding'].map((k) => [k, ['Complete', 'Pending', 'N/A']])),
+  equipment: {
+    atm_installed: ['Installed', 'Pending'], it: ['Done', 'Pending'], stabilizer: ['Done', 'Pending'], ups: ['Done', 'Pending'], battery: ['Delivered', 'Pending'],
+    battery_cage: ['Done', 'Pending'], camera: ['Done', 'Pending'], dvr: ['Done', 'Pending'], vsat: ['Installed', 'Pending'],
+  },
+}
+/** Checklist statuses that mean the item is finished (Sumit's values + the earlier v2 ones that stored records may hold). Anything else (Pending, In Progress, Under Review, …) is open. */
+export const DONE_STATUSES: readonly string[] = [
+  'Done', 'Complete', 'Completed', 'Received', 'Installed', 'Delivered', 'Installation Done', 'Working / Live', 'Configured / Live',
+  'Router (Substitute) - Delivered', 'Router (Substitute) - Installation Done', 'Company name',
+]
+/** Counted like N/A (excluded from completion). */
+export const NA_STATUSES: readonly string[] = ['N/A', 'Not Required']
+/** First "done" status of a list (seed / tests: Sumit's lists do not always start with one). */
+export const firstDoneStatus = (statuses: string[]) => statuses.find((s) => DONE_STATUSES.includes(s)) ?? statuses[0]!
 
 // ── Site Installation ──
 export const STAGES = [

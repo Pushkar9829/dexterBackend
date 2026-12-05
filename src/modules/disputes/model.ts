@@ -137,6 +137,8 @@ export type ChargebackDoc = {
   emailResponseDate?: string
   frRemark?: string
   wlaoRemark?: string
+  /** Sumit 8d8afe2 "Send Email Now": the system-generated dispute email logged as sent (not mailed by the server). */
+  disputeEmail?: { at: Date; by: string; byName: string; to: string; template: string; subject: string }
   status: CbStatus
   dataVerified?: { by: string; byName: string; at: Date }
   escalation?: { at: Date; level: number; note: string }
@@ -186,6 +188,7 @@ const CbSchema = new Schema<ChargebackDoc>(
     emailResponseDate: String,
     frRemark: String,
     wlaoRemark: String,
+    disputeEmail: { type: new Schema({ at: Date, by: String, byName: String, to: String, template: String, subject: String }, { _id: false }), default: undefined },
     status: { type: String, enum: CB_STATUSES, index: true },
     dataVerified: new Schema({ by: String, byName: String, at: Date }, { _id: false }),
     escalation: new Schema({ at: Date, level: Number, note: String }, { _id: false }),

@@ -33,6 +33,7 @@ const createBody = z.object({
   plan: z.string().trim().min(1).max(40),
   siteType: z.enum(['FFM', 'SF', 'CRA', 'BM']),
   machineType: z.string().trim().min(1).max(40),
+  modelNo: z.string().trim().max(40).optional(),
   location: z.string().trim().min(2).max(200),
   address: z.string().trim().min(2).max(300),
   state: z.string().trim().min(2).max(60),
@@ -71,7 +72,7 @@ sitesRouter.get('/pending-activities', requireMasterAccess(...ALL_PARTS), valida
 /** Auto-fetch by ATM ID (§9.3): any module picking an ATM ID gets the site's basic info. */
 // Site directory for every staff role (Operations / MIS / field / engineers need ATM → site resolution).
 // Only non-confidential identity fields — no investment, accounts, legal or mapping data (Master Data stays restricted).
-const DIRECTORY_FIELDS = { _id: 0, siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1, state: 1, district: 1, location: 1, operational: 1 } as const
+const DIRECTORY_FIELDS = { _id: 0, siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1, modelNo: 1, state: 1, district: 1, location: 1, operational: 1 } as const
 sitesRouter.get('/directory', requireAction('View'), validate({ query: z.object({ q: z.string().optional(), frId: z.string().optional(), siteType: z.string().optional() }) }), async (req, res) => {
   const q = req.query as { q?: string; frId?: string; siteType?: string }
   const filter: Record<string, unknown> = {}

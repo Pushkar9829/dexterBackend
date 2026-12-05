@@ -170,7 +170,7 @@ installationsRouter.post('/test-email', requireRight('Setup', 'Edit'), validate(
   const emailId = await withTransaction(() => queueEmail({ tpl: { code: tpl.code, version: tpl.version, cc: [], bcc: [] }, module: tpl.module, refId: `TEST-${tpl.code}`, event: 'Test', subject: `[TEST] ${fillTemplate(tpl.subject, sample)}`, body: fillTemplate(tpl.body, sample), recipients: [to] }))
   res.status(202).json({ emailId, to, code: tpl.code, version: tpl.version })
 })
-const itemSchema = z.object({ key: z.string().regex(/^[a-z0-9_]{2,40}$/), label: z.string().trim().min(2).max(80), statuses: z.array(z.string().max(30)).min(1).max(10), photos: z.enum(['Multiple', 'Optional', 'None']), mandatory: z.boolean(), active: z.boolean() })
+const itemSchema = z.object({ key: z.string().regex(/^[a-z0-9_]{2,40}$/), label: z.string().trim().min(2).max(80), statuses: z.array(z.string().max(50)).min(1).max(10), photos: z.enum(['Multiple', 'Optional', 'None']), mandatory: z.boolean(), active: z.boolean() })
 installationsRouter.put('/checklists', requireRight('Setup', 'Edit'), validate({ body: z.object({ readiness: z.array(itemSchema).max(50), equipment: z.array(itemSchema).max(50) }) }), async (req, res) => {
   res.json(await svc.setChecklists(req.valid.body))
 })

@@ -245,6 +245,23 @@ chargebackRouter.post('/:id/communication', opsGuard(M, ['Respond', 'Verify', 'P
   res.json(out)
 })
 
+/** Sumit 8d8afe2 "Apply / Send Email" → "Send Email Now": logs the system-generated dispute email as sent (template,
+ * recipients, subject) on the record. The server does not mail Hitachi / the bank itself. */
+const disputeEmailBody = z.object({ template: z.string().trim().min(1).max(200), to: z.string().trim().min(3).max(500), subject: z.string().trim().min(1).max(500) }).strict()
+chargebackRouter.post('/:id/dispute-email', opsGuard(M, ['Respond', 'Verify', 'Process']), validate({ body: disputeEmailBody }), async (req, res) => {
+  const out = await withTransaction(async () => {
+    const r = await load(String(req.params.id), req)
+    const a = currentActor()
+    const b = req.valid.body
+    r.disputeEmail = { at: new Date(), by: a.userId, byName: a.name, to: b.to, template: b.template, subject: b.subject }
+    r.history.push(hist(`Dispute email sent to ${b.to} (${b.template})`))
+    await r.save(sess())
+    await audit({ entity: 'Chargeback', ref: r.cbId, action: 'Chargeback dispute email sent', detail: `${b.to} · ${b.subject}` })
+    return r.toObject()
+  })
+  res.json(out)
+})
+
 /** CRM evidence check against the source record (§11.3). Mismatch needs a note. Evidence submitter cannot check it. */
 chargebackRouter.post('/:id/evidence-check', CRM, validate({ body: z.object({ result: z.enum(['Matched', 'Mismatch']), note: z.string().trim().max(1000).default('') }) }), async (req, res) => {
   const out = await withTransaction(async () => {
