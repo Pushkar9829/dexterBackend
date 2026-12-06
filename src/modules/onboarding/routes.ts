@@ -93,7 +93,9 @@ onboardingRouter.get('/kyc/regions', requireRight('Onboarding', 'View'), async (
 onboardingRouter.get('/kyc/:id', requireRight('Onboarding', 'View'), async (req, res) => {
   const k = await KycCase.findOne({ caseId: p(req.params.id) }).lean()
   if (!k) throw notFound('KYC case')
-  res.json(k)
+  // UAT 06.12 §20: the application's GST certificate status shows on the KYC record too.
+  const a = k.applicationId ? await OnboardingApplication.findOne({ appId: k.applicationId }, { gst: 1, 'form.gstin': 1, _id: 0 }).lean() : null
+  res.json(a ? { ...k, appGst: { ...(a.gst ?? { status: 'Pending' }), gstin: a.gst?.gstin ?? (a.form as { gstin?: string } | undefined)?.gstin } } : k)
 })
 const kycFields = z.object({ pan: z.string().regex(/^[A-Za-z]{5}\d{4}[A-Za-z]$/, 'Invalid PAN'), entityType: z.string().max(40), nameOnPan: z.string().trim().min(2).max(150), fatherName: z.string().max(150).optional(), dob: z.string().max(10), aadhaarLast4: z.string().regex(/^\d{4}$/, 'Last 4 digits of Aadhaar only'), address: z.string().max(300) })
 onboardingRouter.post('/kyc', requireRight('Onboarding', 'Create'), validate({ body: z.object({ franchiseId: z.string().min(3).max(40), applicant: z.string().max(150).optional(), loi: z.string().max(40).optional(), fields: kycFields }) }), async (req, res) => {

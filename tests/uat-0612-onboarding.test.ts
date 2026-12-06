@@ -66,6 +66,11 @@ describe('UAT 06.12 onboarding', () => {
     expect((await api().post(`${P}/onboarding/applications/${id}/gst/verify`).set(auth(ph)).send({ approve: false })).body.error.code).toBe('REASON_REQUIRED')
     const v = await api().post(`${P}/onboarding/applications/${id}/gst/verify`).set(auth(ph)).send({ approve: true })
     expect(v.body.gst.status).toBe('Verified')
+    // §20: the status also shows on the KYC record
+    const caseId = (await OnboardingApplication.findOne({ appId: id }).lean())!.kycCaseId
+    const kyc = await api().get(`${P}/onboarding/kyc/${caseId}`).set(auth(sub))
+    expect(kyc.body.appGst.status).toBe('Verified')
+    expect(kyc.body.appGst.gstin).toBe('09ABCDE1234F1Z5')
     const docs = await api().get(`${P}/onboarding/applications/${id}/documents`).set(auth(sub))
     const types = docs.body.items.map((d: { type: string }) => d.type)
     expect(types).toEqual(expect.arrayContaining(['PPT', 'PAN Card', 'GST Certificate']))

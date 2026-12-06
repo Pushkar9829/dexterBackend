@@ -4,6 +4,7 @@ import { notFound } from '../../lib/errors.js'
 import { escapeRegex, paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { requireRight, scopeFilter } from '../../middleware/rbac.js'
+import { OnboardingApplication } from '../onboarding/model.js'
 import { Site } from '../sites/model.js'
 import { ENTITY_TYPES, Franchise, KYC_STATUSES, NETWORK_STATUSES, PARENT_KINDS, TIERS } from './model.js'
 import * as svc from './service.js'
@@ -12,6 +13,20 @@ import { addDocument, documentBody, listDocuments, profileFields, viewFranchise 
 import { franchiseRequestsRouter, listForFranchiseHandler, raiseBody, raiseHandler } from './requests.js'
 
 export const franchisesRouter = Router()
+
+/** UAT 06.12 §20: the GST certificate status of the application that created each franchise (network.frId), so
+ *  Master Data shows it as soon as it is uploaded / verified. */
+type AppGst = { appId: string; status: string; gstin?: string; name?: string; fileId?: string; uploadedAt?: Date; verifiedAt?: Date; verifiedBy?: string }
+async function gstOfFranchises(frIds: string[]): Promise<Map<string, AppGst>> {
+  if (!frIds.length) return new Map()
+  const apps = await OnboardingApplication.find({ 'network.frId': { $in: frIds } }, { appId: 1, gst: 1, 'network.frId': 1, 'form.gstin': 1, _id: 0 }).lean()
+  return new Map(
+    apps.map((a) => {
+      const g = a.gst
+      return [a.network!.frId, { appId: a.appId, status: g?.status ?? 'Pending', gstin: g?.gstin ?? (a.form as { gstin?: string } | undefined)?.gstin, name: g?.name, fileId: g?.fileId, uploadedAt: g?.uploadedAt, verifiedAt: g?.verifiedAt, verifiedBy: g?.verifiedBy }]
+    }),
+  )
+}
 
 const parentRef = z.object({ kind: z.enum(PARENT_KINDS), id: z.string().trim().max(40).optional() })
 const createBody = z.object({
@@ -74,7 +89,8 @@ franchisesRouter.get('/', requireRight('Franchise', 'View'), validate({ query: l
   const sites = frIds.length ? await Site.find({ frId: { $in: frIds } }, { siteId: 1, atmId: 1, frId: 1, _id: 0 }).sort({ siteId: 1 }).lean() : []
   const byFr = new Map<string, { siteId: string; atmId: string }[]>()
   for (const s of sites) byFr.set(s.frId, [...(byFr.get(s.frId) ?? []), { siteId: s.siteId, atmId: s.atmId }])
-  res.json({ ...page, items: page.items.map((f) => ({ ...f, sites: byFr.get((f as { frId: string }).frId) ?? [] })) })
+  const gst = await gstOfFranchises(frIds)
+  res.json({ ...page, items: page.items.map((f) => ({ ...f, sites: byFr.get((f as { frId: string }).frId) ?? [], appGst: gst.get((f as { frId: string }).frId) })) })
 })
 franchisesRouter.get('/stats', requireRight('Franchise', 'View'), async (_req, res) => {
   const rows = await Franchise.aggregate([{ $group: { _id: { tier: '$tier', status: '$status' }, count: { $sum: 1 }, atms: { $sum: '$atms' } } }])
@@ -85,7 +101,7 @@ franchisesRouter.use('/change-requests', franchiseRequestsRouter)
 franchisesRouter.get('/:frId', requireRight('Franchise', 'View'), async (req, res) => {
   const f = await Franchise.findOne({ frId: String(req.params.frId), ...(await scopeFilter(req, 'frId')) }).select('+bank.accountNo').lean()
   if (!f) throw notFound('Franchise')
-  res.json(viewFranchise(f, req.auth!.role))
+  res.json({ ...viewFranchise(f, req.auth!.role), appGst: (await gstOfFranchises([f.frId])).get(f.frId) })
 })
 franchisesRouter.get('/:frId/children', requireRight('Franchise', 'View'), async (req, res) => {
   res.json({ items: await svc.childrenOf(String(req.params.frId)) })
