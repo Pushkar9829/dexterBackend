@@ -1,9 +1,10 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
-import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
+import { escapeRegex, paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { requireRight, scopeFilter } from '../../middleware/rbac.js'
+import { Site } from '../sites/model.js'
 import { ENTITY_TYPES, Franchise, KYC_STATUSES, NETWORK_STATUSES, PARENT_KINDS, TIERS } from './model.js'
 import * as svc from './service.js'
 import { dossierBody } from './dossier.js'
@@ -47,17 +48,33 @@ function statusFilter(q: { status?: string; notStatus?: string }) {
   return q.notStatus ? { status: { $ne: q.notStatus } } : {}
 }
 
+/** Free-text filter for the franchise list: franchise fields, plus franchises owning a site whose ATM ID / Site ID matches. */
+async function franchiseText(q?: string) {
+  const base = textFilter(q, ['name', 'frId', 'code', 'city', 'partnerCode', 'owner', 'state'])
+  if (!q) return base
+  const rx = new RegExp(escapeRegex(q), 'i')
+  const owners = await Site.distinct('frId', { $or: [{ atmId: rx }, { siteId: rx }] })
+  return owners.length ? { $or: [...(base.$or ?? []), { frId: { $in: owners } }] } : base
+}
+
 franchisesRouter.get('/', requireRight('Franchise', 'View'), validate({ query: listQuery }), async (req, res) => {
   const q = req.valid.query
   const filter = {
     ...pickFilters(q, ['tier', 'state', 'kyc']),
     ...statusFilter(q),
     ...(q.parentId ? { 'parent.id': q.parentId } : {}),
-    // Free text also matches owner and state (as the current franchise list's search did), server-side.
-    ...textFilter(q.q, ['name', 'frId', 'code', 'city', 'partnerCode', 'owner', 'state']),
+    // Free text also matches owner and state (as the current franchise list's search did), and the ATM ID / Site ID of
+    // the franchise's sites, server-side.
+    ...(await franchiseText(q.q)),
     ...(await scopeFilter(req, 'frId')),
   }
-  res.json(await paginate(Franchise, filter, q, { defaultSort: '-updatedAt', projection: { mappingHistory: 0, entityHistory: 0, statusHistory: 0 } }))
+  const page = await paginate(Franchise, filter, q, { defaultSort: '-updatedAt', projection: { mappingHistory: 0, entityHistory: 0, statusHistory: 0 } })
+  // Each franchise's ATMs (Site ID + ATM ID), so the list can show one row per ATM.
+  const frIds = page.items.map((f) => (f as { frId: string }).frId)
+  const sites = frIds.length ? await Site.find({ frId: { $in: frIds } }, { siteId: 1, atmId: 1, frId: 1, _id: 0 }).sort({ siteId: 1 }).lean() : []
+  const byFr = new Map<string, { siteId: string; atmId: string }[]>()
+  for (const s of sites) byFr.set(s.frId, [...(byFr.get(s.frId) ?? []), { siteId: s.siteId, atmId: s.atmId }])
+  res.json({ ...page, items: page.items.map((f) => ({ ...f, sites: byFr.get((f as { frId: string }).frId) ?? [] })) })
 })
 franchisesRouter.get('/stats', requireRight('Franchise', 'View'), async (_req, res) => {
   const rows = await Franchise.aggregate([{ $group: { _id: { tier: '$tier', status: '$status' }, count: { $sum: 1 }, atms: { $sum: '$atms' } } }])

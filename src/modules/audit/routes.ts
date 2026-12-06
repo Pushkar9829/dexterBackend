@@ -5,6 +5,7 @@ import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pa
 import { validate } from '../../lib/validate.js'
 import { requireSecurityAdmin } from '../../middleware/rbac.js'
 import { AuditLog } from './model.js'
+import { atmTrailRouter } from './atmTrail.js'
 
 /** Audit log viewer — Super Admin / Admin only. Read-only (the collection is append-only). */
 export const auditRouter = Router()
@@ -30,6 +31,9 @@ auditRouter.get('/', validate({ query }), async (req, res) => {
   if (q.from || q.to) filter.at = { ...(q.from ? { $gte: q.from } : {}), ...(q.to ? { $lte: q.to } : {}) }
   res.json(await paginate(AuditLog, filter, q, { defaultSort: '-at' }))
 })
+
+/** ATM audit trail (registered before /:id). */
+auditRouter.use('/atm-trail', atmTrailRouter)
 
 auditRouter.get('/:id', async (req, res) => {
   const id = String(req.params.id)

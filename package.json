@@ -19,7 +19,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint . && tsc -p tsconfig.json --noEmit",
     "mongo:start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-mongo.ps1",
-    "mongo:stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop-mongo.ps1"
+    "mongo:stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop-mongo.ps1",
+    "seed:edge": "tsx --env-file-if-exists=.env scripts/seed-edge-cases.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",
