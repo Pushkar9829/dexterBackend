@@ -156,15 +156,15 @@ describe('courier', () => {
 describe('complaints: edit category / title / details', () => {
   it('reason mandatory, sub-category validated, department follows the category, history diff', async () => {
     const own = (await Site.findOne({ frId: 'FR-UP-00305' }).lean())!
-    const c = await api().post(`${P}/complaints`).set(auth(fr)).send({ atmOrSite: own.atmId, category: 'Network', subcategory: 'Router fault', priority: 'High', title: 'ATM offline' })
+    const c = await api().post(`${P}/complaints`).set(auth(fr)).send({ atmOrSite: own.atmId, category: 'Network', subcategory: 'Router Issue', priority: 'High', title: 'ATM offline' })
     const id = c.body.complaintId
     expect((await api().patch(`${P}/complaints/${id}`).set(auth(crm)).send({ title: 'New title' })).body.error.code).toBe('VALIDATION_ERROR')
-    expect((await api().patch(`${P}/complaints/${id}`).set(auth(crm)).send({ category: 'Power & UPS', reason: 'Wrong category' })).body.error.code).toBe('INVALID_SUBCATEGORY')
+    expect((await api().patch(`${P}/complaints/${id}`).set(auth(crm)).send({ category: 'UPS', reason: 'Wrong category' })).body.error.code).toBe('INVALID_SUBCATEGORY')
     const subs = (await api().get(`${P}/complaints/meta`).set(auth(crm))).body
-    const sub = (subs.categories?.['Power & UPS'] ?? [])[0] ?? 'UPS failure'
-    const p = await api().patch(`${P}/complaints/${id}`).set(auth(crm)).send({ category: 'Power & UPS', subcategory: sub, title: 'UPS tripping, ATM offline', details: 'UPS beeps every 5 min', reason: 'Engineer found a UPS fault' })
+    const sub = (subs.categories?.['UPS'] ?? [])[0] ?? 'UPS Issue'
+    const p = await api().patch(`${P}/complaints/${id}`).set(auth(crm)).send({ category: 'UPS', subcategory: sub, title: 'UPS tripping, ATM offline', details: 'UPS beeps every 5 min', reason: 'Engineer found a UPS fault' })
     expect(p.status).toBe(200)
-    expect(p.body).toMatchObject({ category: 'Power & UPS', subcategory: sub, department: 'HD Team', title: 'UPS tripping, ATM offline', details: 'UPS beeps every 5 min' })
+    expect(p.body).toMatchObject({ category: 'UPS', subcategory: sub, department: 'Field Service', title: 'UPS tripping, ATM offline', details: 'UPS beeps every 5 min' })
     expect(p.body.history.at(-1).diff.map((x: any) => x.field)).toEqual(expect.arrayContaining(['category', 'subcategory', 'title', 'details', 'department']))
   })
 })

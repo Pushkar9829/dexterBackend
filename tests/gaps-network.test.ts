@@ -6,7 +6,7 @@ import { KycCase, OnboardingApplication } from '../src/modules/onboarding/model.
 import { Site } from '../src/modules/sites/model.js'
 import { Task } from '../src/modules/workflow/model.js'
 import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
-import { MASTER_FORM } from './onboarding.fixtures.js'
+import { MASTER_FORM, UNIT_STEP1 } from './onboarding.fixtures.js'
 
 useSeededDb()
 
@@ -43,7 +43,7 @@ describe('sites: settlement status change (finance part, maker-checker)', () => 
 
 describe('onboarding: approval provisions the network', () => {
   it('creates the franchise (+ site stub) once, audited; provisioning is idempotent', async () => {
-    const form = { siteName: 'Kanpur Cash Point', state: 'Uttar Pradesh', city: 'Kanpur', district: 'Kanpur Nagar', pinCode: '208001', siteAddress: '14 Mall Road, Kanpur', franchiseName: 'Kanpur Cash Point', contactNumber: '9876500011', email: 'kanpur.cash@example.com', shopOwnerName: 'Vivek Mishra', panNumber: 'ABCPM1234K', siteNumber: 'SITE-UP-NEW-01', existingAtmId: 'DXUP99901', siteType: 'FFM', plan: 'Topaz' }
+    const form = { ...UNIT_STEP1, siteName: 'Kanpur Cash Point', state: 'Uttar Pradesh', city: 'Kanpur', district: 'Kanpur Nagar', pinCode: '208001', siteAddress: '14 Mall Road, Kanpur', franchiseName: 'Kanpur Cash Point', contactNumber: '9876500011', email: 'kanpur.cash@example.com', shopOwnerName: 'Vivek Mishra', panNumber: 'ABCPM1234K', siteNumber: 'SITE-UP-NEW-01', existingAtmId: 'DXUP99901', siteType: 'Full Shop', plan: 'Topaz' }
     const c = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ form, submit: true })
     const id = c.body.appId
     const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(sub)).send({ status: 'KYC pending' })
@@ -55,7 +55,7 @@ describe('onboarding: approval provisions the network', () => {
     expect(app.network!.siteIds).toEqual(['SITE-UP-NEW-01'])
     const f = (await Franchise.findOne({ frId: app.network!.frId }).lean())!
     expect(f).toMatchObject({ name: 'Kanpur Cash Point', tier: 'Franchise', status: 'Pending Approval', city: 'Kanpur' })
-    expect((await Site.findOne({ siteId: 'SITE-UP-NEW-01' }).lean())).toMatchObject({ atmId: 'DXUP99901', frId: f.frId, pin: '208001' })
+    expect((await Site.findOne({ siteId: 'SITE-UP-NEW-01' }).lean())).toMatchObject({ atmId: 'DXUP99901', frId: f.frId, pin: '208001', city: 'Kanpur', siteType: 'FFM' }) // form Site Type (Full Shop) is not the funding model
     expect(await AuditLog.countDocuments({ entity: 'OnboardingApplication', ref: id, action: /Network records created/ })).toBe(1)
     const again = await api().post(`${P}/onboarding/applications/${id}/provision`).set(auth(ph))
     expect(again.body.network.frId).toBe(f.frId)
@@ -64,7 +64,7 @@ describe('onboarding: approval provisions the network', () => {
 
   it('invalid / taken site details are skipped (approval still goes through); MF application → Master tier', async () => {
     const taken = (await Site.findOne().lean())!
-    const form = { siteName: 'Agra MF', state: 'Uttar Pradesh', city: 'Agra', franchiseName: 'Agra Master Partners', contactNumber: '9876500012', email: 'agra.mf@example.com', shopOwnerName: 'Ravi Gupta', panNumber: 'ABCPG1234K', siteNumber: taken.siteId, existingAtmId: taken.atmId, pinCode: '282001' }
+    const form = { ...UNIT_STEP1, siteName: 'Agra MF', state: 'Uttar Pradesh', city: 'Agra', franchiseName: 'Agra Master Partners', contactNumber: '9876500012', email: 'agra.mf@example.com', shopOwnerName: 'Ravi Gupta', panNumber: 'ABCPG1234K', siteNumber: taken.siteId, existingAtmId: taken.atmId, pinCode: '282001' }
     // a Master application carries the master form's mandatory fields (category-aware submit check)
     const c = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ form: { ...MASTER_FORM, ...form }, submit: true, type: 'Master Franchise' })
     expect(c.status, JSON.stringify(c.body)).toBe(201)

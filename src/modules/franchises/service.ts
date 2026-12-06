@@ -4,7 +4,7 @@ import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { logger } from '../../lib/logger.js'
 import { audit } from '../audit/service.js'
-import { COMPANY, DOSSIER_KEYS, Franchise, TIER_CODE, type EntityType, type FranchiseDoc, type NetworkStatus, type ParentRef, type Tier } from './model.js'
+import { COMPANY, DOSSIER_KEYS, DOSSIER_STRUCT_KEYS, Franchise, TIER_CODE, type EntityType, type FranchiseDoc, type NetworkStatus, type ParentRef, type Tier } from './model.js'
 import { STATE_CODE, TEAM_LEADERS } from '../../seed/frontendData.js'
 import { applyProfile, auditView, type ProfilePatch } from './profile.js'
 
@@ -34,6 +34,8 @@ export async function resolveParent(tier: Tier, ref: { kind: ParentRef['kind']; 
 export type CreateFranchiseInput = Pick<FranchiseDoc, 'name' | 'tier' | 'state' | 'city'> & {
   atms?: number; entity?: EntityType; parent: { kind: ParentRef['kind']; id?: string }; agreementNo?: string; agreementDate?: string; agreementValidTill?: string;
   reportingManager?: string; assignedTeam?: string; contactEmail?: string; contactMobile?: string
+  /** Approval copy of the application form (onboarding provisionNetwork); callers validate these. */
+  dossier?: FranchiseDoc['dossier']; bank?: FranchiseDoc['bank']; pan?: string; gstin?: string; registeredAddress?: string; pin?: string
 }
 
 /** Sumit 8d8afe2 "146 Dexter ERP User ID" — system provisioned, DXT-<state code>-<SMF|MF|FR><4-digit no.>. */
@@ -76,7 +78,7 @@ export async function createFranchise(input: CreateFranchiseInput) {
     const actor = currentActor()
     const [f] = await Franchise.create(
       [{
-        ...input, dossier: { ...((input as { dossier?: object }).dossier ?? {}), dexterErpUserId }, frId, code, partnerCode: `PC-${sc}-NEW`, parent, atms: input.atms ?? 0, kyc: 'Pending', status: 'Pending Approval', owner: actor.name, entity: input.entity ?? 'Individual', nocPending: false,
+        ...input, dossier: { ...(input.dossier ?? {}), dexterErpUserId }, frId, code, partnerCode: `PC-${sc}-NEW`, parent, atms: input.atms ?? 0, kyc: 'Pending', status: 'Pending Approval', owner: actor.name, entity: input.entity ?? 'Individual', nocPending: false,
         mappingHistory: [{ id: `MAP-${frId}-0`, to: parent, at: new Date(), by: actor.name, reason: 'Created' }], entityHistory: [], statusHistory: [], createdBy: actor.userId,
       }],
       sess(),
@@ -89,15 +91,23 @@ export async function createFranchise(input: CreateFranchiseInput) {
 const EDITABLE = ['name', 'city', 'state', 'atms', 'entity', 'agreementNo', 'agreementDate', 'agreementValidTill', 'nocPending', 'reportingManager', 'assignedTeam', 'contactEmail', 'contactMobile', 'kyc'] as const
 export type UpdateFranchiseInput = Partial<Pick<FranchiseDoc, (typeof EDITABLE)[number]>> & ProfilePatch & { dossier?: FranchiseDoc['dossier'] }
 
-/** Merge a dossier patch ('' clears a field). Returns the changed keys. */
+/** Merge a dossier patch ('' clears a text field, null a structured one). Returns the changed keys. */
 function applyDossier(f: any, p?: FranchiseDoc['dossier']): string[] {
   if (!p) return []
-  const cur: Record<string, string | undefined> = { ...(f.dossier?.toObject?.() ?? f.dossier ?? {}) }
+  const cur: Record<string, unknown> = { ...(f.dossier?.toObject?.() ?? f.dossier ?? {}) }
   const changed: string[] = []
   for (const k of DOSSIER_KEYS) {
     if (p[k] === undefined || k === 'dexterErpUserId') continue // 146 is system provisioned
     const v = p[k] || undefined
     if ((cur[k] ?? undefined) !== v) {
+      cur[k] = v
+      changed.push(k)
+    }
+  }
+  for (const k of DOSSIER_STRUCT_KEYS) {
+    if (p[k] === undefined) continue
+    const v = p[k] ?? undefined
+    if (JSON.stringify(cur[k] ?? null) !== JSON.stringify(v ?? null)) {
       cur[k] = v
       changed.push(k)
     }

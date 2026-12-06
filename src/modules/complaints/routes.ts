@@ -11,8 +11,9 @@ import { audit } from '../audit/service.js'
 import { complaintGuard, type ComplaintAccess } from './access.js'
 import { Site } from '../sites/model.js'
 import { assertVisible, frScope, hist, isFranchisee, resolveSite, sendCsv } from '../opsintel/shared.js'
-import { CATEGORIES, COMPONENTS, Complaint, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, FlmLog, IMPACTS, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
+import { COMPONENTS, Complaint, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, FlmLog, IMPACTS, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
 import { complaintSlaHours, complaintSlaHoursFor } from './sla.js'
+import { assertComplaintType, categoriesOf, ENGINEER_TYPES, listComplaintTypes } from './typeMaster.js'
 import { COMPLAINT_SLA_CATEGORY } from '../setupcfg/model.js'
 import { complaintExtrasRouter } from './extras.js'
 import { addUpdate, assignComplaint, closeComplaint, createComplaint, createMaintenance, loadComplaint, logFlm, setTicketNo, reopenComplaint, resolveComplaint, returnComplaint } from './service.js'
@@ -40,7 +41,13 @@ const slaState = (c: { status: string; slaDueAt: Date; slaMet?: boolean; slaBrea
 
 complaintsRouter.get('/meta', VIEW, async (_req, res) => {
   // slaHours: Setup › SLA rules (Complaint Resolution) over the built-in defaults; defaultSlaHours = the built-in values.
-  res.json({ priorities: PRIORITIES, slaHours: await complaintSlaHours(), defaultSlaHours: SLA_HOURS, slaRuleCategory: COMPLAINT_SLA_CATEGORY, departments: DEPARTMENTS, escalationMatrix: ESCALATION_MATRIX, escalation: 'Central hierarchy (Setup › Hierarchy & escalation, module Complaint)', verifyStep: true, categories: CATEGORIES, components: COMPONENTS, reportingAuthorities: REPORTING_AUTHORITIES, subStatuses: SUB_STATUSES, outcomes: OUTCOMES, impacts: IMPACTS, updateKinds: UPDATE_KINDS })
+  // categories: Setup › Complaint Type Master, ACTIVE rows (Record<category, type[]>); types: the active rows with
+  // flmRequired / department / engineerType; legacyCategories: inactive values old complaints may still carry.
+  const types = await listComplaintTypes()
+  const active = types.filter((t) => t.active)
+  const legacyCategories: Record<string, string[]> = {}
+  for (const t of types) if (!t.active) (legacyCategories[t.category] ??= []).push(t.type)
+  res.json({ categories: categoriesOf(active), types: active.map(({ typeId, category, type, flmRequired, department, engineerType }) => ({ typeId, category, type, flmRequired, department, engineerType })), legacyCategories, engineerTypes: ENGINEER_TYPES, priorities: PRIORITIES, slaHours: await complaintSlaHours(), defaultSlaHours: SLA_HOURS, slaRuleCategory: COMPLAINT_SLA_CATEGORY, departments: DEPARTMENTS, escalationMatrix: ESCALATION_MATRIX, escalation: 'Central hierarchy (Setup › Hierarchy & escalation, module Complaint)', verifyStep: true, components: COMPONENTS, reportingAuthorities: REPORTING_AUTHORITIES, subStatuses: SUB_STATUSES, outcomes: OUTCOMES, impacts: IMPACTS, updateKinds: UPDATE_KINDS })
 })
 
 const listQuery = paginationQuery.extend({
@@ -180,10 +187,15 @@ complaintsRouter.patch('/:id', guard('work'), validate({ body: z.object({ priori
     const category = patch.category ?? c.category
     const subcategory = patch.subcategory ?? c.subcategory
     if (patch.category || patch.subcategory) {
-      if (!CATEGORIES[category]) throw badRequest(`Unknown category ${category}`, { categories: Object.keys(CATEGORIES) }, 'INVALID_CATEGORY')
-      if (!CATEGORIES[category]!.includes(subcategory)) throw badRequest(`Unknown sub-category ${subcategory} for ${category}`, { subcategories: CATEGORIES[category] }, 'INVALID_SUBCATEGORY')
+      // Complaint Type Master: a new value must be an active row; the complaint's current (possibly legacy) value stays valid
+      const row = await assertComplaintType(category, subcategory, { category: c.category, subcategory: c.subcategory })
+      if (row && (row.category !== c.category || row.type !== c.subcategory)) {
+        if (patch.category) patch.category = row.category
+        if (patch.subcategory) patch.subcategory = row.type
+      }
       // a new category routes to its department unless one is given explicitly
-      if (patch.category && patch.category !== c.category && !patch.department && DEPARTMENT_FOR[category]) patch.department = DEPARTMENT_FOR[category]
+      const dept = row?.department ?? DEPARTMENT_FOR[category]
+      if (patch.category && patch.category !== c.category && !patch.department && dept) patch.department = dept
     }
     const keys = (Object.keys(patch) as (keyof typeof patch)[]).filter((k) => patch[k] !== undefined && patch[k] !== (c as any)[k])
     if (!keys.length) throw badRequest('Nothing changed', undefined, 'NO_CHANGE')

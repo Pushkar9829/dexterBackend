@@ -13,10 +13,11 @@ import { Franchise } from '../franchises/model.js'
 import { Employee } from '../employees/model.js'
 import { assertOwnSite, assertVisible, franchiseName, hist, isFranchisee, resolveSite } from '../opsintel/shared.js'
 import {
-  CATEGORIES, channelFor, Complaint, DEFAULT_COMPONENT, DEPARTMENT_FOR, FlmLog, MaintenanceTask, RESPONSE_MIN,
+  channelFor, Complaint, DEFAULT_COMPONENT, DEPARTMENT_FOR, FlmLog, MaintenanceTask, RESPONSE_MIN,
   type ComplaintDoc, type Department, type Priority,
 } from './model.js'
 import { complaintSlaHoursFor } from './sla.js'
+import { assertComplaintType } from './typeMaster.js'
 import { escalationTarget } from './escalation.js'
 
 export type ComplaintInput = {
@@ -37,8 +38,9 @@ export async function createComplaint(input: ComplaintInput, req: Request) {
   return withTransaction(async () => {
     const site = await resolveSite(input.atmOrSite)
     assertOwnSite(req, site)
-    if (!CATEGORIES[input.category]) throw badRequest(`Unknown category ${input.category}`, { categories: Object.keys(CATEGORIES) }, 'INVALID_CATEGORY')
-    if (!CATEGORIES[input.category]!.includes(input.subcategory)) throw badRequest(`Unknown sub-category ${input.subcategory} for ${input.category}`, { subcategories: CATEGORIES[input.category] }, 'INVALID_SUBCATEGORY')
+    // Setup › Complaint Type Master: a new complaint must use an ACTIVE category / type row (canonical spelling stored)
+    const type = (await assertComplaintType(input.category, input.subcategory))!
+    input = { ...input, category: type.category, subcategory: type.type }
     const a = currentActor()
     const fr = isFranchisee(req)
     const receivedAt = input.receivedAt && !fr ? input.receivedAt : new Date()
@@ -52,7 +54,7 @@ export async function createComplaint(input: ComplaintInput, req: Request) {
         atmId: site.atmId, siteId: site.siteId, frId: site.frId, franchiseName: await franchiseName(site.frId), state: site.state, component: input.component ?? DEFAULT_COMPONENT[input.subcategory] ?? '',
         category: input.category, subcategory: input.subcategory, priority: input.priority, slaHours, slaStartAt: receivedAt, slaDueAt: new Date(receivedAt.getTime() + slaHours * HOUR),
         responseDueAt: new Date(receivedAt.getTime() + RESPONSE_MIN[input.priority] * MIN), title: input.title.trim(), details: input.details.trim(), attachments: input.attachments ?? [],
-        department: input.department ?? DEPARTMENT_FOR[input.category] ?? 'HD Team', docket: `DKT-${complaintId.slice(4)}`, status: 'Open', subStatus: 'New', impact: input.impact ?? 'None',
+        department: input.department ?? type.department ?? DEPARTMENT_FOR[input.category] ?? 'HD Team', docket: `DKT-${complaintId.slice(4)}`, status: 'Open', subStatus: 'New', impact: input.impact ?? 'None',
         ...(input.flm ? { flm: input.flm } : {}), evidenceGeo: (input.evidenceGeo ?? []).map((g) => ({ ...g, at: g.at ?? new Date() })),
         updates: [], proposedFix: '', frSignOff: false, hdValidation: false, slaBreached: false, escalationLevel: 1, escalations: [], reopens: [], history: [hist(`Complaint logged via ${channelFor(authority)}`)],
       }],

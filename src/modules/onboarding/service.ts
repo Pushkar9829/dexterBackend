@@ -2,6 +2,7 @@ import { nextSeq } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
+import { logger } from '../../lib/logger.js'
 import { kycProvider } from '../../providers/kyc.js'
 import { audit } from '../audit/service.js'
 import { Employee } from '../employees/model.js'
@@ -9,6 +10,8 @@ import { createEmployee } from '../employees/service.js'
 import type { HydratedDocument } from 'mongoose'
 import { Franchise, type ParentRef, type Tier } from '../franchises/model.js'
 import { ALLOWED_PARENT, createFranchise } from '../franchises/service.js'
+import { dossierFromForm } from '../franchises/dossier.js'
+import { ACCOUNT_RX, GSTIN_RX, IFSC_RX as FR_IFSC_RX, PAN_RX, PIN_RX as FR_PIN_RX } from '../franchises/profile.js'
 import { Site } from '../sites/model.js'
 import { createSite } from '../sites/service.js'
 import { bizId } from '../projects/common.js'
@@ -54,10 +57,21 @@ const EMAIL_RX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 const PIN_RX = /^\d{6}$/
 const IFSC_RX = /^[A-Z]{4}0[A-Z0-9]{6}$/
 
+/** Unit form step 1 required fields (Sumit 8d8afe2 pages/onboarding/wizard/validate.ts STEP1_REQUIRED). */
+const UNIT_STEP1_REQUIRED: [string, string][] = [
+  ['siteName', 'Proposed Site Location Name'], ['state', 'State'], ['city', 'City'], ['circle', 'Circle / Zone'], ['district', 'District'], ['pinCode', 'Pin Code'],
+  ['landmark', 'Landmark'], ['rbiCategory', 'RBI Category'], ['siteAddress', 'Site Complete Address'], ['latitude', 'Site Latitude'], ['longitude', 'Site Longitude'],
+  ['siteType', 'Site Type'], ['tisType', 'TIS Type'], ['projectType', 'Project Type'], ['businessType', 'Business Type'], ['plan', 'Strategy / Plan / Model Name'],
+]
+const hasFile = (v: unknown) => !!v && typeof v === 'object' && !!txt((v as { name?: unknown }).name)
+const num = (v: unknown) => Number(txt(v))
+
 /**
- * Fields an application must have before it can be submitted, by category. Unit (Franchise): site name, state, city,
- * franchise name, contact number, email. Master / Super Master: the master form's mandatory fields (frontend
- * wizard validateMasterSection, sections A, B, C, D, E, G, I — F has no mandatory field). Returns field → message.
+ * Fields an application must have before it can be submitted, by category. Unit (Franchise): franchise name, contact
+ * number, email (as before) plus Sumit's wizard rules (validateStep 1–4 — the v2 wizard runs the same checks before
+ * submit): step 1 required fields + applicant photograph, and the format checks of steps 1–4 on filled fields.
+ * Master / Super Master: the master form's mandatory fields (frontend wizard validateMasterSection, sections A, B, C,
+ * D, E, G, I — F has no mandatory field). Returns field → message.
  */
 export function submitErrors(type: ApplicationDoc['type'] | undefined, form: Record<string, unknown>): Record<string, string> {
   const e: Record<string, string> = {}
@@ -65,7 +79,32 @@ export function submitErrors(type: ApplicationDoc['type'] | undefined, form: Rec
     if (!txt(form[k])) e[k] = `${label} is required`
   }
   if (!isMasterType(type)) {
-    for (const [k, label] of [['siteName', 'Site name'], ['state', 'State'], ['city', 'City'], ['franchiseName', 'Franchise name'], ['contactNumber', 'Contact number'], ['email', 'Email']] as const) need(k, label)
+    for (const [k, label] of [...UNIT_STEP1_REQUIRED, ['franchiseName', 'Franchise name'], ['contactNumber', 'Contact number'], ['email', 'Email']] as const) need(k, label)
+    if (!hasFile(form.applicantPhoto)) e.applicantPhoto = 'Upload the applicant photograph'
+    const phone = (k: string) => {
+      if (txt(form[k]) && !MOBILE_10.test(txt(form[k]).replace(/\D/g, ''))) e[k] = 'Enter a valid 10-digit number'
+    }
+    // 1 · site
+    if (txt(form.pinCode) && !PIN_RX.test(txt(form.pinCode))) e.pinCode = 'Enter a 6-digit pin code'
+    const lat = num(form.latitude)
+    if (txt(form.latitude) && (Number.isNaN(lat) || lat < -90 || lat > 90)) e.latitude = 'Latitude must be between -90 and 90'
+    const lng = num(form.longitude)
+    if (txt(form.longitude) && (Number.isNaN(lng) || lng < -180 || lng > 180)) e.longitude = 'Longitude must be between -180 and 180'
+    // 2 · franchise & bank
+    phone('contactNumber')
+    phone('alternateNumber')
+    if (txt(form.email) && !EMAIL_RX.test(txt(form.email))) e.email = 'Enter a valid email'
+    if (txt(form.corrPin) && !PIN_RX.test(txt(form.corrPin))) e.corrPin = 'Enter a 6-digit pin code'
+    if (txt(form.ifsc) && !IFSC_RX.test(txt(form.ifsc).toUpperCase())) e.ifsc = 'IFSC looks like HDFC0001234'
+    if (txt(form.accountNumber) && !isMaskedValue(form.accountNumber) && !/^\d{9,18}$/.test(txt(form.accountNumber))) e.accountNumber = 'Account number is 9–18 digits'
+    // 3 · shop
+    phone('shopOwnerNumber')
+    for (const k of ['totalArea', 'offeredArea', 'carpetArea', 'powerHours']) if (txt(form[k]) && Number.isNaN(num(form[k]))) e[k] = 'Enter a number'
+    if (txt(form.powerHours) && !e.powerHours && (num(form.powerHours) < 0 || num(form.powerHours) > 24)) e.powerHours = 'Between 0 and 24'
+    if (txt(form.offeredArea) && txt(form.totalArea) && num(form.offeredArea) > num(form.totalArea)) e.offeredArea = 'Cannot exceed total shop area'
+    // 4 · CRA
+    phone('branchManagerNumber')
+    if (txt(form.branchDistance) && Number.isNaN(num(form.branchDistance))) e.branchDistance = 'Enter distance in KM'
     return e
   }
   // A · Franchise & territory
@@ -210,7 +249,8 @@ export async function setApplicationStatus(appId: string, to: AppStatus, note?: 
 // ══════════════════════════ Approval → network ══════════════════════════
 
 const TIER_OF_TYPE: Record<ApplicationDoc['type'], Tier> = { Franchise: 'Franchise', 'Master Franchise': 'Master', 'Super Master Franchise': 'Super Master' }
-const SITE_TYPES = ['FFM', 'SF', 'CRA', 'BM'] as const
+/** Site funding models (sites.siteType). NOT the form's "8. Site Type" (Full Shop / Shop in Shop), which is a shop format. */
+const FUNDING_MODELS = ['FFM', 'SF', 'CRA', 'BM'] as const
 const s = (v: unknown) => (typeof v === 'string' ? v.trim() : v === undefined || v === null ? '' : String(v).trim())
 
 /** Parent for the new franchise: the form's master franchise id when it is a usable MF / SMF of a fitting tier, else Company. */
@@ -237,12 +277,16 @@ export async function provisionNetwork(app: HydratedDocument<ApplicationDoc>) {
   const state = s(form.state) || s(app.state)
   const city = s(form.city) || s(app.city)
   if (!state || !city) throw badRequest('The application has no state / city — complete the form before approval', undefined, 'INCOMPLETE_APPLICATION')
+  const skipped: { reason: string }[] = []
+  const profileNotes: { reason: string }[] = []
   const fr = await createFranchise({
     name: s(form.franchiseName) || app.applicantName, tier, state, city, parent: await parentFromForm(tier, form),
-    contactEmail: s(form.email) || app.applicantEmail || undefined, contactMobile: [s(form.contactNumber), s(form.businessMobile)].find((m) => /^[6-9]\d{9}$/.test(m)) || undefined,
+    contactEmail: [s(form.email), s(form.businessEmail), s(app.applicantEmail)].find((m) => EMAIL_RX.test(m)) || undefined,
+    contactMobile: [s(form.contactNumber), s(form.businessMobile)].map((m) => m.replace(/\D/g, '')).find((m) => MOBILE_10.test(m)) || undefined,
+    ...profileFromForm(form, profileNotes),
+    dossier: dossierFromForm(form, isMasterType(app.type)),
   })
   const siteIds: string[] = []
-  const skipped: { reason: string }[] = []
   const siteId = s(form.siteNumber) || s(form.siteId)
   const atmId = (s(form.existingAtmId) || s(form.atmId)).toUpperCase()
   if (tier === 'Franchise' && (siteId || atmId)) {
@@ -254,20 +298,91 @@ export async function provisionNetwork(app: HydratedDocument<ApplicationDoc>) {
       : null
     if (reason) skipped.push({ reason })
     else {
-      const siteType = (SITE_TYPES as readonly string[]).includes(s(form.siteType)) ? (s(form.siteType) as (typeof SITE_TYPES)[number]) : 'FFM'
+      // Funding model: the form's "8. Site Type" (Full Shop / Shop in Shop) is the shop format, not the funding model,
+      // so it is never mapped here. The unit wizard has no funding-model field; an application that carries one
+      // (fundingModel) uses it, otherwise the site starts as FFM (the existing default) and is changed later through
+      // the funding change request (sites/fundingChange.ts).
+      const fm = s(form.fundingModel).toUpperCase()
+      const siteType = (FUNDING_MODELS as readonly string[]).includes(fm) ? (fm as (typeof FUNDING_MODELS)[number]) : 'FFM'
       const site = await createSite({
         siteId, atmId, frId: fr.frId, projectType: s(form.projectType) || 'WLA', plan: s(form.plan) || 'Standard', siteType, machineType: s(form.machineType) || 'ATM',
-        location: s(form.siteName) || `${fr.name} - ${city}`, address: s(form.siteAddress) || s(form.corrAddress) || city, state, district: s(form.district) || city, pin,
+        location: s(form.siteName) || `${fr.name} - ${city}`, address: s(form.siteAddress) || s(form.corrAddress) || city, state, district: s(form.district) || city, city, pin,
       })
       siteIds.push(site.siteId)
     }
   }
+  skipped.push(...profileNotes) // site reasons first
   const actor = currentActor()
-  app.network = { frId: fr.frId, siteIds, skipped, at: new Date(), by: actor.userId }
+  app.network = { frId: fr.frId, siteIds, skipped, at: new Date(), by: actor.userId, dossierCopied: true }
   app.markModified('network')
   await app.save(sess())
   await audit({ entity: 'OnboardingApplication', ref: app.appId, action: 'Network records created from approved application', detail: `${fr.frId}${siteIds.length ? ` · sites ${siteIds.join(', ')}` : ''}${skipped.length ? ` · skipped: ${skipped.map((x) => x.reason).join('; ')}` : ''}`, after: app.network })
   return app.network
+}
+
+/**
+ * Franchise profile fields from the application form (bank via the profile's bank {name, ifsc, accountNo}; PAN / GSTIN /
+ * registered address / PIN from the master form). Only valid values are copied; invalid bank values are noted in
+ * `skipped` (never block the approval). Unit form: 20 bankName, 22 accountNumber, 23 ifsc (21 branch name is a dossier
+ * field); master form: bankName, bankAccountNumber, ifscCode.
+ */
+function profileFromForm(form: Record<string, unknown>, skipped: { reason: string }[]) {
+  const out: { bank?: { name?: string; ifsc?: string; accountNo?: string }; pan?: string; gstin?: string; registeredAddress?: string; pin?: string } = {}
+  const bank: { name?: string; ifsc?: string; accountNo?: string } = {}
+  const name = s(form.bankName).slice(0, 100)
+  if (name) bank.name = name
+  const ifsc = (s(form.ifsc) || s(form.ifscCode)).toUpperCase()
+  if (ifsc) {
+    if (FR_IFSC_RX.test(ifsc)) bank.ifsc = ifsc
+    else skipped.push({ reason: `Bank IFSC "${ifsc}" invalid — not copied to the franchise` })
+  }
+  const acct = s(form.accountNumber) || s(form.bankAccountNumber)
+  if (acct && !isMaskedValue(acct)) {
+    if (ACCOUNT_RX.test(acct)) bank.accountNo = acct
+    else skipped.push({ reason: 'Bank account number invalid — not copied to the franchise' })
+  }
+  if (Object.keys(bank).length) out.bank = bank
+  const pan = s(form.pan).toUpperCase()
+  if (PAN_RX.test(pan)) out.pan = pan
+  const gstin = s(form.gstin).toUpperCase()
+  if (GSTIN_RX.test(gstin) && (!out.pan || gstin.slice(2, 12) === out.pan)) out.gstin = gstin
+  const reg = s(form.registeredPermanentAddress).slice(0, 300)
+  if (reg) {
+    out.registeredAddress = reg
+    if (FR_PIN_RX.test(s(form.pinCode))) out.pin = s(form.pinCode)
+  }
+  return out
+}
+
+/**
+ * One-off backfill (API startup; idempotent): franchises approved before the dossier copy existed get the empty dossier
+ * keys filled from their approved application form. Never overwrites a value; each application is processed once
+ * (network.dossierCopied), so a field cleared later on the franchise is not filled again. Returns franchises updated.
+ */
+export async function backfillDossiersFromApplications(): Promise<number> {
+  let n = 0
+  try {
+    const apps = await OnboardingApplication.find({ status: 'Approved', 'network.frId': { $exists: true }, 'network.dossierCopied': { $ne: true } }, { appId: 1, type: 1, form: 1, network: 1 }).lean()
+    for (const a of apps) {
+      const frId = a.network!.frId
+      const f = await Franchise.findOne({ frId }, { dossier: 1 }).lean()
+      if (f) {
+        const cur = (f.dossier ?? {}) as Record<string, unknown>
+        const set: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(dossierFromForm((a.form ?? {}) as Record<string, unknown>, isMasterType(a.type)))) if (cur[k] === undefined || cur[k] === null || cur[k] === '') set[`dossier.${k}`] = v
+        if (Object.keys(set).length) {
+          await Franchise.updateOne({ frId }, { $set: set })
+          await audit({ entity: 'Franchise', ref: frId, action: 'Dossier filled from approved application', detail: `${a.appId}: ${Object.keys(set).map((k) => k.slice(8)).join(', ')}` })
+          n++
+        }
+      }
+      await OnboardingApplication.updateOne({ appId: a.appId }, { $set: { 'network.dossierCopied': true } })
+    }
+    if (n) logger.info({ count: n }, 'onboarding: franchise dossiers filled from approved applications')
+  } catch (err) {
+    logger.error({ err }, 'onboarding: dossier backfill failed')
+  }
+  return n
 }
 
 /** Re-run provisioning for an approved application whose network records are missing (idempotent). */

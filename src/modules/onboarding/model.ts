@@ -22,7 +22,7 @@ export type ApplicationDoc = {
   kycCaseId?: string
   decision?: { by: string; byUserId: string; at: Date; reason?: string }
   /** Network records created when the application was approved (idempotent: never created twice). */
-  network?: { frId: string; siteIds: string[]; skipped: { reason: string }[]; at: Date; by: string }
+  network?: { frId: string; siteIds: string[]; skipped: { reason: string }[]; at: Date; by: string; /** form copied into the franchise dossier (approval / startup backfill) */ dossierCopied?: boolean }
   history: AppHistory[]
   createdBy: string
   submittedAt?: Date

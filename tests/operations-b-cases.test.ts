@@ -132,10 +132,10 @@ describe('chargeback disputes', () => {
 
 describe('complaints', () => {
   it('franchise raises → assign → engineer updates & resolves → HD closes → franchise reopens', async () => {
-    const c = await api().post(`${P}/complaints`).set(auth(T.fr)).send({ atmOrSite: frSite.atmId, category: 'Network', subcategory: 'Router fault', priority: 'High', title: 'ATM offline since morning' })
+    const c = await api().post(`${P}/complaints`).set(auth(T.fr)).send({ atmOrSite: frSite.atmId, category: 'Network', subcategory: 'Router Issue', priority: 'High', title: 'ATM offline since morning' })
     expect(c.status).toBe(201)
     expect(c.body).toMatchObject({ raisedVia: 'Franchise', department: 'Network Operations', slaHours: 48, component: 'Router · Airtel 4G router', status: 'Open' })
-    expect((await api().post(`${P}/complaints`).set(auth(T.fr)).send({ atmOrSite: otherSite.atmId, category: 'Network', subcategory: 'Router fault', priority: 'High', title: 'xx yy' })).status).toBe(403)
+    expect((await api().post(`${P}/complaints`).set(auth(T.fr)).send({ atmOrSite: otherSite.atmId, category: 'Network', subcategory: 'Router Issue', priority: 'High', title: 'xx yy' })).status).toBe(403)
     expect((await api().post(`${P}/complaints`).set(auth(T.fr)).send({ atmOrSite: frSite.atmId, category: 'Network', subcategory: 'Paper jam', priority: 'High', title: 'xx yy' })).body.error.code).toBe('INVALID_SUBCATEGORY')
     const id = c.body.complaintId
     expect((await api().post(`${P}/complaints/${id}/assign`).set(auth(T.fr)).send({ employeeId: 'EMP-014' })).status).toBe(403)
@@ -161,7 +161,7 @@ describe('complaints', () => {
   })
 
   it('SLA breach escalation (L2 then L3) and maintenance task', async () => {
-    const c = await api().post(`${P}/complaints`).set(auth(T.ops)).send({ atmOrSite: otherSite.atmId, category: 'Cash dispenser', subcategory: 'Dispenser jam', priority: 'Critical', title: 'Dispenser jammed', receivedAt: new Date(Date.now() - 30 * 3600_000).toISOString() })
+    const c = await api().post(`${P}/complaints`).set(auth(T.ops)).send({ atmOrSite: otherSite.atmId, category: 'ATM', subcategory: 'ATM Dispenser Issue', priority: 'Critical', title: 'Dispenser jammed', receivedAt: new Date(Date.now() - 30 * 3600_000).toISOString() })
     expect(c.status).toBe(201)
     const id = c.body.complaintId
     await runComplaintSla()

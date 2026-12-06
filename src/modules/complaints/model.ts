@@ -18,6 +18,7 @@ export const ESCALATION_MATRIX: Record<Department, [string, string, string]> = {
 export const REPORTING_AUTHORITIES = ['Franchise representative (FR)', 'Field Officer', 'Site engineer', 'Bank / sponsor', 'Customer', 'Internal monitoring (NOC)']
 export const channelFor = (authority: string) =>
   authority.startsWith('Franchise') || authority === 'Field Officer' ? 'FR / Field Officer Mobile App' : authority === 'Site engineer' ? 'Engineer app' : authority.startsWith('Bank') ? 'Email' : authority === 'Customer' ? 'Call centre' : 'Remote monitoring'
+/** Pre-master categories (before the client Complaint Type Master): kept as INACTIVE legacy rows in complaint_types (typeMaster.ts) and used by the demo seed. */
 export const CATEGORIES: Record<string, string[]> = {
   'Power & UPS': ['Battery failure', 'UPS alarm', 'Mains power outage'],
   Network: ['Network offline', 'Network unstable', 'Router fault'],
@@ -32,6 +33,9 @@ export const DEFAULT_COMPONENT: Record<string, string> = {
   'Battery failure': COMPONENTS[0]!, 'UPS alarm': COMPONENTS[1]!, 'Mains power outage': COMPONENTS[1]!, 'Network offline': COMPONENTS[2]!, 'Network unstable': COMPONENTS[2]!, 'Router fault': COMPONENTS[2]!,
   'Dispenser jam': COMPONENTS[3]!, 'Cash sensor error': COMPONENTS[4]!, 'Note reject': COMPONENTS[3]!, 'Card reader fault': COMPONENTS[5]!, 'Card capture': COMPONENTS[5]!, 'Printer fault': COMPONENTS[6]!,
   'Paper jam': COMPONENTS[6]!, 'Cooling fan alarm': COMPONENTS[7]!, 'AC failure': COMPONENTS[8]!, 'Application hang': COMPONENTS[9]!, 'EJ upload failure': COMPONENTS[9]!,
+  // Complaint Type Master (client sheet) types that match a component
+  'Battery Backup Issue': COMPONENTS[0]!, 'UPS Issue': COMPONENTS[1]!, 'Router Issue': COMPONENTS[2]!, 'Network Issue': COMPONENTS[2]!, 'Network Flapping Issue': COMPONENTS[2]!,
+  'ATM Dispenser Issue': COMPONENTS[3]!, 'Card Reader Issue': COMPONENTS[5]!, 'Printer Issue': COMPONENTS[6]!, 'RP Roll Issue': COMPONENTS[6]!, 'ATM Software Issue': COMPONENTS[9]!,
 }
 export const DEPARTMENT_FOR: Record<string, Department> = { 'Power & UPS': 'HD Team', Network: 'Network Operations', 'Cash dispenser': 'Field Service', 'Card reader': 'Field Service', 'Receipt printer': 'HD Team', 'Cooling & environment': 'Field Service', 'Software & EJ': 'HD Team' }
 export const SUB_STATUSES = ['New', 'Assigned', 'In progress', 'Pending', 'Awaiting spare', 'Awaiting vendor', 'Awaiting repair', 'Resolved'] as const

@@ -1,6 +1,7 @@
 // /setup-config — Setup screens' stored configuration. Mounted behind blockFranchisee: every staff user may read;
 // changes are Super Admin / Admin only (requireSecurityAdmin, the same guard as PATCH /workflow/config). Every change
 // is audited by the service. Defaults (the current app's sample values) are inserted on the first read.
+// Complaint Type Master → /setup-config/complaint-types (model + service in complaints/typeMaster.ts).
 // Address master → /courier/addresses and installation checklists → /installations/checklists (existing endpoints).
 import { Router, type Response } from 'express'
 import type { FilterQuery, Model } from 'mongoose'
@@ -16,6 +17,8 @@ import {
   SLA_CATEGORIES, SLA_SEVERITIES, SlaRule,
 } from './model.js'
 import * as svc from './service.js'
+import { DEPARTMENTS } from '../complaints/model.js'
+import { ComplaintType, createComplaintType, ENGINEER_TYPES, updateComplaintType } from '../complaints/typeMaster.js'
 
 export const setupConfigRouter = Router()
 const WRITE = requireSecurityAdmin
@@ -201,4 +204,48 @@ setupConfigRouter.get('/notification-schedules/export.csv', async (_req, res) =>
 })
 setupConfigRouter.patch('/notification-schedules/:key', WRITE, validate({ body: scheduleBody }), async (req, res) => {
   res.json(await svc.updateSchedule(p(req.params.key), req.valid.body))
+})
+
+// ── Complaint Type Master (client Complaint_Type_Master.xlsx) ───────────
+// Rows are activated / deactivated, never deleted: complaints keep the category / type text they were raised with.
+const ctBody = z
+  .object({
+    category: req('Category', 60),
+    type: req('Complaint type', 100),
+    flmRequired: z.boolean(),
+    active: z.boolean().default(true),
+    sortOrder: z.number().int().min(0).max(1_000_000).optional(),
+    department: z.enum(DEPARTMENTS).optional(),
+    engineerType: z.enum(ENGINEER_TYPES).optional(),
+  })
+  .strict()
+const ctPatch = ctBody.partial().extend({ typeId: z.string().optional() }).strict()
+const ctQ = listQ.extend({ limit: z.coerce.number().int().min(1).max(200).default(200), category: z.string().max(60).optional(), active: z.enum(['true', 'false']).optional(), legacy: z.enum(['true', 'false']).optional() })
+const ctFilter = (q: z.infer<typeof ctQ>) => ({
+  ...pickFilters(q, ['category']),
+  ...(q.active ? { active: q.active === 'true' } : {}),
+  ...(q.legacy === 'true' ? { legacy: true } : q.legacy === 'false' ? { legacy: { $ne: true } } : {}),
+  ...textFilter(q.q, ['typeId', 'category', 'type', 'department']),
+})
+setupConfigRouter.get('/complaint-types', validate({ query: ctQ }), async (req, res) => {
+  const q = req.valid.query
+  const page = await paginate(ComplaintType, ctFilter(q), q, { defaultSort: 'sortOrder', projection: HIDE })
+  const categories = (await ComplaintType.distinct('category')).sort((a, b) => a.localeCompare(b))
+  res.json({ ...page, categories, departments: DEPARTMENTS, engineerTypes: ENGINEER_TYPES })
+})
+setupConfigRouter.get('/complaint-types/export.csv', validate({ query: ctQ }), async (req, res) => {
+  const cols: Col[] = [{ key: 'n', label: 'S.N.' }, { key: 'typeId', label: 'ID' }, { key: 'category', label: 'Category' }, { key: 'type', label: 'Complaint Type' }, { key: 'flm', label: 'FLM Required' }, { key: 'department', label: 'Department' }, { key: 'engineerType', label: 'Engineer type' }, { key: 'status', label: 'Active' }]
+  await exportCsv(res, 'complaint-types', ComplaintType, ctFilter(req.valid.query), 'sortOrder', cols, (d) => ({ ...d, flm: d.flmRequired ? 'Yes' : 'NO', status: d.active ? 'Yes' : 'No' }))
+})
+setupConfigRouter.get('/complaint-types/:id', async (req, res) => {
+  const d = await ComplaintType.findOne({ typeId: p(req.params.id).toUpperCase() }, HIDE).lean()
+  if (!d) throw notFound('Complaint type')
+  res.json(d)
+})
+setupConfigRouter.post('/complaint-types', WRITE, validate({ body: ctBody }), async (req, res) => {
+  res.status(201).json(await createComplaintType(req.valid.body))
+})
+setupConfigRouter.patch('/complaint-types/:id', WRITE, validate({ body: ctPatch }), async (req, res) => {
+  const { typeId: _id, ...patch } = req.valid.body
+  res.json(await updateComplaintType(p(req.params.id), patch))
 })

@@ -106,7 +106,7 @@ describe('§17 matrix enforced on the server (no role bypass)', () => {
 
 describe('complaints: Resolved → CRM verify → Closed / returned', () => {
   it('CRM returns a resolution, engineer resolves again, CRM verifies; resolver and Ops cannot close', async () => {
-    const c = await api().post(`${P}/complaints`).set(auth(T.fr)).send({ atmOrSite: s.ffm, category: 'Network', subcategory: 'Router fault', priority: 'High', title: 'ATM offline after rain' })
+    const c = await api().post(`${P}/complaints`).set(auth(T.fr)).send({ atmOrSite: s.ffm, category: 'Network', subcategory: 'Router Issue', priority: 'High', title: 'ATM offline after rain' })
     expect(c.status).toBe(201)
     const id = c.body.complaintId
     await api().post(`${P}/complaints/${id}/assign`).set(auth(T.crm)).send({ employeeId: 'EMP-014' })

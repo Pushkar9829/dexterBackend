@@ -57,3 +57,21 @@ export const MASTER_FORM = {
   email: '',
   city: '',
 }
+
+/** Unit (Franchise) form step 1 fields the submit check requires (Sumit's STEP1_REQUIRED + applicant photograph). */
+export const UNIT_STEP1 = {
+  circle: 'UP East',
+  district: 'Agra',
+  pinCode: '282001',
+  landmark: 'Near Clock Tower',
+  rbiCategory: 'Tier 3',
+  siteAddress: 'Shop 4, Fatehabad Road, Agra',
+  latitude: '27.1767',
+  longitude: '78.0081',
+  siteType: 'Full Shop',
+  tisType: 'Full TIS',
+  projectType: 'WLA Franchise Model',
+  businessType: 'Proprietorship',
+  plan: 'Topaz',
+  applicantPhoto: { name: 'applicant.jpg', size: 120_000 },
+}

@@ -6,6 +6,7 @@ import { HrmsExpenseClaim } from '../src/modules/hrms/model.js'
 import { KycCase, OnboardingApplication } from '../src/modules/onboarding/model.js'
 import { Task } from '../src/modules/workflow/model.js'
 import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
+import { UNIT_STEP1 } from './onboarding.fixtures.js'
 
 useSeededDb()
 
@@ -14,7 +15,7 @@ beforeAll(async () => {
   ;[sub, ph, legal, admin, finance, ops, fr, sa] = (await Promise.all([EMAIL.subAdmin, EMAIL.projectHead, EMAIL.legal, EMAIL.admin, EMAIL.finance, EMAIL.ops, EMAIL.franchisee, EMAIL.superAdmin].map(async (e) => (await login(e)).token))) as [string, string, string, string, string, string, string, string]
 })
 
-const FORM = { siteName: 'Agra Cash Point - Agra', state: 'Uttar Pradesh', city: 'Agra', franchiseName: 'Agra Cash Point', contactNumber: '9876543210', email: 'agra.cash@example.com', shopOwnerName: 'Ravi Gupta', panNumber: 'ABCDE1234F', aadhaar: '1234 5678 9012', accountNumber: '50200012349999', corrAddress: '12 Fatehabad Road, Agra' }
+const FORM = { ...UNIT_STEP1, siteName: 'Agra Cash Point - Agra', state: 'Uttar Pradesh', city: 'Agra', franchiseName: 'Agra Cash Point', contactNumber: '9876543210', email: 'agra.cash@example.com', shopOwnerName: 'Ravi Gupta', panNumber: 'ABCDE1234F', aadhaar: '1234 5678 9012', accountNumber: '50200012349999', corrAddress: '12 Fatehabad Road, Agra' }
 
 describe('onboarding: applications → KYC → approval', () => {
   it('seed and list with status counts', async () => {

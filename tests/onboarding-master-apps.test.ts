@@ -13,8 +13,10 @@ beforeAll(async () => {
 })
 
 describe('onboarding: master / super-master applications (category-aware submit validation)', () => {
-  it('submitErrors: unit keeps site name / contact / email; master checks the master form fields', () => {
-    expect(Object.keys(submitErrors('Franchise', {})).sort()).toEqual(['city', 'contactNumber', 'email', 'franchiseName', 'siteName', 'state'])
+  it('submitErrors: unit needs the site step (Sumit STEP1_REQUIRED + photo) and franchise name / contact / email; master checks the master form fields', () => {
+    expect(Object.keys(submitErrors('Franchise', {})).sort()).toEqual(
+      ['applicantPhoto', 'businessType', 'circle', 'city', 'contactNumber', 'district', 'email', 'franchiseName', 'landmark', 'latitude', 'longitude', 'pinCode', 'plan', 'projectType', 'rbiCategory', 'siteAddress', 'siteName', 'siteType', 'state', 'tisType'],
+    )
     expect(submitErrors('Master Franchise', MASTER_FORM)).toEqual({})
     expect(submitErrors('Super Master Franchise', { ...MASTER_FORM, franchiseCategory: 'Super Master Franchise' })).toEqual({})
     const e = submitErrors('Master Franchise', {})
@@ -75,10 +77,13 @@ describe('onboarding: master / super-master applications (category-aware submit 
     expect(r.body.error.details.errors.businessEmail).toBe('Business Email is required')
   })
 
-  it('unit (franchise) applications still require siteName, contactNumber and email', async () => {
+  it('unit (franchise) applications require the site step fields, applicant photo, contact number and email', async () => {
     const r = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ type: 'Franchise', form: { franchiseName: 'Unit', state: 'Uttar Pradesh', city: 'Agra' }, submit: true })
     expect(r.status).toBe(400)
-    expect(r.body.error.details.missing.sort()).toEqual(['contactNumber', 'email', 'siteName'])
+    const missing: string[] = r.body.error.details.missing
+    for (const k of ['contactNumber', 'email', 'siteName', 'circle', 'district', 'pinCode', 'landmark', 'rbiCategory', 'siteAddress', 'latitude', 'longitude', 'siteType', 'tisType', 'projectType', 'businessType', 'plan', 'applicantPhoto']) expect(missing).toContain(k)
+    expect(missing).not.toContain('state')
+    expect(missing).not.toContain('franchiseName')
     expect(r.body.error.details.category).toBe('unit')
     // a master form sent as a unit application does not pass the unit check
     const u = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ form: MASTER_FORM, submit: true })

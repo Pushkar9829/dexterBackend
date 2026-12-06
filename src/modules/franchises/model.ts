@@ -24,9 +24,31 @@ export const DOSSIER_KEYS = [
   'lSignage', 'vsat', 'acOdu', 'shutter', 'powerAvailable', 'powerHours',
   'craCoverage', 'craAgency', 'proposedBranch', 'branchManager', 'branchManagerNumber', 'solIfsc', 'branchDistance',
   'proposedOperationalTerritory', 'applicantType', 'dexterErpUserId',
+  // WLA Franchise Application Form items Sumit's dossier also shows (sections.tsx): the site's own State / City and
+  // Circle / Zone, 19 Correspondence Address (+ Landmark / District / State / Pin), Shop Owner Name / Number,
+  // 35 meter type + meter detail(s), Office Use (SSE / SSM details, Site Number, Site Sourced By, Site Sourcing Code).
+  'siteState', 'siteCity', 'circle',
+  'corrAddress', 'corrLandmark', 'corrDistrict', 'corrState', 'corrPin',
+  'shopOwnerName', 'shopOwnerNumber', 'meterType', 'permanentMeter', 'meterDetail',
+  'sourcedBy', 'siteNumber', 'siteSourcedBy', 'sourcingCode',
 ] as const
 export type DossierKey = (typeof DOSSIER_KEYS)[number]
-export type FranchiseDossier = Partial<Record<DossierKey, string>>
+/** Master / Super Master franchises keep only the master-form fields. */
+export const MASTER_DOSSIER_KEYS = ['proposedOperationalTerritory', 'applicantType', 'dexterErpUserId'] as const satisfies readonly DossierKey[]
+/** Structured dossier fields (validated in dossier.ts): applicant photograph, 47 / 48 ATM tables, Franchise Signature,
+ * the 8-document checklist and the 15 PPT images. Files are references to /files ({ name, size, fileId }). */
+export const DOSSIER_STRUCT_KEYS = ['applicantPhoto', 'nearestAtms', 'hitachiAtms', 'signature', 'documents', 'images'] as const
+export type DossierStructKey = (typeof DOSSIER_STRUCT_KEYS)[number]
+export type DossierFileRef = { name: string; size: number; fileId?: string }
+export type DossierAtmRow = { atmId?: string; bank?: string; siteType?: '' | 'Onsite' | 'Offsite'; distance?: string; direction?: string; avgTxn?: string }
+export type FranchiseDossier = Partial<Record<DossierKey, string>> & {
+  applicantPhoto?: DossierFileRef | null
+  signature?: DossierFileRef | null
+  nearestAtms?: DossierAtmRow[] | null
+  hitachiAtms?: DossierAtmRow[] | null
+  documents?: { status?: '' | 'Yes' | 'No'; file?: DossierFileRef | null }[] | null
+  images?: (DossierFileRef | null)[] | null
+}
 
 export type MappingHistory = { id: string; from?: ParentRef; to: ParentRef; at: Date; by: string; approvedBy?: string; reason: string; transferId?: string }
 
@@ -70,7 +92,11 @@ export type FranchiseDoc = {
 
 const ParentSchema = new Schema<ParentRef>({ kind: { type: String, enum: PARENT_KINDS, required: true }, id: { type: String, required: true }, name: String }, { _id: false })
 
-const DossierSchema = new Schema<FranchiseDossier>(Object.fromEntries(DOSSIER_KEYS.map((k) => [k, String])), { _id: false })
+// Structured fields are Mixed: their shape is enforced by the zod schemas in dossier.ts (PATCH and approval copy).
+const DossierSchema = new Schema<FranchiseDossier>(
+  { ...Object.fromEntries(DOSSIER_KEYS.map((k) => [k, String])), ...Object.fromEntries(DOSSIER_STRUCT_KEYS.map((k) => [k, Schema.Types.Mixed])) },
+  { _id: false },
+)
 
 const FranchiseSchema = new Schema<FranchiseDoc>(
   {

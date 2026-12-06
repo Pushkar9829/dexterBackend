@@ -5,9 +5,13 @@
 //    later deletes is not brought back on the next start;
 //  - complaint SLA rules are skipped for a priority that already has any "Complaint Resolution" rule (an admin's own
 //    rule keeps deciding the hours).
+//  - complaint type master (client Complaint_Type_Master.xlsx + the pre-master values as inactive legacy rows): a row
+//    is inserted only when its typeId and its category / type pair are both free.
 // One in-place update: the installation checklist (install_checklists "default") gets Sumit's per-item status lists
 // for the default items whose statuses still equal the old defaults exactly (admin-edited items are left alone).
 import { logger } from '../lib/logger.js'
+import { bumpCounter } from '../db/counter.js'
+import { CLIENT_TYPE_COUNT, ComplaintType, DEFAULT_COMPLAINT_TYPES } from '../modules/complaints/typeMaster.js'
 import { DEFAULT_CHECKLISTS, InstallChecklistConfig, LEGACY_CHECKLIST_STATUSES } from '../modules/projects/model.js'
 import { DEFAULT_COMPLAINT_SLA_RULES } from '../modules/setupcfg/defaults.js'
 import { COMPLAINT_SLA_CATEGORY, SetupSeedMark, SlaRule } from '../modules/setupcfg/model.js'
@@ -49,6 +53,22 @@ export async function ensureDefaults(): Promise<EnsureResult> {
     }
     await mark(id)
   }
+
+  // Complaint type master (Setup › Complaint Type Master)
+  let typesInserted = 0
+  for (const row of DEFAULT_COMPLAINT_TYPES) {
+    const id = markId('complaintType', row.typeId)
+    if (await marked(id)) continue
+    const taken = await ComplaintType.exists({ $or: [{ typeId: row.typeId }, { category: row.category, type: row.type }] }).collation({ locale: 'en', strength: 2 })
+    if (taken) res.kept.push(`complaintType:${row.typeId}`)
+    else {
+      const r = await ComplaintType.updateOne({ typeId: row.typeId }, { $setOnInsert: { ...row, updatedBy: 'System' } }, { upsert: true })
+      ;(r.upsertedCount ? res.inserted : res.kept).push(`complaintType:${row.typeId}`)
+      typesInserted += r.upsertedCount
+    }
+    await mark(id)
+  }
+  if (typesInserted) await bumpCounter('CT', CLIENT_TYPE_COUNT) // new rows from Setup continue at CT-0054
 
   // Installation checklist statuses → Sumit's lists (only items still on the exact old default statuses)
   const ckMark = markId('installChecklist', 'sumitStatuses')

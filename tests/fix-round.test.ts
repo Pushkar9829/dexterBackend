@@ -33,7 +33,7 @@ async function upload(token: string, name: string) {
 
 describe('complaint SLA from Setup › SLA rules (Complaint Resolution)', () => {
   const raise = (priority: string) =>
-    api().post(`${P}/complaints`).set(auth(fr)).send({ atmOrSite: frAtm, category: 'Network', subcategory: 'Router fault', priority, title: `SLA rule check ${priority}` })
+    api().post(`${P}/complaints`).set(auth(fr)).send({ atmOrSite: frAtm, category: 'Network', subcategory: 'Router Issue', priority, title: `SLA rule check ${priority}` })
 
   it('keeps the built-in hours without a rule, uses the active rule per priority, and falls back when it is deactivated', async () => {
     const meta0 = await api().get(`${P}/complaints/meta`).set(auth(admin))
