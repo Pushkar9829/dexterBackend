@@ -94,3 +94,42 @@ describe('UAT 06.12 masters', () => {
     expect(all.body.districts).toHaveLength(3)
   })
 })
+
+describe('site installation in parallel with KYC (07.12)', () => {
+  it('starts only after admin approval, needs Site ID + ATM ID, creates the site now; final approval does not create it again', async () => {
+    const { Site } = await import('../src/modules/sites/model.js')
+    const c = await submit({ ...FORM, pinCode: '243001', panNumber: 'ABCDE1234F', dob: '1985-04-12', aadhaar: '123456789012', applicantName: 'Ravi Kumar' })
+    expect(c.status, JSON.stringify(c.body)).toBe(201)
+    const id = c.body.appId
+    const start = (body: Record<string, unknown>) => api().post(`${P}/onboarding/applications/${id}/start-installation`).set(auth(sub)).send(body)
+    // not before the admin approval
+    expect((await start({ siteId: 'SIT-BRL-01', atmId: 'BRL00001' })).body.error.code).toBe('INVALID_STATE')
+    await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(ph)).send({ status: 'KYC pending' }).expect(200)
+    // both IDs required
+    expect((await start({ siteId: 'SIT-BRL-01' })).status).toBe(400)
+    const ok = await start({ siteId: 'SIT-BRL-01', atmId: 'brl00001' })
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200)
+    expect(ok.body.status).toBe('KYC pending')
+    expect(ok.body.network.siteIds).toEqual(['SIT-BRL-01'])
+    expect(ok.body.network.installation).toMatchObject({ siteId: 'SIT-BRL-01', atmId: 'BRL00001' })
+    const site = await Site.findOne({ siteId: 'SIT-BRL-01' }).lean()
+    expect(site!.frId).toBe(ok.body.network.frId)
+    expect(site!.atmId).toBe('BRL00001')
+    // site master lists it
+    const list = await api().get(`${P}/sites`).set(auth(admin)).query({ q: 'SIT-BRL-01' })
+    expect(list.body.items.map((x: { siteId: string }) => x.siteId)).toContain('SIT-BRL-01')
+    // twice → refused
+    expect((await start({ siteId: 'SIT-BRL-02', atmId: 'BRL00002' })).body.error.code).toBe('ALREADY_STARTED')
+    // KYC carries on; final approval keeps the same franchise / site
+    const app = await OnboardingApplication.findOne({ appId: id }).lean()
+    const caseId = app!.kycCaseId!
+    for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement']) await api().post(`${P}/onboarding/kyc/${caseId}/documents`).set(auth(sub)).send({ type, name: `${type}.pdf` }).expect(200)
+    await api().post(`${P}/onboarding/kyc/${caseId}/verify`).set(auth(legal)).expect(200)
+    await api().patch(`${P}/onboarding/kyc/${caseId}`).set(auth(legal)).send({ checklist: { panActive: true, aadhaarConsent: true, addressLegible: true, rentValid: true } }).expect(200)
+    expect((await api().post(`${P}/onboarding/kyc/${caseId}/decision`).set(auth(legal)).send({ approve: true })).body.status).toBe('Approved')
+    const fin = await api().post(`${P}/onboarding/applications/${id}/decision`).set(auth(ph)).send({ decision: 'Approved' })
+    expect(fin.status, JSON.stringify(fin.body)).toBe(200)
+    expect(fin.body.network.frId).toBe(ok.body.network.frId)
+    expect(await Site.countDocuments({ frId: ok.body.network.frId })).toBe(1)
+  })
+})

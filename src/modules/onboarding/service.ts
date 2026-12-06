@@ -417,6 +417,37 @@ export async function backfillDossiersFromApplications(): Promise<number> {
   return n
 }
 
+/**
+ * Site installation in parallel with KYC (client, 07.12.2026): once the admin has verified & approved a unit franchise
+ * application (status KYC pending), installation can start before KYC / final approval. It creates the network
+ * records now (franchise, status Pending Approval, and the site with the given Site ID + ATM ID, both required), so the
+ * site shows in Site master and its installation steps can be worked. The final approval later finds network.frId set
+ * and creates nothing again.
+ */
+export async function startSiteInstallation(appId: string, input: { siteId: string; atmId: string }) {
+  return withTransaction(async () => {
+    const app = await loadApp(appId)
+    if (app.type !== 'Franchise') throw badRequest('Site installation is for a unit franchise application', undefined, 'NOT_UNIT_APPLICATION')
+    if (app.status !== 'KYC pending') throw conflict(app.status === 'Under review' ? 'An Admin must verify & approve the application before site installation starts' : `Site installation cannot start while the application is ${app.status}`, 'INVALID_STATE')
+    if (app.network?.siteIds?.length) throw conflict(`Site installation already started (site ${app.network.siteIds.join(', ')})`, 'ALREADY_STARTED')
+    const siteId = input.siteId.trim()
+    const atmId = input.atmId.trim().toUpperCase()
+    const taken = await Site.findOne({ $or: [{ siteId }, { atmId }] }, { siteId: 1, atmId: 1 }, sess()).lean()
+    if (taken) throw conflict(taken.siteId === siteId ? `Site ID ${siteId} already exists` : `ATM ID ${atmId} is already mapped to site ${taken.siteId}`, taken.siteId === siteId ? 'SITE_ID_TAKEN' : 'ATM_ID_TAKEN')
+    if (!/^\d{6}$/.test(s((app.form as Record<string, unknown>).pinCode))) throw badRequest('The application has no valid 6-digit PIN code — correct the form first', undefined, 'PIN_REQUIRED')
+    app.form = { ...(app.form as Record<string, unknown>), siteNumber: siteId, existingAtmId: atmId }
+    app.markModified('form')
+    const network = await provisionNetwork(app)
+    if (!network.siteIds.includes(siteId)) throw badRequest(`The site could not be created: ${network.skipped.map((x) => x.reason).join('; ') || 'unknown reason'}`, undefined, 'SITE_NOT_CREATED')
+    const actor = currentActor()
+    app.network = { ...network, installation: { siteId, atmId, at: new Date(), by: actor.name } } as typeof app.network
+    app.markModified('network')
+    await app.save(sess())
+    await audit({ entity: 'OnboardingApplication', ref: appId, action: 'Site installation started', detail: `Site ${siteId} · ATM ${atmId} · franchise ${network.frId} (KYC continues in parallel)` })
+    return app.toObject()
+  })
+}
+
 /** Re-run provisioning for an approved application whose network records are missing (idempotent). */
 export async function provisionApplication(appId: string) {
   return withTransaction(async () => {

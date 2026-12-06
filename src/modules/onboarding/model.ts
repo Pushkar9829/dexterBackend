@@ -31,7 +31,7 @@ export type ApplicationDoc = {
    */
   gst?: { status: GstStatus; fileId?: string; name?: string; gstin?: string; uploadedAt?: Date; uploadedBy?: string; uploadedByUserId?: string; verifiedAt?: Date; verifiedBy?: string; reason?: string }
   /** Network records created when the application was approved (idempotent: never created twice). */
-  network?: { frId: string; siteIds: string[]; skipped: { reason: string }[]; at: Date; by: string; /** form copied into the franchise dossier (approval / startup backfill) */ dossierCopied?: boolean }
+  network?: { frId: string; siteIds: string[]; skipped: { reason: string }[]; at: Date; by: string; /** form copied into the franchise dossier (approval / startup backfill) */ dossierCopied?: boolean; /** set when site installation started before final approval */ installation?: { siteId: string; atmId: string; at: Date; by: string } }
   history: AppHistory[]
   createdBy: string
   submittedAt?: Date
