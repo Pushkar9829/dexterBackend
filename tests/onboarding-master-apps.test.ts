@@ -15,7 +15,7 @@ beforeAll(async () => {
 describe('onboarding: master / super-master applications (category-aware submit validation)', () => {
   it('submitErrors: unit needs the site step (Sumit STEP1_REQUIRED + photo) and franchise name / contact / email; master checks the master form fields', () => {
     expect(Object.keys(submitErrors('Franchise', {})).sort()).toEqual(
-      ['applicantPhoto', 'businessType', 'circle', 'city', 'contactNumber', 'district', 'email', 'franchiseName', 'landmark', 'latitude', 'longitude', 'pinCode', 'plan', 'projectType', 'rbiCategory', 'siteAddress', 'siteName', 'siteType', 'state', 'tisType'],
+      ['applicantPhoto', 'businessType', 'circle', 'city', 'contactNumber', 'district', 'email', 'franchiseName', 'landmark', 'latitude', 'longitude', 'nearbyAtmAvailable', 'pinCode', 'plan', 'projectType', 'rbiCategory', 'siteAddress', 'siteName', 'siteType', 'state', 'tisType'],
     )
     expect(submitErrors('Master Franchise', MASTER_FORM)).toEqual({})
     expect(submitErrors('Super Master Franchise', { ...MASTER_FORM, franchiseCategory: 'Super Master Franchise' })).toEqual({})
@@ -96,7 +96,7 @@ describe('onboarding: master / super-master applications (category-aware submit 
     const c = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ type: 'Master Franchise', form, submit: true })
     expect(c.status).toBe(201)
     const id = c.body.appId
-    const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(sub)).send({ status: 'KYC pending' })
+    const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(ph)).send({ status: 'KYC pending' })
     expect(k.status).toBe(200)
     const caseId = k.body.kycCaseId
     for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement']) await api().post(`${P}/onboarding/kyc/${caseId}/documents`).set(auth(sub)).send({ type, name: `${type}.pdf` }).expect(200)

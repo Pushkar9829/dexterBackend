@@ -39,7 +39,7 @@ describe('onboarding: applications → KYC → approval', () => {
     expect(await Task.countDocuments({ refId: id, status: 'Pending' })).toBe(1)
     // invalid transition
     expect((await api().post(`${P}/onboarding/applications/${id}/decision`).set(auth(ph)).send({ decision: 'Approved' })).body.error.code).toBe('INVALID_STATE')
-    const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(sub)).send({ status: 'KYC pending' })
+    const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(ph)).send({ status: 'KYC pending' })
     expect(k.body.status).toBe('KYC pending')
     const caseId = k.body.kycCaseId
     expect((await KycCase.findOne({ caseId }).lean())!.fields.aadhaarLast4).toBe('9012')

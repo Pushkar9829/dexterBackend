@@ -82,7 +82,7 @@ describe('KYC case details edit (PATCH /onboarding/kyc/:id fields)', () => {
 
   it('application approval still requires the KYC case to be approved', async () => {
     const app = await OnboardingApplication.findOne({ status: 'Under review' }).lean()
-    const k = await api().post(`${P}/onboarding/applications/${app!.appId}/status`).set(auth(sub)).send({ status: 'KYC pending' })
+    const k = await api().post(`${P}/onboarding/applications/${app!.appId}/status`).set(auth(legal)).send({ status: 'KYC pending' })
     await api().patch(`${P}/onboarding/kyc/${k.body.kycCaseId}`).set(auth(sub)).send({ fields: { pan: 'ZZZZZ9999Z', nameOnPan: 'Edited Name' } }).expect(200)
     expect((await api().post(`${P}/onboarding/applications/${app!.appId}/decision`).set(auth(legal)).send({ decision: 'Approved' })).body.error.code).toBe('KYC_NOT_APPROVED')
   })

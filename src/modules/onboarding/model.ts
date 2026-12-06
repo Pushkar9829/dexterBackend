@@ -7,6 +7,8 @@ import { softDeletePlugin, type SoftDeleteFields } from '../../db/softDelete.js'
 export const APPLICANT_TYPES = ['Franchise', 'Master Franchise', 'Super Master Franchise'] as const
 export const APP_STATUSES = ['Draft', 'Under review', 'KYC pending', 'Approved', 'Rejected'] as const
 export type AppStatus = (typeof APP_STATUSES)[number]
+export const GST_STATUSES = ['Pending', 'Uploaded', 'Verified'] as const
+export type GstStatus = (typeof GST_STATUSES)[number]
 export type AppHistory = { at: Date; by: string; byUserId: string; from?: AppStatus; to: AppStatus; note?: string }
 export type ApplicationDoc = {
   appId: string
@@ -21,6 +23,13 @@ export type ApplicationDoc = {
   source?: string
   kycCaseId?: string
   decision?: { by: string; byUserId: string; at: Date; reason?: string }
+  /** Admin verification of the submitted data and documents (maker-checker): KYC can start only after it. */
+  adminApproval?: { by: string; byUserId: string; at: Date; note?: string }
+  /**
+   * GST certificate, which may come after registration (no hard validation): Pending (none yet) → Uploaded → Verified
+   * by an Admin (or back to Pending with a reason). Mirrors the form's GST / MSME document when one was uploaded.
+   */
+  gst?: { status: GstStatus; fileId?: string; name?: string; gstin?: string; uploadedAt?: Date; uploadedBy?: string; uploadedByUserId?: string; verifiedAt?: Date; verifiedBy?: string; reason?: string }
   /** Network records created when the application was approved (idempotent: never created twice). */
   network?: { frId: string; siteIds: string[]; skipped: { reason: string }[]; at: Date; by: string; /** form copied into the franchise dossier (approval / startup backfill) */ dossierCopied?: boolean }
   history: AppHistory[]
@@ -42,6 +51,8 @@ const ApplicationSchema = new Schema<ApplicationDoc>(
     source: String,
     kycCaseId: String,
     decision: new Schema({ by: String, byUserId: String, at: Date, reason: String }, { _id: false }),
+    adminApproval: new Schema({ by: String, byUserId: String, at: Date, note: String }, { _id: false }),
+    gst: new Schema({ status: { type: String, enum: GST_STATUSES }, fileId: String, name: String, gstin: String, uploadedAt: Date, uploadedBy: String, uploadedByUserId: String, verifiedAt: Date, verifiedBy: String, reason: String }, { _id: false }),
     network: { type: Schema.Types.Mixed },
     history: [{ _id: false, at: Date, by: String, byUserId: String, from: String, to: String, note: String }],
     createdBy: String,
@@ -54,7 +65,9 @@ export const OnboardingApplication = mongoose.model<ApplicationDoc & SoftDeleteF
 
 // ── KYC verification cases ──
 export const KYC_DOCS = ['PAN Card', 'Aadhaar', 'Rent Agreement'] as const
-export const KYC_CASE_STATUSES = ['Under Verification', 'Approved', 'Resubmission requested'] as const
+// 'Awaiting admin approval': opened at submission so the record shows in KYC at once; no verification until the
+// application is admin-approved (UAT 06.12.2026 §17–18).
+export const KYC_CASE_STATUSES = ['Awaiting admin approval', 'Under Verification', 'Approved', 'Resubmission requested'] as const
 export type KycCaseStatus = (typeof KYC_CASE_STATUSES)[number]
 export type KycDocVersion = { v: number; fileId?: string; file: string; at: Date; by: string }
 export type KycCaseDoc = {

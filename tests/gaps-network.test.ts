@@ -46,7 +46,7 @@ describe('onboarding: approval provisions the network', () => {
     const form = { ...UNIT_STEP1, siteName: 'Kanpur Cash Point', state: 'Uttar Pradesh', city: 'Kanpur', district: 'Kanpur Nagar', pinCode: '208001', siteAddress: '14 Mall Road, Kanpur', franchiseName: 'Kanpur Cash Point', contactNumber: '9876500011', email: 'kanpur.cash@example.com', shopOwnerName: 'Vivek Mishra', panNumber: 'ABCPM1234K', siteNumber: 'SITE-UP-NEW-01', existingAtmId: 'DXUP99901', siteType: 'Full Shop', plan: 'Topaz' }
     const c = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ form, submit: true })
     const id = c.body.appId
-    const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(sub)).send({ status: 'KYC pending' })
+    const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(ph)).send({ status: 'KYC pending' })
     await KycCase.updateOne({ caseId: k.body.kycCaseId }, { status: 'Approved' })
     const ok = await api().post(`${P}/onboarding/applications/${id}/decision`).set(auth(ph)).send({ decision: 'Approved' })
     expect(ok.status).toBe(200)
@@ -69,7 +69,7 @@ describe('onboarding: approval provisions the network', () => {
     const c = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ form: { ...MASTER_FORM, ...form }, submit: true, type: 'Master Franchise' })
     expect(c.status, JSON.stringify(c.body)).toBe(201)
     const id = c.body.appId
-    const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(sub)).send({ status: 'KYC pending' })
+    const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(ph)).send({ status: 'KYC pending' })
     await KycCase.updateOne({ caseId: k.body.kycCaseId }, { status: 'Approved' })
     await api().post(`${P}/onboarding/applications/${id}/decision`).set(auth(ph)).send({ decision: 'Approved' }).expect(200)
     const app = (await OnboardingApplication.findOne({ appId: id }).lean())!
@@ -77,7 +77,7 @@ describe('onboarding: approval provisions the network', () => {
     expect(app.network!.siteIds).toEqual([]) // site stubs are for Franchise-tier applications only
     // a Franchise application whose site is taken: skipped with a reason
     const c2 = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ form: { ...form, franchiseName: 'Agra Retail Point', email: 'agra.rp@example.com' }, submit: true })
-    const k2 = await api().post(`${P}/onboarding/applications/${c2.body.appId}/status`).set(auth(sub)).send({ status: 'KYC pending' })
+    const k2 = await api().post(`${P}/onboarding/applications/${c2.body.appId}/status`).set(auth(ph)).send({ status: 'KYC pending' })
     await KycCase.updateOne({ caseId: k2.body.kycCaseId }, { status: 'Approved' })
     await api().post(`${P}/onboarding/applications/${c2.body.appId}/decision`).set(auth(ph)).send({ decision: 'Approved' }).expect(200)
     const app2 = (await OnboardingApplication.findOne({ appId: c2.body.appId }).lean())!

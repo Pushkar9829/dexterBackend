@@ -12,6 +12,7 @@ import { Franchise, type ParentRef, type Tier } from '../franchises/model.js'
 import { ALLOWED_PARENT, createFranchise } from '../franchises/service.js'
 import { dossierFromForm } from '../franchises/dossier.js'
 import { ACCOUNT_RX, GSTIN_RX, IFSC_RX as FR_IFSC_RX, PAN_RX, PIN_RX as FR_PIN_RX } from '../franchises/profile.js'
+import { StoredFile } from '../files/model.js'
 import { Site } from '../sites/model.js'
 import { createSite } from '../sites/service.js'
 import { bizId } from '../projects/common.js'
@@ -105,6 +106,14 @@ export function submitErrors(type: ApplicationDoc['type'] | undefined, form: Rec
     // 4 · CRA
     phone('branchManagerNumber')
     if (txt(form.branchDistance) && Number.isNaN(num(form.branchDistance))) e.branchDistance = 'Enter distance in KM'
+    // 47 · nearby ATMs: either at least one ATM row, or an explicit "no ATM nearby" confirmation (UAT 06.12.2026 §11)
+    const rows = Array.isArray(form.nearestAtms) ? (form.nearestAtms as Record<string, unknown>[]) : []
+    const filled = rows.filter((r) => txt(r?.atmId) || txt(r?.bank))
+    const nearby = txt(form.nearbyAtmAvailable)
+    if (!nearby) e.nearbyAtmAvailable = 'Say whether there is an ATM nearby'
+    else if (nearby === 'Yes' && !filled.length) e.nearbyAtmAvailable = 'Enter at least one nearby ATM (ATM ID or bank and distance)'
+    else if (nearby === 'Yes' && filled.some((r) => !txt(r.distance))) e.nearbyAtmAvailable = 'Enter the distance for every nearby ATM'
+    else if (nearby === 'No' && form.noNearbyAtmConfirmed !== true) e.noNearbyAtmConfirmed = 'Confirm that there is no ATM nearby'
     return e
   }
   // A · Franchise & territory
@@ -163,7 +172,8 @@ export function submitErrors(type: ApplicationDoc['type'] | undefined, form: Rec
 
 const TRANSITIONS: Record<AppStatus, AppStatus[]> = {
   Draft: ['Under review'],
-  'Under review': ['KYC pending', 'Rejected'],
+  // Draft = returned to the maker for correction (reason required)
+  'Under review': ['KYC pending', 'Rejected', 'Draft'],
   'KYC pending': ['Approved', 'Rejected', 'Under review'],
   Approved: [],
   Rejected: ['Under review'],
@@ -210,7 +220,15 @@ export async function saveApplication(appId: string | null, input: { applicantNa
       doc.history.push({ at: new Date(), by: actor.name, byUserId: actor.userId, from: doc.status, to: 'Under review', note: 'Submitted' })
       doc.status = 'Under review'
       doc.submittedAt = new Date()
+      doc.adminApproval = undefined
     }
+    // GST certificate may come later (no hard validation): track it from the form's GST document.
+    const gstFile = gstFileOf(form)
+    if (gstFile && doc.gst?.status !== 'Verified' && doc.gst?.fileId !== gstFile.fileId)
+      doc.gst = { status: 'Uploaded', fileId: gstFile.fileId, name: gstFile.name, gstin: txt(form.gstin) || doc.gst?.gstin, uploadedAt: new Date(), uploadedBy: actor.name, uploadedByUserId: actor.userId }
+    else if (!doc.gst && doc.status !== 'Draft') doc.gst = { status: 'Pending', gstin: txt(form.gstin) || undefined }
+    // Registration shows in KYC at once (same onboarding record), but verification waits for the admin approval.
+    if (input.submit && !doc.kycCaseId) doc.kycCaseId = (await openKycFromApplication(doc.toObject(), 'Awaiting admin approval')).caseId
     await doc.save(sess())
     await audit({ entity: 'OnboardingApplication', ref: doc.appId, action: before ? 'Application updated' : 'Application created', before, after: doc.toObject() })
     if (input.submit)
@@ -226,10 +244,24 @@ export async function setApplicationStatus(appId: string, to: AppStatus, note?: 
     const from = app.status
     if (from === to) return app.toObject()
     if (!TRANSITIONS[from].includes(to)) throw conflict(`An application cannot move from ${from} to ${to}`, 'INVALID_STATE', { allowed: TRANSITIONS[from] })
-    if (to === 'Approved' || to === 'Rejected') assertNotOwnRecord({ createdBy: app.createdBy }, 'an application')
+    // Maker-checker: the admin approval (Under review → KYC pending), return and decisions are never by the maker.
+    if (to === 'Approved' || to === 'Rejected' || to === 'KYC pending' || (from === 'Under review' && to === 'Draft')) assertNotOwnRecord({ createdBy: app.createdBy }, 'an application')
     if (to === 'Rejected' && !note?.trim()) throw badRequest('A rejection reason is required', undefined, 'REASON_REQUIRED')
+    if (to === 'Draft' && !note?.trim()) throw badRequest('Say what needs correcting', undefined, 'REASON_REQUIRED')
     const actor = currentActor()
-    if (to === 'KYC pending' && !app.kycCaseId) app.kycCaseId = (await openKycFromApplication(app.toObject())).caseId
+    if (to === 'KYC pending') {
+      // Admin verified the data and documents: KYC verification may start now.
+      app.adminApproval = { by: actor.name, byUserId: actor.userId, at: new Date(), note }
+      if (!app.kycCaseId) app.kycCaseId = (await openKycFromApplication(app.toObject())).caseId
+      else {
+        const k = await KycCase.findOne({ caseId: app.kycCaseId }, null, sess())
+        if (k && k.status === 'Awaiting admin approval') {
+          k.status = 'Under Verification'
+          k.history.push({ at: new Date(), by: actor.name, action: 'Admin approved the application', detail: note || 'KYC verification can start' })
+          await k.save(sess())
+        }
+      }
+    }
     if (to === 'Approved') {
       const k = app.kycCaseId ? await KycCase.findOne({ caseId: app.kycCaseId }, { status: 1 }, sess()).lean() : null
       if (k?.status !== 'Approved') throw conflict('KYC must be approved before the application can be approved', 'KYC_NOT_APPROVED')
@@ -240,7 +272,7 @@ export async function setApplicationStatus(appId: string, to: AppStatus, note?: 
     await app.save(sess())
     if (to === 'Approved') await provisionNetwork(app)
     await audit({ entity: 'OnboardingApplication', ref: appId, action: `Application ${from} → ${to}`, detail: note, before: { status: from }, after: { status: to } })
-    const event = to === 'Approved' ? 'Approve' : to === 'Rejected' ? 'Reject' : to === 'Under review' ? 'Return' : 'Submit'
+    const event = to === 'Approved' ? 'Approve' : to === 'Rejected' ? 'Reject' : to === 'Under review' || to === 'Draft' ? 'Return' : 'Submit'
     await emitWorkflow({ module: 'Onboarding', event, refId: appId, vars: { Record_ID: appId, Franchise_Name: app.applicantName, Current_Status: to, Pending_Action: note }, nextAction: to === 'KYC pending' ? { title: `KYC verification for ${app.applicantName} (${app.kycCaseId})`, dueHours: 48 } : undefined })
     return app.toObject()
   })
@@ -397,15 +429,30 @@ export async function provisionApplication(appId: string) {
 
 // ══════════════════════════════ KYC ══════════════════════════════
 
-async function openKycFromApplication(app: ApplicationDoc) {
+/** Form documents that are KYC documents (PAN, Aadhaar, rent agreement): copied into the case as version 1. */
+const KYC_FROM_FORM: Record<(typeof KYC_DOCS)[number], number> = { 'PAN Card': 1, Aadhaar: 2, 'Rent Agreement': 7 }
+type FormFile = { name?: string; fileId?: string }
+const fileOf = (v: unknown): FormFile | null => (v && typeof v === 'object' && txt((v as FormFile).name) ? (v as FormFile) : null)
+/** The form's GST certificate (unit form: documents[5]; master form: gstCertificate). */
+function gstFileOf(form: Record<string, unknown>): FormFile | null {
+  const docs = Array.isArray(form.documents) ? (form.documents as { file?: unknown }[]) : []
+  return fileOf(docs[5]?.file) ?? fileOf(form.gstCertificateDoc) ?? fileOf(form.gstCertificate)
+}
+
+async function openKycFromApplication(app: ApplicationDoc, status: KycCaseDoc['status'] = 'Under Verification') {
   const f = app.form as Record<string, any>
   const caseId = await bizId('KYCCASE', 'FR-APP', 4, 2418)
+  const formDocs = Array.isArray(f.documents) ? (f.documents as { file?: unknown }[]) : []
+  const now = new Date()
   const [k] = await KycCase.create(
     [{
-      caseId, applicationId: app.appId, applicant: app.applicantName, loi: String(f.loiNumber ?? `LOI-${app.appId}`), region: [app.city, app.state].filter(Boolean).join(', '), status: 'Under Verification',
-      docs: KYC_DOCS.map((type) => ({ type, versions: [], checked: false })),
+      caseId, applicationId: app.appId, applicant: app.applicantName, loi: String(f.loiNumber ?? `LOI-${app.appId}`), region: [app.city, app.state].filter(Boolean).join(', '), status,
+      docs: KYC_DOCS.map((type) => {
+        const file = fileOf(formDocs[KYC_FROM_FORM[type]]?.file)
+        return { type, versions: file ? [{ v: 1, fileId: file.fileId, file: file.name!, at: now, by: `${currentActor().name} (application)` }] : [], checked: false }
+      }),
       fields: { pan: String(f.panNumber ?? f.pan ?? '').toUpperCase(), entityType: String(f.businessType ?? 'Proprietorship'), nameOnPan: String(f.shopOwnerName ?? app.applicantName), dob: String(f.dob ?? ''), aadhaarLast4: String(f.aadhaarLast4 ?? String(f.aadhaar ?? '').replace(/\D/g, '').slice(-4)), address: String(f.corrAddress ?? f.siteAddress ?? '') },
-      note: '', checklist: { panActive: false, aadhaarConsent: false, addressLegible: false, rentValid: false }, submittedBy: currentActor().userId, submittedAt: new Date(), history: [{ at: new Date(), by: currentActor().name, action: 'KYC case opened', detail: `From application ${app.appId}` }],
+      note: '', checklist: { panActive: false, aadhaarConsent: false, addressLegible: false, rentValid: false }, submittedBy: currentActor().userId, submittedAt: new Date(), history: [{ at: new Date(), by: currentActor().name, action: 'KYC case opened', detail: status === 'Awaiting admin approval' ? `From application ${app.appId} — verification starts after the admin approval` : `From application ${app.appId}` }],
     }],
     sess(),
   )
@@ -467,6 +514,7 @@ const PAN_CHECK_INPUTS: (typeof KYC_FIELD_KEYS)[number][] = ['pan', 'nameOnPan',
 export async function updateKycReview(caseId: string, patch: { note?: string; checklist?: Partial<KycCaseDoc['checklist']>; checkedDocs?: string[]; fields?: Partial<KycCaseDoc['fields']> }) {
   return withTransaction(async () => {
     const k = await loadCase(caseId)
+    if (k.status === 'Awaiting admin approval') throw conflict('The application is not admin-approved yet; KYC verification starts after the admin approval', 'ADMIN_APPROVAL_PENDING')
     if (k.status === 'Approved') throw conflict('KYC is approved and locked', 'LOCKED')
     const before = k.toObject()
     if (patch.note !== undefined) k.note = patch.note
@@ -533,6 +581,7 @@ export async function kycRegions() {
 export async function runKycCheck(caseId: string) {
   return withTransaction(async () => {
     const k = await loadCase(caseId)
+    if (k.status === 'Awaiting admin approval') throw conflict('The application is not admin-approved yet; KYC verification starts after the admin approval', 'ADMIN_APPROVAL_PENDING')
     if (!k.fields.pan) throw badRequest('PAN is missing on the case', undefined, 'PAN_REQUIRED')
     const p = kycProvider()
     const r = await p.verifyPan({ pan: k.fields.pan, name: k.fields.nameOnPan, dob: k.fields.dob })
@@ -549,6 +598,7 @@ export async function runKycCheck(caseId: string) {
 export async function decideKyc(caseId: string, approve: boolean, reason?: string) {
   return withTransaction(async () => {
     const k = await loadCase(caseId)
+    if (k.status === 'Awaiting admin approval') throw conflict('The application is not admin-approved yet; KYC verification starts after the admin approval', 'ADMIN_APPROVAL_PENDING')
     if (k.status !== 'Under Verification') throw conflict(`KYC case is ${k.status}`, 'INVALID_STATE')
     assertNotOwnRecord({ submittedBy: k.submittedBy }, 'a KYC case')
     if (!approve && !reason?.trim()) throw badRequest('A reason is required to request resubmission', undefined, 'REASON_REQUIRED')
@@ -663,4 +713,82 @@ export function maskEmployee(e: OnbEmployeeDoc) {
   const p = { ...(e.profile ?? {}) } as Record<string, unknown>
   if ('accountNumber' in p) p.accountNumber = maskAccount(p.accountNumber)
   return { ...e, profile: p }
+}
+
+
+// ══════════════════════════ Documents & GST (UAT 06.12.2026 §13, §19–20) ══════════════════════════
+
+type DocRow = { name: string; type: string; group: string; fileId?: string; uploadedAt?: Date; uploadedBy?: string; mimeType?: string; size?: number }
+
+/** Every document uploaded for an application in one list: form documents, PPT images, photo / signature, GST / MSME, KYC versions and later GST uploads. */
+export async function applicationDocuments(appId: string) {
+  const app = await OnboardingApplication.findOne({ appId }).lean()
+  if (!app) throw notFound('Application')
+  const f = (app.form ?? {}) as Record<string, unknown>
+  const rows: DocRow[] = []
+  const add = (v: unknown, type: string, group: string) => {
+    const file = fileOf(v)
+    if (file) rows.push({ name: file.name!, type, group, fileId: file.fileId })
+  }
+  const DOC_NAMES = ['PPT', 'PAN Card', 'Aadhaar Card', 'Pass-book / cancelled cheque', 'Bank statement (6 months)', 'GST Certificate', 'Other business proof', 'Rent agreement']
+  ;(Array.isArray(f.documents) ? (f.documents as { file?: unknown }[]) : []).forEach((d, i) => add(d?.file, DOC_NAMES[i] ?? `Document ${i + 1}`, i === 0 ? 'PPT' : i === 1 || i === 2 || i === 7 ? 'KYC' : 'Document'))
+  ;(Array.isArray(f.images) ? (f.images as unknown[]) : []).forEach((v, i) => add(v, `PPT image ${i + 1}`, 'PPT'))
+  add(f.applicantPhoto, 'Applicant photograph', 'Photo')
+  add(f.signature, 'Franchise signature proof', 'Photo')
+  add(f.msmeCertificate, 'MSME Certificate', 'GST / MSME')
+  add(f.gstCertificate, 'GST Certificate', 'GST / MSME')
+  add(f.gstCertificateDoc, 'GST Certificate', 'GST / MSME')
+  // master form: any other file-like values (KYC proofs, cheque, etc.)
+  for (const [k, v] of Object.entries(f)) {
+    if (['documents', 'images', 'applicantPhoto', 'signature', 'msmeCertificate', 'gstCertificate', 'gstCertificateDoc'].includes(k)) continue
+    if (fileOf(v) && (v as { size?: unknown }).size !== undefined) add(v, k.replace(/([A-Z])/g, ' $1').replace(/^./, (c) => c.toUpperCase()).trim(), 'Document')
+  }
+  if (app.gst?.name && !rows.some((r) => r.fileId && r.fileId === app.gst?.fileId)) rows.push({ name: app.gst.name, type: 'GST Certificate', group: 'GST / MSME', fileId: app.gst.fileId, uploadedAt: app.gst.uploadedAt, uploadedBy: app.gst.uploadedBy })
+  if (app.kycCaseId) {
+    const k = await KycCase.findOne({ caseId: app.kycCaseId }, { docs: 1 }).lean()
+    for (const d of k?.docs ?? [])
+      for (const v of d.versions ?? []) if (!rows.some((r) => r.fileId && r.fileId === v.fileId)) rows.push({ name: v.file, type: `${d.type} (v${v.v})`, group: 'KYC', fileId: v.fileId, uploadedAt: v.at, uploadedBy: v.by })
+  }
+  // Upload date / uploader / type from the stored file records.
+  const ids = rows.map((r) => r.fileId).filter((x): x is string => !!x)
+  const stored = ids.length ? await StoredFile.find({ fileId: { $in: ids } }, { fileId: 1, createdAt: 1, uploadedByName: 1, mimeType: 1, size: 1 }).lean() : []
+  const by = new Map(stored.map((x) => [x.fileId, x as { createdAt?: Date; uploadedByName?: string; mimeType?: string; size?: number }]))
+  return {
+    appId,
+    items: rows.map((r) => {
+      const m = r.fileId ? by.get(r.fileId) : undefined
+      return { ...r, uploadedAt: r.uploadedAt ?? m?.createdAt ?? app.submittedAt ?? app.createdAt, uploadedBy: r.uploadedBy ?? m?.uploadedByName, mimeType: m?.mimeType, size: m?.size }
+    }),
+  }
+}
+
+/** Upload / replace the GST certificate after registration (any status, also after approval). */
+export async function uploadApplicationGst(appId: string, input: { fileId?: string; name: string; gstin?: string }) {
+  return withTransaction(async () => {
+    const app = await loadApp(appId)
+    if (input.gstin && !GSTIN_RX.test(input.gstin.toUpperCase())) throw badRequest('Enter a valid 15-character GSTIN', undefined, 'GSTIN_INVALID')
+    const a = currentActor()
+    const before = app.toObject().gst
+    app.gst = { status: 'Uploaded', fileId: input.fileId, name: input.name, gstin: input.gstin?.toUpperCase() || app.gst?.gstin, uploadedAt: new Date(), uploadedBy: a.name, uploadedByUserId: a.userId }
+    await app.save(sess())
+    await audit({ entity: 'OnboardingApplication', ref: appId, action: 'GST certificate uploaded', detail: input.name, before, after: app.gst })
+    if (app.network?.frId) await audit({ entity: 'Franchise', ref: app.network.frId, action: 'GST certificate uploaded', detail: `${input.name} (application ${appId})` })
+    return app.toObject()
+  })
+}
+
+/** Admin verifies (or sends back) a GST certificate. Maker-checker against whoever uploaded it. */
+export async function verifyApplicationGst(appId: string, approve: boolean, reason?: string) {
+  return withTransaction(async () => {
+    const app = await loadApp(appId)
+    if (app.gst?.status !== 'Uploaded') throw conflict('No uploaded GST certificate is waiting for verification', 'INVALID_STATE')
+    assertNotOwnRecord({ createdBy: app.gst.uploadedByUserId }, 'a GST certificate')
+    if (!approve && !reason?.trim()) throw badRequest('Say why the GST certificate is not accepted', undefined, 'REASON_REQUIRED')
+    const a = currentActor()
+    const g = app.toObject().gst!
+    app.gst = approve ? { ...g, status: 'Verified', verifiedAt: new Date(), verifiedBy: a.name, reason: undefined } : { status: 'Pending', gstin: app.gst.gstin, reason }
+    await app.save(sess())
+    await audit({ entity: 'OnboardingApplication', ref: appId, action: approve ? 'GST certificate verified' : 'GST certificate rejected', detail: reason })
+    return app.toObject()
+  })
 }

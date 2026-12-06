@@ -74,4 +74,6 @@ export const UNIT_STEP1 = {
   businessType: 'Proprietorship',
   plan: 'Topaz',
   applicantPhoto: { name: 'applicant.jpg', size: 120_000 },
+  nearbyAtmAvailable: 'No',
+  noNearbyAtmConfirmed: true,
 }

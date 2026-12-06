@@ -64,7 +64,7 @@ async function approve(form: Record<string, unknown>, tamper?: Record<string, un
   const c = await api().post(`${P}/onboarding/applications`).set(auth(sub)).send({ form, submit: true })
   expect(c.status, JSON.stringify(c.body)).toBe(201)
   if (tamper) await OnboardingApplication.updateOne({ appId: c.body.appId }, { $set: Object.fromEntries(Object.entries(tamper).map(([k, v]) => [`form.${k}`, v])) })
-  const k = await api().post(`${P}/onboarding/applications/${c.body.appId}/status`).set(auth(sub)).send({ status: 'KYC pending' })
+  const k = await api().post(`${P}/onboarding/applications/${c.body.appId}/status`).set(auth(ph)).send({ status: 'KYC pending' })
   await KycCase.updateOne({ caseId: k.body.kycCaseId }, { status: 'Approved' })
   await api().post(`${P}/onboarding/applications/${c.body.appId}/decision`).set(auth(ph)).send({ decision: 'Approved' }).expect(200)
   return (await OnboardingApplication.findOne({ appId: c.body.appId }).lean())!

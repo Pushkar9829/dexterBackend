@@ -43,8 +43,29 @@ onboardingRouter.put('/applications/:id', requireRight('Onboarding', 'Edit'), va
 onboardingRouter.delete('/applications/:id', requireAnyRight(['Onboarding', 'Delete'], ['Onboarding', 'Edit']), validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(await svc.deleteApplication(p(req.params.id), req.valid.body.reason))
 })
-onboardingRouter.post('/applications/:id/status', requireRight('Onboarding', 'Edit'), validate({ body: z.object({ status: z.enum(['Under review', 'KYC pending']), note: z.string().max(500).optional() }) }), async (req, res) => {
-  res.json(await svc.setApplicationStatus(p(req.params.id), req.valid.body.status, req.valid.body.note))
+/**
+ * Status moves. 'KYC pending' is the admin approval of the submitted data and documents (KYC may start after it) and
+ * 'Draft' returns the application to the maker for correction — both need the Approve right (maker-checker in the
+ * service); 'Under review' (resubmit) needs Edit.
+ */
+onboardingRouter.post(
+  '/applications/:id/status',
+  (req, res, next) => requireRight('Onboarding', (req.body as { status?: string } | undefined)?.status === 'Under review' ? 'Edit' : 'Approve')(req, res, next),
+  validate({ body: z.object({ status: z.enum(['Under review', 'KYC pending', 'Draft']), note: z.string().max(500).optional() }) }),
+  async (req, res) => {
+    res.json(await svc.setApplicationStatus(p(req.params.id), req.valid.body.status, req.valid.body.note))
+  },
+)
+/** All documents uploaded for the application (form, PPT, photo, GST / MSME, KYC versions) with upload date. */
+onboardingRouter.get('/applications/:id/documents', requireRight('Onboarding', 'View'), async (req, res) => {
+  res.json(await svc.applicationDocuments(p(req.params.id)))
+})
+/** GST certificate after registration: upload (Edit) and verify (Approve). */
+onboardingRouter.post('/applications/:id/gst', requireRight('Onboarding', 'Edit'), validate({ body: z.object({ fileId: z.string().max(40).optional(), name: z.string().trim().min(1).max(200), gstin: z.string().trim().max(15).optional() }) }), async (req, res) => {
+  res.json(await svc.uploadApplicationGst(p(req.params.id), req.valid.body))
+})
+onboardingRouter.post('/applications/:id/gst/verify', requireRight('Onboarding', 'Approve'), validate({ body: z.object({ approve: z.boolean(), reason: z.string().max(500).optional() }) }), async (req, res) => {
+  res.json(await svc.verifyApplicationGst(p(req.params.id), req.valid.body.approve, req.valid.body.reason))
 })
 onboardingRouter.post('/applications/:id/decision', requireRight('Onboarding', 'Approve'), validate({ body: z.object({ decision: z.enum(['Approved', 'Rejected']), reason: z.string().max(500).optional() }) }), async (req, res) => {
   res.json(await svc.setApplicationStatus(p(req.params.id), req.valid.body.decision, req.valid.body.reason))

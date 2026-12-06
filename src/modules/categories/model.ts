@@ -1,10 +1,17 @@
 import mongoose, { Schema } from 'mongoose'
 
-export const CATEGORY_KEYS = ['projectTypes', 'plans', 'siteTypes', 'settlementTypes', 'machineTypes', 'engineerTypes', 'tisCreatedBy'] as const
+export const CATEGORY_KEYS = [
+  'projectTypes', 'plans', 'siteTypes', 'settlementTypes', 'machineTypes', 'engineerTypes', 'tisCreatedBy',
+  // Onboarding masters (UAT 06.12.2026): banks + branches (category = bank name), CRA agencies, registered vendors
+  // (Source By), and the location master — states, districts (category = state), cities (category = "State|District").
+  'banks', 'bankBranches', 'craAgencies', 'vendors', 'states', 'districts', 'cities',
+] as const
+/** Auto code prefix when an item is added without a code (vendors always get one: the unique vendor code). */
+export const AUTO_CODE_PREFIX: Partial<Record<(typeof CATEGORY_KEYS)[number], string>> = { banks: 'BNK', bankBranches: 'BR', craAgencies: 'CRA', vendors: 'VEN', states: 'ST', districts: 'DT', cities: 'CT', plans: 'PL' }
 export type CategoryKey = (typeof CATEGORY_KEYS)[number]
 
 /** Category masters (Master Data spec §8) — Admin can add more. */
-export type CategoryDoc = { key: CategoryKey; code: string; name: string; description?: string; category?: string; active: boolean; createdBy?: string }
+export type CategoryDoc = { key: CategoryKey; code: string; name: string; description?: string; category?: string; active: boolean; createdBy?: string; contact?: string; mobile?: string; email?: string; gstin?: string }
 const CategorySchema = new Schema<CategoryDoc>(
   {
     key: { type: String, enum: CATEGORY_KEYS, required: true },
@@ -14,6 +21,11 @@ const CategorySchema = new Schema<CategoryDoc>(
     category: String,
     active: { type: Boolean, default: true },
     createdBy: String,
+    // vendor registration details
+    contact: String,
+    mobile: String,
+    email: String,
+    gstin: String,
   },
   { versionKey: false, timestamps: true },
 )
