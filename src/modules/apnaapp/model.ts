@@ -18,6 +18,9 @@ export type ApnaAppDoc = {
   masterContact: string
   masterEmail: string
   userId: string
+  /** UAT 07.12.2026 p20: whether the login was shared with the franchise, and a remark. */
+  sharedStatus: 'Shared' | 'Not shared'
+  remark: string
   passwordHash: string
   passwordSetAt: Date
   passwordSetBy: string
@@ -41,6 +44,8 @@ const ApnaAppSchema = new Schema<ApnaAppDoc>(
     masterContact: { type: String, default: '' },
     masterEmail: { type: String, default: '' },
     userId: { type: String, required: true },
+    sharedStatus: { type: String, enum: ['Shared', 'Not shared'], default: 'Not shared' },
+    remark: { type: String, default: '' },
     passwordHash: { type: String, required: true },
     passwordSetAt: { type: Date, required: true },
     passwordSetBy: { type: String, default: '' },

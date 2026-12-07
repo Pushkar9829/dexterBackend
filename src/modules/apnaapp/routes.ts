@@ -9,6 +9,8 @@ import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pa
 import { validate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { audit } from '../audit/service.js'
+import { LegalPvc } from '../legal/model.js'
+import { Site } from '../sites/model.js'
 import { hashPassword } from '../users/password.js'
 import { ApnaApp, type ApnaAppDoc } from './model.js'
 
@@ -45,6 +47,8 @@ const fields = {
   masterContact: optContact.default(''),
   masterEmail: email.default(''),
   userId: req('User ID', 60),
+  sharedStatus: z.enum(['Shared', 'Not shared']).default('Not shared'),
+  remark: txt(500).default(''),
 }
 const password = z.string().min(4, 'Password must be at least 4 characters').max(100)
 const createBody = z.object({ ...fields, password }).strict()
@@ -83,6 +87,28 @@ async function nextSn() {
   return String((r?.max ?? 0) + 1)
 }
 
+/**
+ * Consolidated report (UAT 07.12.2026 p20): each row also carries the Site Master site ID and model and the site's
+ * latest PVC (date, expiry, status, file) from Legal › PVC. Read-only joins; nothing is stored on the registration.
+ */
+type Extra = { siteId?: string; model?: string; pvcDate?: string; expiryDate?: string; pvcStatus?: string; pvcFileId?: string; pvcFileName?: string }
+async function withSiteAndPvc<T extends { atmId?: string; siteLoiNumber?: string }>(rows: T[]): Promise<(T & Extra)[]> {
+  if (!rows.length) return []
+  const atms = [...new Set(rows.map((r) => String(r.atmId ?? '').toUpperCase()).filter(Boolean))]
+  const refs = [...new Set(rows.map((r) => String(r.siteLoiNumber ?? '')).filter(Boolean))]
+  const sites = await Site.find({ $or: [{ atmId: { $in: atms } }, { siteId: { $in: refs } }] }, { _id: 0, siteId: 1, atmId: 1, siteType: 1 }).lean<{ siteId: string; atmId?: string; siteType?: string }[]>()
+  const siteOf = (r: T) => sites.find((s) => s.atmId && s.atmId === String(r.atmId ?? '').toUpperCase()) ?? sites.find((s) => s.siteId === r.siteLoiNumber)
+  const siteIds = sites.map((s) => s.siteId)
+  const pvcs = await LegalPvc.find({ deleted: { $ne: true }, $or: [{ siteId: { $in: siteIds } }, { atmId: { $in: atms } }, { siteLoi: { $in: refs } }] }, { _id: 0, siteId: 1, atmId: 1, siteLoi: 1, pvcDate: 1, expiryDate: 1, status: 1, fileId: 1, fileName: 1 })
+    .sort({ pvcDate: -1 })
+    .lean()
+  return rows.map((r) => {
+    const s = siteOf(r)
+    const p = pvcs.find((x) => (s && x.siteId === s.siteId) || x.atmId === String(r.atmId ?? '').toUpperCase() || (!!r.siteLoiNumber && x.siteLoi === r.siteLoiNumber))
+    return { ...r, siteId: s?.siteId, model: s?.siteType, pvcDate: p?.pvcDate, expiryDate: p?.expiryDate, pvcStatus: p?.status, pvcFileId: p?.fileId, pvcFileName: p?.fileName }
+  })
+}
+
 async function find(id: string) {
   const d = await ApnaApp.findOne({ $or: [{ appId: id }, { sn: id }] }, HIDE).lean()
   if (!d) throw notFound('Apna app registration')
@@ -91,7 +117,8 @@ async function find(id: string) {
 
 apnaAppRouter.get('/', requireRight('Franchise', 'View'), validate({ query: listQuery }), async (req, res) => {
   const q = req.valid.query as ListQuery
-  res.json(await paginate(ApnaApp, listFilter(q), q, { defaultSort: '-createdAt', projection: HIDE }).then((p) => ({ ...p, items: p.items.map((d) => view(d as any)) })))
+  const p = await paginate(ApnaApp, listFilter(q), q, { defaultSort: '-createdAt', projection: HIDE })
+  res.json({ ...p, items: await withSiteAndPvc(p.items.map((d) => view(d as any))) })
 })
 
 /** Values for the list's filter drop-downs (whole register, not the current page). */
@@ -104,6 +131,7 @@ apnaAppRouter.get('/options', requireRight('Franchise', 'View'), async (_req, re
 const CSV_COLS: [keyof ApnaAppDoc, string][] = [
   ['sn', 'S.N.'],
   ['siteLoiNumber', 'Site/LOI Number'],
+  ['siteId' as keyof ApnaAppDoc, 'Site ID'],
   ['atmId', 'ATM ID'],
   ['location', 'Location'],
   ['franchiseName', 'Name of Franchise'],
@@ -112,6 +140,11 @@ const CSV_COLS: [keyof ApnaAppDoc, string][] = [
   ['masterFranchise', 'Master Franchise'],
   ['masterContact', 'Master Franchise Contact'],
   ['masterEmail', 'Master Franchise Email'],
+  ['model' as keyof ApnaAppDoc, 'Model'],
+  ['pvcDate' as keyof ApnaAppDoc, 'PVC Date'],
+  ['expiryDate' as keyof ApnaAppDoc, 'Expiry Date'],
+  ['sharedStatus', 'Shared Status'],
+  ['remark', 'Remark'],
   ['userId', 'User ID'],
   ['createdAt', 'Created At'],
 ]
@@ -126,7 +159,7 @@ apnaAppRouter.get('/export', requireRight('Franchise', 'View'), validate({ query
   const q = req.valid.query as ListQuery
   const rows = await ApnaApp.find(listFilter(q), HIDE).sort(q.sort ?? '-createdAt').limit(20_000).lean()
   await audit({ entity: 'ApnaApp', ref: 'export', action: 'Apna app registrations exported', detail: `${rows.length} row(s)` })
-  sendCsv(res, rows as unknown as Record<string, unknown>[])
+  sendCsv(res, (await withSiteAndPvc(rows as any[])) as unknown as Record<string, unknown>[])
 })
 
 apnaAppRouter.get('/:id', requireRight('Franchise', 'View'), async (req, res) => {
