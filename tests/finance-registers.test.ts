@@ -7,7 +7,7 @@ import { StoredFile } from '../src/modules/files/model.js'
 import { Site } from '../src/modules/sites/model.js'
 import { EmailLog } from '../src/modules/workflow/model.js'
 import { DevGsp, setGsp } from '../src/providers/gsp.js'
-import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
+import { EMAIL, P, api, auth, login, mapSiteAccounts, useSeededDb } from './helpers.js'
 
 useSeededDb()
 
@@ -24,6 +24,7 @@ beforeAll(async () => {
   ;[fin, adm, mis, frUser, legal] = (await Promise.all([EMAIL.finance, EMAIL.admin, EMAIL.mis, EMAIL.franchisee, EMAIL.legal].map(async (e) => (await login(e)).token))) as [string, string, string, string, string]
   const s = (await Site.findOne({ operational: true }).sort({ siteId: -1 }).lean())!
   site = { siteId: s.siteId, atmId: s.atmId, frId: s.frId }
+  await mapSiteAccounts()
   await StoredFile.create({ fileId: 'FILE-T-0001', originalName: 'cheque.pdf', mimeType: 'application/pdf', size: 10, sha256: 'x', storageKey: 'k', provider: 'local', uploadedBy: 'USR-005', uploadedByName: 'Priya Nair' })
 })
 
@@ -58,7 +59,9 @@ describe('generic lifecycle (CLF)', () => {
   })
   it('two-stage: submit → Finance verifies → Admin approves (three different people); reject → edit → resubmit', async () => {
     expect((await api().post(`${P}/finance/clf/${id}/submit`).set(auth(mis))).body.status).toBe('Submitted')
-    expect((await api().patch(`${P}/finance/clf/${id}`).set(auth(fin)).send({ clfAmount: 1 })).body.error.code).toBe('INVALID_STATE')
+    // UAT 07.12.2026 §4: editable until approval; the record stays in review
+    const ed = await api().patch(`${P}/finance/clf/${id}`).set(auth(fin)).send({ clfAmount: 550000 })
+    expect(ed.body).toMatchObject({ status: 'Submitted', data: { clfAmount: 550000 } })
     expect((await api().post(`${P}/finance/clf/${id}/approve`).set(auth(adm)).send({})).body.error.code).toBe('NOT_VERIFIED')
     expect((await api().post(`${P}/finance/clf/${id}/verify`).set(auth(adm)).send({})).body.error.code).toBe('APPROVAL_STAGE') // Admin is not a verifier
     expect((await api().post(`${P}/finance/clf/${id}/reject`).set(auth(fin)).send({ reason: 'wrong amount' })).body.status).toBe('Rejected')
@@ -67,7 +70,9 @@ describe('generic lifecycle (CLF)', () => {
     await api().post(`${P}/finance/clf/${id}/submit`).set(auth(mis))
     const v = await api().post(`${P}/finance/clf/${id}/verify`).set(auth(fin)).send({ note: 'UTR matched' })
     expect(v.body).toMatchObject({ status: 'Verified', verifiedByName: expect.any(String) })
-    expect((await api().patch(`${P}/finance/clf/${id}`).set(auth(fin)).send({ clfAmount: 1 })).body.error.code).toBe('INVALID_STATE')
+    // an edit after verification goes back to the first check
+    expect((await api().patch(`${P}/finance/clf/${id}`).set(auth(adm)).send({ clfAmount: 600000 })).body.status).toBe('Submitted')
+    expect((await api().post(`${P}/finance/clf/${id}/verify`).set(auth(fin)).send({ note: 'UTR matched' })).body.status).toBe('Verified')
     expect((await api().post(`${P}/finance/clf/${id}/approve`).set(auth(fin)).send({})).body.error.code).toBe('MAKER_CHECKER') // the verifier
     const a = await api().post(`${P}/finance/clf/${id}/approve`).set(auth(adm)).send({ note: 'ok' })
     expect(a.body).toMatchObject({ status: 'Approved', locked: true })

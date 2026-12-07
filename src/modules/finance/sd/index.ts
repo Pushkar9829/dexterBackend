@@ -13,13 +13,46 @@ import { groupOf } from '../groups.js'
 import { currentActor } from '../../../lib/context.js'
 import { forbidden } from '../../../lib/errors.js'
 import { requireFiles, zAcc, zIfsc, zText, zUtr } from '../shared.js'
+import { escapeRegex } from '../../../lib/pagination.js'
+import { Category } from '../../categories/model.js'
+import { requireAccountMapping, siteAccounts } from '../accountMap.js'
+
+/**
+ * UAT 07.12.2026 §2: the Required SD must be the selected plan's SD amount, and what is received for a site cannot go
+ * over it (other non-rejected deposits of the site, less refunds, count against it). Plans without an amount set in
+ * Master Data › Categories › Plans are not checked.
+ */
+async function checkSdPlan(d: { sdPlan?: string; requiredSd?: number; amount: number }, siteId?: string, recordId?: string) {
+  if (d.sdPlan) {
+    const plan = await Category.findOne({ key: 'plans', $or: [{ code: d.sdPlan.toUpperCase() }, { name: new RegExp(`^${escapeRegex(d.sdPlan)}$`, 'i') }] }, { amount: 1, name: 1 }, sess()).lean()
+    const amt = Number(plan?.amount) || 0
+    if (amt > 0) {
+      if (d.requiredSd === undefined || d.requiredSd === null) d.requiredSd = amt
+      else if (d.requiredSd !== amt) throw badRequest(`Required SD does not match the ${plan!.name} plan (₹${(amt / 100).toLocaleString('en-IN')})`, { fields: ['requiredSd'], planAmount: amt }, 'SD_PLAN_MISMATCH')
+    }
+  }
+  if (!siteId || !d.requiredSd) return
+  const others = await financeModel<any>('security-deposits').find({ siteId, status: { $ne: 'Rejected' }, ...(recordId ? { recordId: { $ne: recordId } } : {}) }, { data: 1 }, sess()).lean()
+  const net = others.reduce((a, r: any) => a + (Number(r.data.amount) || 0) - (r.data.sdStatus === 'Refunded' ? Number(r.data.refund?.amount) || 0 : 0), 0)
+  const left = Math.max(0, d.requiredSd - net)
+  if (d.amount > left) throw badRequest(`Amount is more than the SD still due for this site (₹${(left / 100).toLocaleString('en-IN')} of ₹${(d.requiredSd / 100).toLocaleString('en-IN')})`, { fields: ['amount'], left }, 'SD_OVER_PLAN')
+}
 
 export const SD_PAYMENT_TYPES = ['NEFT', 'RTGS', 'IMPS', 'Cheque', 'UPI', 'Direct Transfer', 'Cash', 'Other'] as const
 export const DEPOSIT_CATEGORIES = ['Security Deposit', 'Refundable Deposit', 'Additional Deposit', 'Top-up Deposit'] as const
 const body = z.object({
   paymentType: z.enum(SD_PAYMENT_TYPES),
-  paymentDate: zDate,
+  /** UAT 07.12.2026 §3: Payment date = Transaction date; only the transaction date is entered, payment date mirrors it. */
+  paymentDate: zDate.optional(),
   transactionDate: zDate.optional(),
+  /** SD plan (category master `plans`, default the site's plan): its amount is the Required SD (§2). */
+  sdPlan: zText(80).optional(),
+  /** Paid to: vendor category (HPY or another vendor, master `payeeAccounts`) and that vendor's bank (§1). */
+  payeeCategory: zText(60).optional(),
+  payeeBank: zText(80).optional(),
+  /** Auto-fetched: FR mobile and the settlement account a refund goes back to (§9). */
+  frMobile: zText(20).optional(),
+  settlementAccount: z.object({ bank: zText(80).optional(), accountNo: zText(40).optional(), ifsc: zText(20).optional() }).optional(),
   transferTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
   txnNumber: z.string().trim().min(4).max(40),
   amount: zPaise.refine((n) => n > 0, 'Amount must be greater than 0'),
@@ -56,22 +89,29 @@ export const sd = financeModule({
   prefix: 'SD',
   site: 'required',
   body,
-  computed: ['receiptNo', 'sdStatus', 'refund', 'groupId', 'pan', 'refundRequest'],
+  computed: ['receiptNo', 'sdStatus', 'refund', 'groupId', 'pan', 'refundRequest', 'frMobile', 'settlementAccount'],
   twoStage: true,
   periodField: 'paymentDate',
   searchFields: ['txnNumber', 'receiptNo', 'franchiseeName'],
   filterFields: ['paymentType', 'depositCategory', 'sdStatus'],
   unique: [{ fields: ['txnNumber'], message: 'This transaction number is already recorded on another deposit' }],
   hooks: {
-    async prepare(d, { site, existing }) {
+    async prepare(d0, { site, existing }) {
+      const day = d0.transactionDate ?? d0.paymentDate
+      if (!day) throw badRequest('Enter the transaction date', { fields: ['transactionDate'] }, 'DATE_REQUIRED')
+      const d = { ...d0, transactionDate: day, paymentDate: day, sdPlan: d0.sdPlan || site?.plan || undefined }
+      await checkSdPlan(d, site?.siteId, existing?.recordId)
       if (d.paymentType === 'Cash' && d.amount > 20_000_000) throw badRequest('Cash deposits above ₹2,00,000 are not accepted (Income Tax s.269ST)', undefined, 'CASH_LIMIT')
       await requireFiles([d.attachmentFileId, d.conversationPdfFileId])
       if (!existing && !d.attachmentFileId && d.paymentType !== 'Cash') throw badRequest('Attach the deposit proof (bank receipt / UTR screenshot)', { fields: ['attachmentFileId'] }, 'PROOF_REQUIRED')
       const fr = site ? await requireFranchise(site.frId) : null
       const g = await groupOf(site?.frId)
-      return { ...d, groupId: g?.groupId, pan: g?.pan, franchiseeName: fr?.name ?? d.franchiseeName, franchiseeNo: site?.frId ?? d.franchiseeNo, receiptNo: existing?.data.receiptNo ?? `RCPT-${String(await nextSeq('SDRCPT', 5000)).padStart(6, '0')}`, sdStatus: existing?.data.sdStatus ?? 'Pending Verification' }
+      const acc = site?.siteId ? await siteAccounts({ siteId: site.siteId }) : null
+      const settlementAccount = acc?.settlement ? { bank: acc.settlement.bank, accountNo: acc.settlement.accountNo, ifsc: acc.settlement.ifsc } : d.settlementAccount
+      return { ...d, frMobile: acc?.frMobile ?? d.frMobile, settlementAccount, groupId: g?.groupId, pan: g?.pan, franchiseeName: fr?.name ?? d.franchiseeName, franchiseeNo: site?.frId ?? d.franchiseeNo, receiptNo: existing?.data.receiptNo ?? `RCPT-${String(await nextSeq('SDRCPT', 5000)).padStart(6, '0')}`, sdStatus: existing?.data.sdStatus ?? 'Pending Verification' }
     },
     approvedData: (d) => ({ ...d, sdStatus: 'Verified' as const }),
+    beforeSubmit: (rec) => requireAccountMapping(rec.siteId, 'security deposit'),
   },
   extend(r, h) {
     /**

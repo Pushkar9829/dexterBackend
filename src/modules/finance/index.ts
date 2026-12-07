@@ -16,6 +16,7 @@ import { groupsRouter } from './groups.js'
 import { periodLockRouter } from './periodLock.js'
 import { financeScopeFilter, financeScopeRouter } from './scope.js'
 import { sdLedger } from './sd/index.js'
+import { accountMapRouter } from './accountMap.js'
 
 export const FINANCE_MODULES = [gstMappings, gstInvoices, clf, sd, settlementBanks, settlementMappings, accountOpenings, acChangeRequests, payoutAccounts, salaries, staffExpenses, tdsCompliance]
 
@@ -82,6 +83,7 @@ export function financeRouter() {
   r.use('/groups', groupsRouter())
   r.use('/clf-limits', clfLimitRouter())
   r.use('/scopes', financeScopeRouter())
+  r.use('/accounts', accountMapRouter()) // UAT 07.12 §8-§10: site accounts + site-wise master record
   for (const m of FINANCE_MODULES) r.use(`/${m.key}`, m.router)
   return r
 }

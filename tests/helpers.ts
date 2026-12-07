@@ -60,3 +60,21 @@ export async function login(identity: string, deviceId = DEMO_DEVICE_ID) {
 
 export const auth = (token: string) => ({ Authorization: `Bearer ${token}` })
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * UAT 07.12.2026 §10: SD / CLF submit needs the site's WLA and payout accounts mapped. Gives every seeded site an
+ * approved WLA settlement mapping and a Mapped payout account (in-memory test DB only).
+ */
+export async function mapSiteAccounts() {
+  const { Site } = await import('../src/modules/sites/model.js')
+  const { financeModel } = await import('../src/modules/finance/engine.js')
+  const sites = await Site.find({}, { siteId: 1, atmId: 1, frId: 1, payout: 1 }).lean()
+  const wla = financeModel<any>('settlement-mappings')
+  let n = 0
+  for (const s of sites) {
+    if (!s.payout?.accountNo || s.payout.status !== 'Mapped')
+      await Site.updateOne({ siteId: s.siteId }, { $set: { payout: { bank: 'Axis Bank', accountNo: '917020011112222', ifsc: 'UTIB0000123', status: 'Mapped' } } })
+    if (!(await wla.exists({ siteId: s.siteId, status: 'Approved', 'data.mappingType': 'WLA' })))
+      await wla.collection.insertOne({ recordId: `SAM-T-${String(++n).padStart(4, '0')}`, siteId: s.siteId, atmId: s.atmId, frId: s.frId, status: 'Approved', version: 1, data: { mappingType: 'WLA', bankName: 'HDFC Bank', accountNumber: '50100012345678', ifscCode: 'HDFC0001234', nameAsPerBank: 'Test WLA', effectiveDate: '2026-01-01' }, trail: [], createdAt: new Date(), updatedAt: new Date() })
+  }
+}

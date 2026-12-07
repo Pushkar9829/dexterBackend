@@ -51,7 +51,7 @@ const KINDS = {
       clfStatus: z.enum(CLF_STATUS),
       clfAmount: zPaise.refine((n) => n > 0, 'CLF amount must be greater than 0'),
       paymentType: z.enum(CLF_PAYMENT_TYPES),
-      paymentDate: zDate,
+      paymentDate: zDate.optional(),
       transactionDate: zDate.optional(),
       transferTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
       settlementBank: zText(80).min(2),
@@ -72,7 +72,7 @@ const KINDS = {
     body: z.object({
       ...siteRef,
       paymentType: z.enum(SD_PAYMENT_TYPES),
-      paymentDate: zDate,
+      paymentDate: zDate.optional(),
       transactionDate: zDate.optional(),
       transferTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
       txnNumber: z.string().trim().min(4).max(40),

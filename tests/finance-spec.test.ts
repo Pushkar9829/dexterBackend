@@ -6,7 +6,7 @@ import { Franchise } from '../src/modules/franchises/model.js'
 import { FranchiseGroup } from '../src/modules/finance/groups.js'
 import { Site } from '../src/modules/sites/model.js'
 import { User } from '../src/modules/users/model.js'
-import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
+import { EMAIL, P, api, auth, login, mapSiteAccounts, useSeededDb } from './helpers.js'
 
 useSeededDb()
 
@@ -18,6 +18,7 @@ beforeAll(async () => {
   ;[fin, adm, su, mis, fr, legal] = [t[0]!, t[1]!, t[2]!, t[3]!, t[4]!, t[5]!]
   const s = (await Site.findOne({ operational: true }).sort({ siteId: -1 }).lean())!
   site = { siteId: s.siteId, atmId: s.atmId, frId: s.frId }
+  await mapSiteAccounts()
   await StoredFile.create({ fileId: 'FILE-S-0001', originalName: 'slip.pdf', mimeType: 'application/pdf', size: 10, sha256: 'x', storageKey: 'k', provider: 'local', uploadedBy: 'USR-005', uploadedByName: 'Priya Nair' })
 })
 

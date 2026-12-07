@@ -1,3 +1,4 @@
+import { ifscRouter } from './modules/finance/accountMap.js'
 import express, { Router } from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
@@ -77,6 +78,7 @@ export function createApp() {
   api.use(authenticate)
   api.use('/rbac', rbacRouter) // /rbac/me open to all roles; the rest is security-admin only
   api.use('/categories', categoriesRouter)
+  api.use('/ifsc', ifscRouter()) // IFSC → bank / branch (UAT 07.12 §6)
   api.use('/files', filesRouter)
   api.use('/notifications', notificationsRouter)
   api.use('/my/devices', myDevicesRouter) // any signed-in user (before the franchise-only /my router)

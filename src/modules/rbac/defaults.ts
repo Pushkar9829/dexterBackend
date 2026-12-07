@@ -56,7 +56,7 @@ export function defaultModuleRights(): ModuleRights {
   })
   r.Finance = row({
     'Finance Team': ['View', 'Create', 'Edit', 'Approve', 'Reject', 'Export', 'Import', 'Download', 'Print'],
-    'Sub-Admin': ['View', 'Export', 'Download'],
+    'Sub-Admin': ['View', 'Create', 'Edit', 'Export', 'Download', 'Print'],
     'MIS Team': ['View', 'Create', 'Export', 'Download', 'Print'],
     'Project Head': VD,
     // field roles have no finance work (menu hides Finance & Accounts too)

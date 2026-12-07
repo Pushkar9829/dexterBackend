@@ -40,6 +40,7 @@ const itemBody = z.object({
   mobile: z.string().trim().max(20).optional(),
   email: z.string().trim().max(120).optional(),
   gstin: z.string().trim().max(20).optional(),
+  amount: z.number().int().min(0).optional(),
 })
 categoriesRouter.post('/:key', requireMasterAccess(), requireAction('Create'), validate({ params: keyParam, body: itemBody }), async (req, res) => {
   const key = req.valid.params.key
@@ -101,6 +102,20 @@ categoriesRouter.post('/:key/:code/toggle', requireMasterAccess(), requireAction
     c.active = !c.active
     await c.save(sess())
     await audit({ entity: 'Category', ref: `${key}/${c.code}`, action: 'Status changed', before: { active: !c.active }, after: { active: c.active } })
+    return c.toObject()
+  })
+  res.json(doc)
+})
+/** Edit an item's details (name, description, category, contact, SD plan amount …); the code never changes. */
+categoriesRouter.patch('/:key/:code', requireMasterAccess(), requireAction('Edit'), validate({ params: keyParam.extend({ code: z.string().max(20) }), body: itemBody.omit({ code: true }).partial() }), async (req, res) => {
+  const { key, code } = req.valid.params
+  const doc = await withTransaction(async () => {
+    const c = await Category.findOne({ key, code: code.toUpperCase() }, null, sess())
+    if (!c) throw notFound('Category item')
+    const before = c.toObject()
+    Object.assign(c, req.valid.body)
+    await c.save(sess())
+    await audit({ entity: 'Category', ref: `${key}/${c.code}`, action: 'Category item edited', before, after: c.toObject() })
     return c.toObject()
   })
   res.json(doc)

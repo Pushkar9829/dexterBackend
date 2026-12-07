@@ -74,6 +74,8 @@ export type Hooks<D> = {
    * "paid ≤ net payable" holds against the overridden net. Runs on create / update / correct; throw badRequest.
    */
   check?: (data: D, ctx: { site?: SiteLite; existing?: FinRecord<D> }) => Promise<void> | void
+  /** Checks before a record goes to approval (e.g. the site's account mapping must exist). Throw badRequest. */
+  beforeSubmit?: (rec: FinRecord<D>) => Promise<void> | void
   /** Extra checks right before approval (e.g. uniqueness against approved records). */
   beforeApprove?: (rec: FinRecord<D>) => Promise<void> | void
   /** Side effects on approval inside the same transaction; returned object is merged into `ext`. */
@@ -278,7 +280,9 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
     return withTransaction(async () => {
       const doc = await load(id)
       if (doc.locked || doc.status === 'Approved') throw conflict(`${def.label} ${id} is approved and locked — request a correction`, 'LOCKED')
-      if (doc.status === 'Submitted' || doc.status === 'Verified') throw conflict(`${def.label} ${id} is awaiting approval — it cannot be edited now`, 'INVALID_STATE')
+      // UAT 07.12.2026 §4: entries stay editable until the final (Admin) approval. An edit after submit keeps the record
+      // in the queue but sends it back to the first check (Finance verification is cleared and done again).
+      const pending = doc.status === 'Submitted' || doc.status === 'Verified'
       const { atmId, siteId, overrides: ovr, overrideReason, ...raw } = patch as any
       rejectComputed(raw)
       const before = doc.toObject()
@@ -297,7 +301,10 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
       doc.markModified('overrides')
       if (site) Object.assign(doc, { siteId: site.siteId, atmId: site.atmId, frId: (data as any).franchiseId ?? site.frId })
       if (doc.status === 'Rejected') doc.status = 'Draft'
-      doc.trail.push(trail('Edited'))
+      if (pending) {
+        if (doc.status === 'Verified') Object.assign(doc, { status: 'Submitted', verifiedBy: undefined, verifiedByName: undefined, verifiedAt: undefined })
+        doc.trail.push(trail('Edited before approval', 'Back to the first check'))
+      } else doc.trail.push(trail('Edited'))
       if (ov.changed) doc.trail.push(overrideTrail(ov.overrides, overrideReason))
       await doc.save(sess())
       await audit({ entity: `Finance:${def.key}`, ref: id, action: `${def.label} edited`, before, after: doc.toObject() })
@@ -309,6 +316,7 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
     return withTransaction(async () => {
       const doc = await load(id)
       if (!['Draft', 'Rejected'].includes(doc.status)) throw conflict(`${def.label} ${id} is ${doc.status}`, 'INVALID_STATE')
+      if (hooks.beforeSubmit) await hooks.beforeSubmit(doc.toObject() as FinRecord<D>)
       doc.status = 'Submitted'
       doc.submittedBy = currentActor().userId
       doc.trail.push(trail(def.twoStage ? 'Submitted for Finance verification' : 'Submitted for approval'))

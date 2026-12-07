@@ -73,12 +73,16 @@ sitesRouter.get('/pending-activities', requireMasterAccess(...ALL_PARTS), valida
 // Site directory for every staff role (Operations / MIS / field / engineers need ATM → site resolution).
 // Only non-confidential identity fields — no investment, accounts, legal or mapping data (Master Data stays restricted).
 const DIRECTORY_FIELDS = { _id: 0, siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1, modelNo: 1, state: 1, district: 1, location: 1, operational: 1 } as const
-sitesRouter.get('/directory', requireAction('View'), validate({ query: z.object({ q: z.string().optional(), frId: z.string().optional(), siteType: z.string().optional() }) }), async (req, res) => {
-  const q = req.query as { q?: string; frId?: string; siteType?: string }
+sitesRouter.get('/directory', requireAction('View'), validate({ query: z.object({ q: z.string().optional(), frId: z.string().optional(), siteType: z.string().optional(), by: z.enum(['atm', 'site']).optional() }) }), async (req, res) => {
+  const q = req.query as { q?: string; frId?: string; siteType?: string; by?: 'atm' | 'site' }
   const filter: Record<string, unknown> = {}
   if (q.frId) filter.frId = q.frId
   if (q.siteType) filter.siteType = q.siteType
-  if (q.q) {
+  // UAT 07.12.2026 §5: an ATM ID field searches ATM IDs only and a Site ID field Site IDs only (no cross-matching)
+  if (q.q && q.by) {
+    const rx = new RegExp(`^${escapeRegex(q.q.trim())}`, 'i')
+    filter[q.by === 'atm' ? 'atmId' : 'siteId'] = rx
+  } else if (q.q) {
     const rx = new RegExp(escapeRegex(q.q), 'i')
     filter.$or = [{ siteId: rx }, { atmId: rx }, { location: rx }]
   }
@@ -117,7 +121,7 @@ const accountBody = z.object({
   bank: z.string().trim().min(2).max(80),
   holder: z.string().trim().min(2).max(150),
   accountNo: z.string().regex(/^\d{9,18}$/, 'Account number: 9-18 digits'),
-  ifsc: z.string().regex(/^[A-Z]{4}0[A-Z0-9]{6}$/, 'Invalid IFSC'),
+  ifsc: z.string().regex(/^[A-Z]{4}[A-Z0-9]{7}$/, 'Invalid IFSC'),
   branch: z.string().trim().min(2).max(100),
 })
 sitesRouter.put('/:siteId/account', requireMasterAccess('finance'), requireAction('Edit'), validate({ body: accountBody }), async (req, res) => {
