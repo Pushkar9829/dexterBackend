@@ -17,7 +17,7 @@ const account = z
     bank: text(80).default(''),
     accountName: text(80).min(2, 'Account name: at least 2 characters'),
     accountNo: z.string().trim().regex(/^\d{6,18}$/, 'Account number: 6-18 digits'),
-    ifsc: z.string().trim().toUpperCase().refine((v) => v === '' || IFSC_RE.test(v), 'IFSC format AAAA0XXXXXX').default(''),
+    ifsc: z.string().trim().toUpperCase().refine((v) => v === '' || IFSC_RE.test(v), 'IFSC: 11 characters (4 letters + 7 letters or digits)').default(''),
     purpose: z.enum(ACCOUNT_PURPOSES),
   })
   .strict()

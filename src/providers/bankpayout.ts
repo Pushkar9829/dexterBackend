@@ -104,7 +104,7 @@ export class DevBankPayout implements BankPayoutProvider {
     return refs.map((ref) => {
       const item = req?.items.find((i) => i.ref === ref)
       if (!item) return { ref, status: 'Pending', at }
-      if (this.failRefs.has(ref) || !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(item.ifsc)) return { ref, status: 'Failed', reason: 'Beneficiary account / IFSC rejected by bank', at }
+      if (this.failRefs.has(ref) || !/^[A-Z]{4}[A-Z0-9]{7}$/.test(item.ifsc)) return { ref, status: 'Failed', reason: 'Beneficiary account / IFSC rejected by bank', at }
       const utr = `DEVN${createHash('sha1').update(`${providerRef}|${ref}`).digest('hex').slice(0, 14).toUpperCase()}`
       return { ref, status: 'Credited', utr, at }
     })

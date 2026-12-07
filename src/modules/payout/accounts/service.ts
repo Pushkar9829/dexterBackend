@@ -13,7 +13,7 @@ import { PayoutBatch, PayoutLine } from '../monthly/model.js'
 import { BeneficiaryAccount, TlRule, TlShare, type BeneficiaryDoc, type BeneficiaryType, type TlRuleDoc } from './model.js'
 
 export const PAN_RE = /^[A-Z]{5}\d{4}[A-Z]$/
-export const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/
+export const IFSC_RE = /^[A-Z]{4}[A-Z0-9]{7}$/
 export const ACC_RE = /^\d{9,18}$/
 const TIER_OF: Partial<Record<BeneficiaryType, 'Franchise' | 'Master' | 'Super Master'>> = { Franchisee: 'Franchise', MF: 'Master', 'Super MF': 'Super Master' }
 export const teamLeader = (id: string) => TEAM_LEADERS.find((t) => t.id === id)

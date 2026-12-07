@@ -6,11 +6,11 @@ import { bindFiles } from '../files/access.js'
 import { StoredFile } from '../files/model.js'
 
 export const PAN_RE = /^[A-Z]{5}\d{4}[A-Z]$/
-export const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/
+export const IFSC_RE = /^[A-Z]{4}[A-Z0-9]{7}$/
 export const ACC_RE = /^\d{9,18}$/
 export const UTR_RE = /^[A-Z0-9]{8,22}$/
 export const zPan = z.string().trim().toUpperCase().regex(PAN_RE, 'PAN format AAAAA9999A')
-export const zIfsc = z.string().trim().toUpperCase().regex(IFSC_RE, 'IFSC format AAAA0XXXXXX')
+export const zIfsc = z.string().trim().toUpperCase().regex(IFSC_RE, 'IFSC: 11 characters (4 letters + 7 letters or digits)')
 export const zAcc = z.string().trim().regex(ACC_RE, 'Account number: 9-18 digits')
 export const zUtr = z.string().trim().toUpperCase().regex(UTR_RE, 'UTR: 8-22 letters / digits')
 export const zMobile = z.string().trim().regex(/^[6-9]\d{9}$/, 'Mobile: 10 digits')

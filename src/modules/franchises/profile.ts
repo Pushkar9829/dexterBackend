@@ -20,7 +20,7 @@ export const isMaskedValue = (v: unknown) => typeof v === 'string' && (/[•*]/.
 
 export const PAN_RX = /^[A-Z]{5}\d{4}[A-Z]$/
 export const GSTIN_RX = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/
-export const IFSC_RX = /^[A-Z]{4}0[A-Z0-9]{6}$/
+export const IFSC_RX = /^[A-Z]{4}[A-Z0-9]{7}$/
 export const PIN_RX = /^[1-9]\d{5}$/
 export const ACCOUNT_RX = /^\d{6,18}$/
 

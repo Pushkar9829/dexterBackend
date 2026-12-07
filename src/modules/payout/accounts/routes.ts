@@ -22,7 +22,7 @@ const benBody = z.object({
   bank: z.string().trim().min(2).max(80),
   holder: z.string().trim().min(2).max(120),
   accountNo: z.string().trim().regex(svc.ACC_RE, 'Account number: 9-18 digits'),
-  ifsc: z.string().trim().toUpperCase().regex(svc.IFSC_RE, 'IFSC format AAAA0XXXXXX'),
+  ifsc: z.string().trim().toUpperCase().regex(svc.IFSC_RE, 'IFSC: 11 characters (4 letters + 7 letters or digits)'),
   accountType: z.enum(['Current', 'Savings']),
   documentFileId: z.string().optional(),
   effectiveFrom: zDate,

@@ -56,7 +56,7 @@ const txt = (v: unknown) => (typeof v === 'string' ? v.trim() : v === undefined 
 const MOBILE_10 = /^[6-9]\d{9}$/
 const EMAIL_RX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 const PIN_RX = /^\d{6}$/
-const IFSC_RX = /^[A-Z]{4}0[A-Z0-9]{6}$/
+const IFSC_RX = /^[A-Z]{4}[A-Z0-9]{7}$/
 
 /** Unit form step 1 required fields (Sumit 8d8afe2 pages/onboarding/wizard/validate.ts STEP1_REQUIRED). */
 const UNIT_STEP1_REQUIRED: [string, string][] = [

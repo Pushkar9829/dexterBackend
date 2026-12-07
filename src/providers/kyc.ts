@@ -36,7 +36,7 @@ export class DevKycProvider implements KycProvider {
   async verifyBank(input: BankCheckInput): Promise<BankCheckResult> {
     this.calls.unshift({ kind: 'bank', at: new Date() })
     const ref = `bank-dev-${createHash('sha1').update(input.accountNo + input.ifsc).digest('hex').slice(0, 10)}`
-    const ok = /^\d{9,18}$/.test(input.accountNo) && /^[A-Z]{4}0[A-Z0-9]{6}$/.test(input.ifsc)
+    const ok = /^\d{9,18}$/.test(input.accountNo) && /^[A-Z]{4}[A-Z0-9]{7}$/.test(input.ifsc)
     return { ok, accountExists: ok, nameMatch: ok ? score(`${input.accountNo}|${input.name.toLowerCase()}`) : 0, providerRef: ref, checkedAt: new Date(), error: ok ? undefined : 'Account number / IFSC invalid' }
   }
 }

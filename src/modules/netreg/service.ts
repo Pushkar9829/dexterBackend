@@ -30,7 +30,7 @@ const RX = {
   gst: /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/,
   pin: /^[1-9]\d{5}$/,
   account: /^\d{9,18}$/,
-  ifsc: /^[A-Z]{4}0[A-Z0-9]{6}$/,
+  ifsc: /^[A-Z]{4}[A-Z0-9]{7}$/,
   date: /^\d{4}-\d{2}-\d{2}$/,
 }
 export type FieldErrors = Partial<Record<keyof NetRegForm | `doc:${string}`, string>>
