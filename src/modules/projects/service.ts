@@ -17,6 +17,9 @@ import {
   type ActorRole, type ChecklistEntry, type ChecklistItem, type EntryStage, type InstallDoc, type InstallEngineers, type InstallPhoto, type Lifecycle, type PhotoStage, type ProjectDoc, type StageKey,
 } from './model.js'
 import { checkPhoto, photoFacts, photoSummary } from './photoChecks.js'
+import { recomputeSteps } from '../sites/flow.js'
+import { loiVerified } from '../sites/lifecycle.js'
+import { ApnaApp } from '../apnaapp/model.js'
 import { inScope, scopeOfActor } from './roles.js'
 import { completionStepsFor, getProjectSettings, mandatoryStagesFor, type InstallStageKey, type ProjectSettings } from './settings.js'
 
@@ -123,7 +126,8 @@ export const isBlocked = (site: SiteDoc, install?: InstallDoc) =>
 export function lifecycleOf(p: Pick<ProjectDoc, 'closure' | 'startDate' | 'targetDate'>, site: SiteDoc, install?: InstallDoc, opts: { steps?: string[]; cfg?: Pick<typeof DEFAULT_CHECKLISTS, 'readiness' | 'equipment'> } = {}): Lifecycle {
   if (p.closure?.status === 'Archived') return 'Archived'
   if (p.closure?.status === 'Closed') return 'Closed'
-  if (completionOf(site, opts.steps).complete && (!install || install.status === 'Approved')) return 'Completed'
+  // UAT 08.12 §7.6: installation + first transaction + Apna App (step `final`) completes the project; Legal / Finance stay open as tasks
+  if (site.steps?.final?.status === 'Completed' || (completionOf(site, opts.steps).complete && (!install || install.status === 'Approved'))) return 'Completed'
   if (!p.startDate && !install) return 'Pipeline'
   return pendingOf(site, install, opts.cfg).length ? 'Incomplete' : 'Active'
 }
@@ -293,8 +297,12 @@ type Cfg = Pick<typeof DEFAULT_CHECKLISTS, 'readiness' | 'equipment'>
 const items = (cfg: Cfg, stage: 'readiness' | 'equipment') => cfg[stage].filter((i) => i.active)
 export const activePhotos = (r: Pick<InstallDoc, 'photos'>, stage?: PhotoStage, itemKey?: string) => r.photos.filter((p) => !p.deleted && !p.replacedById && (!stage || p.stage === stage) && (!itemKey || p.itemKey === itemKey))
 
+/** Documentation rows that come after the first transaction (UAT §7.6) — not counted until they are done. */
+export const AFTER_FIRST_TXN_DOCS = ['apnaApp']
 export function stageCounts(r: InstallDoc, stage: EntryStage, cfg: Cfg) {
-  const keys = stage === 'documentation' ? DOC_FIELDS.map((d) => d.key) : items(cfg, stage).filter((i) => i.mandatory).map((i) => i.key)
+  // UAT §7.6: Apna App registration follows the first transaction, so it never blocks the installation submission;
+  // Project Completed still waits for it (lifecycle.projectCompleted).
+  const keys = stage === 'documentation' ? DOC_FIELDS.map((d) => d.key).filter((k) => !AFTER_FIRST_TXN_DOCS.includes(k) || isDone(r.documentation?.[k]?.status)) : items(cfg, stage).filter((i) => i.mandatory).map((i) => i.key)
   const entries = keys.map((k) => r[stage]?.[k] ?? blank())
   const applicable = entries.filter((e) => !isNA(e.status))
   const done = applicable.filter((e) => isDone(e.status)).length
@@ -313,6 +321,7 @@ export function liveSources(site?: Pick<SiteDoc, 'legal' | 'payout' | 'account' 
   for (const [k, legal] of [['loi', 'LOI'], ['affidavit', 'Affidavit'], ['agreement', 'Agreement']] as const) if (site.legal?.[legal]?.final === 'Complete') documentation[k] = 'Legal'
   if (site.payout?.status === 'Mapped') documentation.payout = 'Finance'
   if (site.account?.approval === 'Approved') documentation.wla = 'Finance'
+  if ((site as { apnaShared?: boolean }).apnaShared) documentation.apnaApp = 'Apna App register'
   const readiness: Record<string, string> = {}
   if (site.tis?.verification === 'Verified' || site.steps?.tis?.status === 'Completed') readiness[TIS_ITEM] = 'TIS register'
   return { documentation, readiness }
@@ -378,11 +387,20 @@ async function contactOf(id?: string, name?: string): Promise<ContactOf> {
   if (!e && name) e = (await Employee.findOne({ name, status: 'Active' }).lean()) ?? undefined
   return e ? { employeeId: e.employeeId, name: e.name, email: e.email, mobile: e.mobile ?? '', designation: e.designation } : null
 }
-const SITE_LIVE_FIELDS = { siteId: 1, siteType: 1, legal: 1, payout: 1, account: 1, tis: 1, 'steps.tis': 1 } as const
+const SITE_LIVE_FIELDS = { siteId: 1, atmId: 1, siteType: 1, legal: 1, payout: 1, account: 1, tis: 1, 'steps.tis': 1 } as const
+/** Site with the live link flags the installation reads (Apna App login shared for the site's ATM). */
+async function liveSite(siteId: string) {
+  const site = await Site.findOne({ siteId }, SITE_LIVE_FIELDS, sess()).lean<SiteDoc>()
+  if (!site) return site
+  const apna = site.atmId ? await ApnaApp.findOne({ atmId: site.atmId }, { sharedStatus: 1 }, sess()).lean() : null
+  return { ...site, apnaShared: apna?.sharedStatus === 'Shared' } as SiteDoc & { apnaShared: boolean }
+}
+/** Documentation items whose status comes from another module: they can't be marked Complete by hand. */
+export const LINKED_DOC_ITEMS: Record<string, string> = { loi: 'Legal › LOI', affidavit: 'Legal › Affidavit', agreement: 'Legal › Agreement', wla: 'Site master › WLA account approval', payout: 'Finance › Payout account mapping', apnaApp: 'Franchise › Apna App registration' }
 
 /** Computed view of an installation record (stage states, completion, current stage, validation, live links, contacts). */
 export async function decorate(raw: InstallDoc, forFranchise = false, ctx: { settings?: ProjectSettings } = {}) {
-  const [cfg, settings, site] = await Promise.all([getChecklists(), ctx.settings ?? getProjectSettings(), Site.findOne({ siteId: raw.siteId }, SITE_LIVE_FIELDS).lean<SiteDoc>()])
+  const [cfg, settings, site] = await Promise.all([getChecklists(), ctx.settings ?? getProjectSettings(), liveSite(raw.siteId)])
   const r = withLiveEntries(raw, site)
   const mandatory = mandatoryStagesFor(settings, site?.siteType)
   const stages = STAGES.map((s) => ({ ...s, state: stageState(r, s.key, cfg), mandatory: s.key === 'info' || s.key === 'final' || mandatory.includes(s.key as InstallStageKey) }))
@@ -445,12 +463,29 @@ async function staffOf(r: Pick<InstallDoc, 'crmExecutiveId' | 'executiveId' | 'c
   return { crm: crm ?? null, pe: pe ?? null }
 }
 
+/**
+ * Site Master step 2 "Project Mapping (Project ID, Site ID, Type, Plan)": complete once the project record exists for a
+ * site that carries its project type and plan, i.e. when the installation starts.
+ */
+async function completeProjectMapping(siteId: string, projectId: string, installId: string) {
+  const s = await Site.findOne({ siteId }, null, sess())
+  const prev = s?.steps?.projectMapping
+  if (!s || prev?.status === 'Completed' || !projectId || !s.projectType || !s.plan) return
+  const next = { ...(prev ?? { assignedTo: '' }), status: 'Completed' as const, since: new Date(), updatedAt: new Date(), updatedBy: currentActor().name, remark: `Project ${projectId} · ${s.projectType} · ${s.plan} (installation ${installId})` }
+  s.steps = { ...s.steps, projectMapping: next }
+  s.markModified('steps')
+  await s.save(sess())
+  await audit({ entity: 'Site', ref: siteId, action: 'Step "projectMapping" updated', before: { projectMapping: prev }, after: { projectMapping: next } })
+}
+
 /** §5.2 — never creates a duplicate: returns the running record if the site already has one. */
 export async function startInstallation(siteRef: string, input: { executive: string; crmExecutive: string; targetDate: string }) {
   return withTransaction(async () => {
     const site = await resolveSite(siteRef)
     const existing = await SiteInstallation.findOne({ siteId: site.siteId, status: { $ne: 'Approved' } }, null, sess()).lean()
     if (existing) return { record: existing, existed: true }
+    // UAT 08.12 mandatory gate: no project / installation work before the signed LOI is uploaded and verified
+    if (!loiVerified(site)) throw conflict(`Site installation for ${site.siteId} is locked until the signed LOI is uploaded and verified in Legal (UAT 08.12 LOI gate).`, 'LOI_NOT_VERIFIED', { siteId: site.siteId })
     const pe = await resolveExecutive(input.executive, 'Project Executive')
     const crmE = await resolveExecutive(input.crmExecutive, 'CRM Executive')
     const cfg = await getChecklists()
@@ -483,6 +518,8 @@ export async function startInstallation(siteRef: string, input: { executive: str
       await s.save(sess())
     }
     const p = await ensureProject(site.siteId)
+    await completeProjectMapping(site.siteId, p.projectId, installId)
+    await recomputeSteps(site.siteId)
     if (!p.executiveId) {
       // the Site Master's assigned Project Executive follows the installation's executive when none is set yet
       p.ownership.unshift({ at: new Date(), by: currentActor().name, field: 'Project Executive', from: p.executive, to: `${pe.name} (${pe.employeeId})`, reason: `Assigned on installation start ${installId}` })
@@ -505,7 +542,7 @@ export async function startInstallation(siteRef: string, input: { executive: str
   })
 }
 
-export async function updateEntry(installId: string, stage: EntryStage, key: string, next: Partial<Pick<ChecklistEntry, 'status' | 'value' | 'franchiseRemark'>>, role: ActorRole, frId?: string) {
+export async function updateEntry(installId: string, stage: EntryStage, key: string, next: Partial<Pick<ChecklistEntry, 'status' | 'value' | 'vendor' | 'deliveryDate' | 'franchiseRemark'>>, role: ActorRole, frId?: string) {
   return withTransaction(async () => {
     const r = await loadInstall(installId, frId)
     assertEditable(r)
@@ -515,13 +552,16 @@ export async function updateEntry(installId: string, stage: EntryStage, key: str
     if (!item) throw notFound('Checklist item')
     if (next.status && ck && !ck.statuses.includes(next.status) && !(ck.statuses.includes('Company name') && next.status !== 'N/A')) throw badRequest(`Status must be one of: ${ck.statuses.join(', ')}`, undefined, 'INVALID_STATUS')
     if (next.status && stage === 'documentation' && !['Pending', 'Submitted', 'Complete', 'N/A'].includes(next.status)) throw badRequest('Invalid documentation status', undefined, 'INVALID_STATUS')
+    // Site flow (08.12): LOI / Affidavit / Agreement / WLA / payout / Apna App are completed by their own module and are
+    // read here live — a hand-set "Complete" could say done while Legal or Finance still says pending.
+    if (stage === 'documentation' && next.status === 'Complete' && LINKED_DOC_ITEMS[key]) throw badRequest(`${item.label} is completed from ${LINKED_DOC_ITEMS[key]}; it updates here automatically once approved there`, { source: LINKED_DOC_ITEMS[key] }, 'LINKED_ITEM')
     const prev: ChecklistEntry = r[stage]?.[key] ?? blank()
     const statusChanged = next.status !== undefined && next.status !== prev.status
     const review: ItemReview = role === 'Franchise' && (prev.crmReview === 'Correction Requested' || (prev.crmReview === 'Verified' && statusChanged)) ? 'Not Reviewed' : prev.crmReview
     r[stage] = { ...r[stage], [key]: { ...prev, ...Object.fromEntries(Object.entries(next).filter(([, v]) => v !== undefined)), crmReview: review, updatedBy: currentActor().name, updatedAt: new Date() } }
     r.markModified(stage)
     if (r.status === 'Submitted by Franchise' && role === 'Franchise') r.status = 'In Progress'
-    const changes = [statusChanged ? `${prev.status} → ${next.status}` : '', next.value !== undefined && next.value !== prev.value ? `value "${next.value}"` : ''].filter(Boolean).join(', ')
+    const changes = [statusChanged ? `${prev.status} → ${next.status}` : '', next.value !== undefined && next.value !== prev.value ? `value "${next.value}"` : '', next.vendor !== undefined && next.vendor !== prev.vendor ? `vendor "${next.vendor}"` : '', next.deliveryDate !== undefined && next.deliveryDate !== prev.deliveryDate ? `delivery ${next.deliveryDate || '—'}` : ''].filter(Boolean).join(', ')
     if (changes || next.franchiseRemark) r.history.unshift(hist(role, `${item.label} updated`, changes || `Remark: ${next.franchiseRemark}`))
     await r.save(sess())
     await audit({ entity: 'SiteInstallation', ref: installId, action: `${stage}.${key} updated`, before: { [key]: prev }, after: { [key]: r[stage][key] } })
@@ -732,7 +772,7 @@ export async function submitForApproval(installId: string) {
   return withTransaction(async () => {
     const r = await loadInstall(installId)
     assertEditable(r)
-    const site = await Site.findOne({ siteId: r.siteId }, SITE_LIVE_FIELDS, sess()).lean<SiteDoc>()
+    const site = await liveSite(r.siteId)
     // documentation / TIS are re-read from Legal, Finance and the TIS register and saved with the submission
     const live = withLiveEntries(r.toObject() as InstallDoc, site)
     r.documentation = live.documentation
@@ -760,17 +800,20 @@ export async function submitForApproval(installId: string) {
 async function syncToSiteMaster(r: InstallDoc, cfg: Cfg) {
   const s = await Site.findOne({ siteId: r.siteId }, null, sess())
   if (!s) return
-  const before = { installation: s.installation, operational: s.operational, steps: { siteSetup: s.steps?.siteSetup, assetsDelivery: s.steps?.assetsDelivery, firstTxn: s.steps?.firstTxn } }
+  const before = { installation: s.installation, operational: s.operational, modelNo: s.modelNo, steps: { siteSetup: s.steps?.siteSetup, assetsDelivery: s.steps?.assetsDelivery, firstTxn: s.steps?.firstTxn } }
   const by = currentActor().name
   const step = (st: StepState | undefined, done: boolean): StepState | undefined => (st && done ? { ...st, status: 'Completed', since: st.status === 'Completed' ? st.since : new Date(), updatedAt: new Date(), updatedBy: by, remark: `Synced from approved installation ${r.installId} v${r.versions.length}` } : st)
   const rc = stageCounts(r, 'readiness', cfg)
   const ec = stageCounts(r, 'equipment', cfg)
   s.installation = 'Completed'
   if (r.activation.cashLive === 'Live') s.operational = true
+  // the ATM make picked in Equipment (ATM Machine Type) fills the Site Master model when it is still blank
+  const make = r.equipment?.atm_type?.value?.trim()
+  if (make && !s.modelNo) s.modelNo = make
   s.steps = { ...s.steps, siteSetup: step(s.steps.siteSetup, rc.done === rc.total)!, assetsDelivery: step(s.steps.assetsDelivery, ec.done === ec.total)!, firstTxn: step(s.steps.firstTxn, r.activation.cashLive === 'Live')! }
   s.markModified('steps')
   await s.save(sess())
-  await audit({ entity: 'Site', ref: r.siteId, action: 'Approved installation synced', before, after: { installation: s.installation, operational: s.operational, steps: { siteSetup: s.steps.siteSetup, assetsDelivery: s.steps.assetsDelivery, firstTxn: s.steps.firstTxn } } })
+  await audit({ entity: 'Site', ref: r.siteId, action: 'Approved installation synced', before, after: { installation: s.installation, operational: s.operational, modelNo: s.modelNo, steps: { siteSetup: s.steps.siteSetup, assetsDelivery: s.steps.assetsDelivery, firstTxn: s.steps.firstTxn } } })
 }
 
 /** Admin approves (lock + version + Site Master sync) or rejects (returned for correction). Maker-checker vs the submitter. */
@@ -808,6 +851,7 @@ export async function adminDecision(installId: string, decision: 'Approved' | 'R
     r.history.unshift(hist('Admin', `Admin approved · data locked (v${r.versions.length})`, remarks || undefined))
     await r.save(sess())
     await syncToSiteMaster(r.toObject(), await getChecklists())
+    await recomputeSteps(r.siteId)
     await audit({ entity: 'SiteInstallation', ref: installId, action: `Installation approved and locked (v${r.versions.length})`, detail: remarks || undefined })
     await emitWorkflow({ module: 'Site Installation', event: 'Approve', refId: installId, frId: r.frId, vars: { ...varsFor(r, fr.name), Current_Status: 'Approved' } })
     await notifyRecipients({ module: 'Site Installation', refId: installId, text: `Final approval: ${r.siteId} installation approved`, recipients: fr.recipients, push: true })

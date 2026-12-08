@@ -4,6 +4,7 @@ import { sess, withTransaction } from '../../../db/transaction.js'
 import { currentActor } from '../../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../../lib/errors.js'
 import { audit } from '../../audit/service.js'
+import { setPayout } from '../../sites/service.js'
 import { bindFiles } from '../../files/access.js'
 import { StoredFile } from '../../files/model.js'
 import { TEAM_LEADERS } from '../../../seed/frontendData.js'
@@ -131,6 +132,10 @@ export async function decideBeneficiary(accountId: string, approve: boolean, opt
     acc.history.push(trail(approve ? 'Approved' : 'Rejected', opts.note))
     await acc.save(sess())
     await audit({ entity: 'PayoutBeneficiary', ref: accountId, action: approve ? 'Beneficiary account approved' : 'Beneficiary account rejected', detail: opts.note, after: { status: acc.status, kycVerified: acc.kycVerified } })
+    // An approved franchisee account for an ATM is that site's payout account: map it on the Site Master so SD / CLF
+    // (account-mapping gate), the franchise site master and the lifecycle all see the same account.
+    if (approve && acc.beneficiaryType === 'Franchisee' && acc.siteId)
+      await setPayout(acc.siteId, { bank: acc.bank, accountNo: acc.accountNo, ifsc: acc.ifsc }, { approvedVia: `Beneficiary account ${acc.accountId}`, maker: acc.maker })
     return acc.toObject()
   })
 }

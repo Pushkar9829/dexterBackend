@@ -27,7 +27,7 @@ async function sumIn(candidates: string[], field: string, filter: Record<string,
 
 export async function staffSummary() {
   const monthAgo = new Date(Date.now() - 30 * DAY)
-  const [users, usersPrev, franchises, sites, operational, legal, installs, apps, kyc, claims, broadcasts, wfOpen, workOpen] = await Promise.all([
+  const [users, usersPrev, franchises, sites, operational, legal, installs, apps, kyc, claims, broadcasts, wfOpen, workOpen, frPending] = await Promise.all([
     User.countDocuments({ status: 'Active', role: { $ne: 'Franchisee' } }),
     User.countDocuments({ status: 'Active', role: { $ne: 'Franchisee' }, createdAt: { $lt: monthAgo } }),
     Franchise.countDocuments({ status: 'Active' }),
@@ -41,12 +41,14 @@ export async function staffSummary() {
     Broadcast.countDocuments({ status: 'Pending Approval' }),
     Task.countDocuments({ status: { $in: ['Pending', 'In Progress', 'Overdue'] } }),
     WorkTask.countDocuments({ status: { $ne: 'Closed' } }),
+    // franchises created from applications wait for the network approval (Admin approvals › Franchises)
+    Franchise.countDocuments({ status: 'Pending Approval' }),
   ])
   const complaintsOpen = await countIn(['complaints'], { status: 'Open' })
   const cbrOpen = await countIn(['cbr_records'], { status: { $in: ['Pending Verification', 'Returned for Correction', 'Pending Approval'] } })
   const eodOpen = await countIn(['eod_records'], { status: { $in: ['In Progress', 'Pending Verification', 'Returned for Correction', 'Verified', 'Pending Approval'] } })
   const loadingOpen = await countIn(['cash_loading_records'], { status: { $in: ['Pending Verification', 'Returned for Correction', 'Pending Approval'] } })
-  const pendingApprovals = legal + installs + apps + kyc + claims + broadcasts
+  const pendingApprovals = legal + installs + apps + kyc + claims + broadcasts + frPending
   const activities = await AuditLog.find({ category: { $in: ['data', 'workflow'] } }, { at: 1, action: 1, entity: 1, ref: 1, outcome: 1, 'actor.name': 1 }).sort('-at').limit(10).lean()
   return {
     kpis: [
@@ -57,7 +59,7 @@ export async function staffSummary() {
       { key: 'atms', title: 'Total ATMs', value: sites, caption: `${operational} operational` },
       { key: 'tasks', title: 'Active Tasks', value: wfOpen + workOpen, caption: `${workOpen} work items · ${wfOpen} workflow` },
     ],
-    approvals: { legal, installations: installs, applications: apps, kyc, expenseClaims: claims, broadcasts },
+    approvals: { legal, installations: installs, applications: apps, franchises: frPending, kyc, expenseClaims: claims, broadcasts },
     tickets: [
       { name: 'Complaints', value: complaintsOpen },
       { name: 'CBR', value: cbrOpen },

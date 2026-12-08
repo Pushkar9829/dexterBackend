@@ -1,4 +1,5 @@
 import { Router, type Response } from 'express'
+import { recomputeByRef } from '../sites/flow.js'
 import { z } from 'zod'
 import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
@@ -176,6 +177,7 @@ apnaAppRouter.post('/', requireRight('Franchise', 'Create'), validate({ body: cr
     const [d] = await ApnaApp.create([{ ...b, appId, passwordHash, passwordSetAt: new Date(), passwordSetBy: actor.name, createdBy: actor.name, updatedBy: actor.name }], sess())
     const plain = view(d!.toObject() as any)
     await audit({ entity: 'ApnaApp', ref: appId, action: 'Apna app registration created', after: plain })
+    await recomputeByRef({ atmId: d!.atmId })
     return plain
   })
   res.status(201).json(out)
@@ -196,6 +198,7 @@ apnaAppRouter.patch('/:id', requireRight('Franchise', 'Edit'), validate({ body: 
     await d.save(sess())
     const after = view(d.toObject() as any)
     await audit({ entity: 'ApnaApp', ref: d.appId, action: passwordHash ? 'Apna app registration updated (password reset)' : 'Apna app registration updated', before, after })
+    await recomputeByRef({ atmId: d.atmId })
     return after
   })
   res.json(out)

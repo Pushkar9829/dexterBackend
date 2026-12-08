@@ -1,4 +1,6 @@
 import { sess, withTransaction } from '../../db/transaction.js'
+import { recomputeByRef, recomputeSteps } from '../sites/flow.js'
+import { afterLegalChange } from '../sites/lifecycle.js'
 import { currentActor, getContext } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { DAY } from '../../lib/misc.js'
@@ -60,6 +62,8 @@ export async function syncSiteLegal(siteId: string, kind: DocKind, patch: Partia
   }
   await s.save(sess())
   await audit({ entity: 'Site', ref: siteId, action: `Legal ${key} synced from Legal workspace`, before: { [key]: prev }, after: { [key]: next } })
+  await recomputeSteps(siteId)
+  if (key === 'LOI') await afterLegalChange(siteId)
 }
 
 /** The per-site sequence: a document can be submitted only after the previous one in LOI → AFF → AGR → KYC → PVC is approved. */
@@ -532,6 +536,7 @@ export async function createPvc(input: Omit<PvcDoc, 'pvcId' | 'siteId' | 'atmId'
     const [doc] = await LegalPvc.create([{ ...input, ...sf, siteLoi: input.siteLoi ?? `LOI-${sf.siteId}`, franchiseName: input.franchiseName || (await franchiseName(sf.frId)), pvcId, deleted: false, createdBy: currentActor().userId }], sess())
     await logEvent({ ref: pvcId, siteId: sf.siteId, event: 'Created', outcome: input.status, context: `PVC ${input.pvcDate || '—'} → ${input.expiryDate || '—'}` })
     await audit({ entity: 'LegalPvc', ref: pvcId, action: 'PVC record created', after: doc!.toObject() })
+    await recomputeByRef({ siteId: doc!.siteId, atmId: doc!.atmId })
     return doc!.toObject()
   })
 }
@@ -550,6 +555,7 @@ export async function updatePvc(pvcId: string, patch: Partial<PvcDoc>) {
     await d.save(sess())
     await logEvent({ ref: pvcId, siteId: d.siteId, event: 'Updated', outcome: d.status, context: Object.keys(rest).join(', ') })
     await audit({ entity: 'LegalPvc', ref: pvcId, action: 'PVC record updated', before, after: d.toObject() })
+    await recomputeByRef({ siteId: d.siteId, atmId: d.atmId })
     return d.toObject()
   })
 }
@@ -572,6 +578,7 @@ export async function requestPvcModification(pvcId: string, reason: string) {
     await d.save(sess())
     await logEvent({ ref: pvcId, siteId: d.siteId, event: 'PVC_MODIFICATION_REQUESTED', outcome: 'Pending', context: `${before} → Pending (version ${d.versions.length} kept)`, note: reason })
     await audit({ entity: 'LegalPvc', ref: pvcId, action: 'PVC modification requested (unlocked)', detail: reason, before: { status: before }, after: { status: d.status } })
+    await recomputeByRef({ siteId: d.siteId, atmId: d.atmId })
     return d.toObject()
   })
 }

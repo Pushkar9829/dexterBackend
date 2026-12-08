@@ -137,7 +137,7 @@ export const DOC_STATUSES = ['Pending', 'Submitted', 'Complete', 'N/A'] as const
 export const INSTALL_STATUSES = ['In Progress', 'Submitted by Franchise', 'Correction Requested', 'Pending Admin Approval', 'Rejected by Admin', 'Approved', 'Reopened'] as const
 export type InstallStatus = (typeof INSTALL_STATUSES)[number]
 
-export type ChecklistEntry = { status: string; value?: string; franchiseRemark?: string; crmReview: ItemReview; crmRemark?: string; updatedBy?: string; updatedAt?: Date; /** Set when the status is read live from its source module (Legal / Finance / TIS register). */ linked?: string }
+export type ChecklistEntry = { status: string; value?: string; franchiseRemark?: string; /** UAT 08.12 §7.3/§7.4: responsible vendor + delivery date (equipment / installation sequence). */ vendor?: string; deliveryDate?: string; crmReview: ItemReview; crmRemark?: string; updatedBy?: string; updatedAt?: Date; /** Set when the status is read live from its source module (Legal / Finance / TIS register). */ linked?: string }
 export type InstallPhoto = {
   photoId: string
   stage: PhotoStage

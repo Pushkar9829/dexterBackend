@@ -9,10 +9,12 @@ import { Franchise } from '../franchises/model.js'
 import { raiseAlert } from '../security/service.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import {
-  COMPLETION_STEPS, LEGAL_DOCS, Site,
+  COMPLETION_STEPS, LEGAL_DOCS, Site, tisWorksOpen,
   type AccountMapping, type EngineerAssignment, type SettlementStatus, type LegalDocKey, type LegalTrack, type ManagerAssignment, type PayoutMapping, type SiteDoc, type StepStatus, type TisDetails,
 } from './model.js'
 import { stepAllowed } from './projection.js'
+import { recomputeSteps } from './flow.js'
+import { afterLegalChange, assertLoiVerified, openSiteTasks } from './lifecycle.js'
 
 type Part = Exclude<MasterAccess, 'none'>
 
@@ -44,6 +46,11 @@ export async function createSite(input: CreateSiteInput) {
       sess(),
     )
     await audit({ entity: 'Site', ref: site!.siteId, action: 'Site created', after: site!.toObject() })
+    // The franchise's ATM count follows its mapped sites (never lowered here: a manually entered higher count stays).
+    const mapped = await Site.countDocuments({ frId: input.frId }).session(sess().session ?? null)
+    await Franchise.updateOne({ frId: input.frId }, { $max: { atms: mapped } }, sess())
+    await openSiteTasks(site!.siteId) // UAT 08.12: LOI, Agreement, Affidavit, Settlement, Payout, Site docs, CLF, cash register
+    await recomputeSteps(site!.siteId)
     await emitWorkflow({ module: 'Master Data', event: 'Submit', refId: site!.siteId, frId: input.frId, vars: { Site_ID: site!.siteId, ATM_ID: atmId, Franchise_Name: fr.name, Current_Status: 'Created' }, nextAction: { title: `Complete project mapping for ${site!.siteId}`, dueHours: 72 } })
     return site!.toObject()
   })
@@ -129,9 +136,9 @@ export async function decideAccount(siteId: string, decision: 'Approved' | 'Reje
     s.account.approval = decision
     s.account.settlement = decision === 'Approved' ? 'Active' : 'Stopped'
     s.account.decidedBy = currentActor().userId
-    if (decision === 'Approved' && s.steps.accountMapping) s.steps = { ...s.steps, accountMapping: { ...s.steps.accountMapping, status: 'Completed', updatedAt: new Date(), updatedBy: currentActor().name } }
-    s.markModified('steps')
     await s.save(sess())
+    // Account Mapping completes only when the WLA account is approved AND the payout account is mapped (sites/flow)
+    await recomputeSteps(siteId)
     await audit({ entity: 'Site', ref: siteId, action: `Account mapping ${decision.toLowerCase()}`, detail: remark, before: { account: before }, after: { account: s.toObject().account } })
     await emitWorkflow({ module: 'Finance', event: decision === 'Approved' ? 'Approve' : 'Reject', refId: `${siteId}/account`, frId: s.frId, vars: { Site_ID: siteId, ATM_ID: s.atmId, Current_Status: decision } })
     return s.toObject()
@@ -196,6 +203,7 @@ export async function setPayout(siteId: string, p: Omit<PayoutMapping, 'status'>
     if (opts.approvedVia) {
       applyPayout(s, { ...p, requestedBy: opts.maker, approvedBy: a.userId, approvedVia: opts.approvedVia })
       await s.save(sess())
+      await recomputeSteps(siteId)
       await audit({ entity: 'Site', ref: siteId, action: 'Payout mapping changed', detail: `Approved via ${opts.approvedVia}`, after: { payout: s.toObject().payout } })
       return s.toObject()
     }
@@ -227,6 +235,7 @@ export async function decidePayout(siteId: string, decision: 'Approved' | 'Rejec
     if (decision === 'Approved') applyPayout(s, { bank: req.bank, accountNo: req.accountNo, ifsc: req.ifsc, requestedBy: req.requestedBy, approvedBy: a.userId })
     s.payoutRequest = undefined
     await s.save(sess())
+    if (decision === 'Approved') await recomputeSteps(siteId)
     await audit({ entity: 'Site', ref: siteId, action: `Payout mapping change ${decision.toLowerCase()}`, detail: remark, before: { payout: before, payoutRequest: req }, after: { payout: s.toObject().payout } })
     await emitWorkflow({ module: 'Finance', event: decision === 'Approved' ? 'Approve' : 'Reject', refId: `${siteId}/payout`, frId: s.frId, vars: { Site_ID: siteId, ATM_ID: s.atmId, Current_Status: `Payout mapping ${decision.toLowerCase()}` } })
     return s.toObject()
@@ -241,6 +250,7 @@ export async function setEngineer(siteId: string, e: Omit<EngineerAssignment, 'a
     if (s.engineer) s.engineerHistory.push({ ...(before.engineer as EngineerAssignment), removedOn: new Date(), removedBy: actor.name })
     s.engineer = { ...e, assignedOn: new Date().toISOString().slice(0, 10), assignedBy: actor.name }
     await s.save(sess())
+    await recomputeSteps(siteId)
     await audit({ entity: 'Site', ref: siteId, action: 'Engineer assigned', before: { engineer: before.engineer }, after: { engineer: s.toObject().engineer } })
     return s.toObject()
   })
@@ -259,11 +269,20 @@ export async function setManager(siteId: string, m: Omit<ManagerAssignment, 'map
 }
 
 export async function setTis(siteId: string, tis: TisDetails) {
+  await assertLoiVerified(siteId, 'TIS work')
   return withTransaction(async () => {
     const s = await load(siteId)
     const before = s.toObject()
+    // UAT 08.12 §7.1/§7.2: once works are itemised, TIS is verified only after the SFR and every applicable work are done
+    if (tis.verification === 'Verified' && tis.works && Object.keys(tis.works).length) {
+      const open = tisWorksOpen(tis)
+      if (tis.sfr?.status !== 'Done') throw badRequest('Complete the Site Feasibility Report (SFR) before verifying TIS', undefined, 'SFR_PENDING')
+      if (open.length) throw badRequest(`TIS works still open: ${open.join(', ')}`, { open }, 'TIS_WORKS_OPEN')
+    }
     s.tis = tis
+    s.markModified('tis')
     await s.save(sess())
+    await recomputeSteps(siteId)
     await audit({ entity: 'Site', ref: siteId, action: 'TIS details updated', before: { tis: before.tis }, after: { tis: s.toObject().tis } })
     return s.toObject()
   })
@@ -320,6 +339,8 @@ export async function updateLegal(siteId: string, doc: LegalDocKey, patch: Parti
       s.markModified('steps')
     }
     await s.save(sess())
+    await recomputeSteps(siteId)
+    if (doc === 'LOI') await afterLegalChange(siteId)
     await audit({ entity: 'Site', ref: siteId, action: `Legal ${doc} updated`, before: { [doc]: prev }, after: { [doc]: next } })
     if (patch.verification === 'Verified' || patch.verification === 'Rejected' || patch.verification === 'Re-upload Required')
       await emitWorkflow({ module: 'Legal', event: patch.verification === 'Verified' ? 'Approve' : 'Reject', refId: `${siteId}/${doc}`, frId: s.frId, vars: { Site_ID: siteId, ATM_ID: s.atmId, Current_Status: patch.verification } })

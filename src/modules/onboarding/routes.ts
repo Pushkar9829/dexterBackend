@@ -71,7 +71,7 @@ onboardingRouter.post('/applications/:id/decision', requireRight('Onboarding', '
   res.json(await svc.setApplicationStatus(p(req.params.id), req.valid.body.decision, req.valid.body.reason))
 })
 
-onboardingRouter.post('/applications/:id/start-installation', requireRight('Onboarding', 'Edit'), validate({ body: z.object({ siteId: z.string().trim().regex(/^[A-Za-z0-9-]{4,40}$/, 'Site ID: 4–40 letters, digits or hyphens'), atmId: z.string().trim().regex(/^[A-Za-z0-9]{4,20}$/, 'ATM ID: 4–20 letters or digits') }) }), async (req, res) => {
+onboardingRouter.post('/applications/:id/start-installation', requireRight('Onboarding', 'Edit'), validate({ body: z.object({ siteId: z.string().trim().regex(/^[A-Za-z0-9-]{4,40}$/, 'Site ID: 4–40 letters, digits or hyphens'), atmId: z.string().trim().regex(/^[A-Za-z0-9]{4,20}$/, 'ATM ID: 4–20 letters or digits'), executive: z.string().trim().min(1, 'Select the Project Executive'), crmExecutive: z.string().trim().min(1, 'Select the CRM Executive'), targetDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Target date: YYYY-MM-DD') }) }), async (req, res) => {
   res.json(await svc.startSiteInstallation(p(req.params.id), req.valid.body))
 })
 onboardingRouter.post('/applications/:id/provision', requireRight('Onboarding', 'Approve'), async (req, res) => {

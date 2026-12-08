@@ -7,6 +7,7 @@ import { corsOrigins, env } from './config/env.js'
 import { dbState, pingDb } from './db/connection.js'
 import { logger } from './lib/logger.js'
 import { auditMutations } from './middleware/audit.js'
+import { liveMutations, liveRouter } from './modules/live/index.js'
 import { stripMutationIds } from './middleware/stripIds.js'
 import { authenticate } from './middleware/auth.js'
 import { requestContext } from './middleware/context.js'
@@ -58,6 +59,7 @@ export function createApp() {
   app.use(`${env.API_PREFIX}/webhooks`, express.raw({ type: () => true, limit: '2mb' }))
   app.use(express.json({ limit: '1mb' }))
   app.use(auditMutations)
+  app.use(liveMutations(env.API_PREFIX))
   app.use(stripMutationIds)
 
   const api = Router()
@@ -76,6 +78,7 @@ export function createApp() {
 
   // everything below requires a live session
   api.use(authenticate)
+  api.use('/live', blockFranchisee, liveRouter()) // real-time change feed (SSE) for the staff web panel
   api.use('/rbac', rbacRouter) // /rbac/me open to all roles; the rest is security-admin only
   api.use('/categories', categoriesRouter)
   api.use('/ifsc', ifscRouter()) // IFSC → bank / branch (UAT 07.12 §6)

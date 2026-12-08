@@ -198,6 +198,7 @@ describe('contacts, notifications, reminders, test e-mail', () => {
   it('reminders are sent before and on the due date, once each', async () => {
     await api().put(`${P}/installations/rules`).set(auth(admin)).send({ reminders: { beforeDueDays: 2, onDue: true, franchiseReminder: true } }).expect(200)
     const s = await freeSite(2)
+    await verifyLoi(s.siteId)
     const st = await api().post(`${P}/installations`).set(auth(ph)).send({ site: s.siteId, executive: 'EMP-010', crmExecutive: 'EMP-005', targetDate: '2027-03-31' })
     const t = await Task.findOne({ refId: st.body.record.installId, status: 'Pending' }).lean()
     const due = new Date(t!.dueAt).getTime()
@@ -235,6 +236,7 @@ describe('site identity, completion rules, live documentation', () => {
     expect((await api().post(`${P}/sites`).set(auth(ph)).send({ ...base, siteId: 'SITE-UP-9803', atmId: 'DXUP98003' })).status).toBe(201)
     const got = await api().get(`${P}/sites/SITE-UP-9801`).set(auth(ph))
     expect(got.body.site).toMatchObject({ city: 'Lucknow', loiNumber: 'LOI/UP/2026/9801' })
+    await verifyLoi('SITE-UP-9801')
     const st = await api().post(`${P}/installations`).set(auth(ph)).send({ site: 'LOI/UP/2026/9801', executive: 'EMP-010', crmExecutive: 'EMP-005', targetDate: '2027-03-31' })
     expect(st.body.record.siteId).toBe('SITE-UP-9801')
   })
@@ -288,3 +290,8 @@ describe('new installation auto-fetch', () => {
     expect((await api().get(`${P}/installations/site-info`).query({ ref: 'NOPE-0000' }).set(auth(ph))).body.error.code).toBe('SITE_NOT_FOUND')
   })
 })
+
+async function verifyLoi(siteId: string) {
+  const { Site } = await import('../src/modules/sites/model.js')
+  await Site.updateOne({ siteId }, { $set: { 'legal.LOI.upload': 'Uploaded', 'legal.LOI.verification': 'Verified', 'legal.LOI.final': 'Complete' } })
+}

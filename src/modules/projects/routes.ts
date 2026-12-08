@@ -195,7 +195,7 @@ installationsRouter.post('/', requireInstall('Start'), validate({ body: z.object
   const out = await svc.startInstallation(req.valid.body.site, req.valid.body)
   res.status(out.existed ? 200 : 201).json(out)
 })
-const entryBody = z.object({ status: z.string().trim().min(1).max(40).optional(), value: z.string().max(150).optional(), franchiseRemark: z.string().max(500).optional() }).strict()
+const entryBody = z.object({ status: z.string().trim().min(1).max(40).optional(), value: z.string().max(150).optional(), vendor: z.string().trim().max(100).optional(), deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).or(z.literal('')).optional(), franchiseRemark: z.string().max(500).optional() }).strict()
 installationsRouter.patch('/:id/entries/:stage/:key', requireInstall('Edit'), installInScope, validate({ params: z.object({ id: z.string(), stage: z.enum(ENTRY_STAGES), key: z.string().max(40) }), body: entryBody.omit({ franchiseRemark: true }) }), async (req, res) => {
   res.json(await svc.updateEntry(req.valid.params.id, req.valid.params.stage, req.valid.params.key, req.valid.body, 'CRM'))
 })

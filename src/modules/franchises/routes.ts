@@ -6,6 +6,8 @@ import { validate } from '../../lib/validate.js'
 import { requireRight, scopeFilter } from '../../middleware/rbac.js'
 import { OnboardingApplication } from '../onboarding/model.js'
 import { Site } from '../sites/model.js'
+import { SiteInstallation } from '../projects/model.js'
+import { User } from '../users/model.js'
 import { ENTITY_TYPES, Franchise, KYC_STATUSES, NETWORK_STATUSES, PARENT_KINDS, TIERS } from './model.js'
 import * as svc from './service.js'
 import { dossierBody } from './dossier.js'
@@ -86,9 +88,13 @@ franchisesRouter.get('/', requireRight('Franchise', 'View'), validate({ query: l
   const page = await paginate(Franchise, filter, q, { defaultSort: '-updatedAt', projection: { mappingHistory: 0, entityHistory: 0, statusHistory: 0 } })
   // Each franchise's ATMs (Site ID + ATM ID), so the list can show one row per ATM.
   const frIds = page.items.map((f) => (f as { frId: string }).frId)
-  const sites = frIds.length ? await Site.find({ frId: { $in: frIds } }, { siteId: 1, atmId: 1, frId: 1, _id: 0 }).sort({ siteId: 1 }).lean() : []
-  const byFr = new Map<string, { siteId: string; atmId: string }[]>()
-  for (const s of sites) byFr.set(s.frId, [...(byFr.get(s.frId) ?? []), { siteId: s.siteId, atmId: s.atmId }])
+  const sites = frIds.length ? await Site.find({ frId: { $in: frIds } }, { siteId: 1, atmId: 1, frId: 1, location: 1, district: 1, state: 1, _id: 0 }).sort({ siteId: 1 }).lean() : []
+  // Project cash live date per ATM (from the site installation's activation), for the master data list.
+  const installs = sites.length ? await SiteInstallation.find({ siteId: { $in: sites.map((s) => s.siteId) } }, { siteId: 1, 'activation.cashLive': 1, 'activation.cashLiveDate': 1, _id: 0 }).lean() : []
+  const live = new Map(installs.map((i) => [i.siteId, i.activation?.cashLive === 'Live' ? i.activation.cashLiveDate || '' : '']))
+  type SiteRow = { siteId: string; atmId: string; location?: string; district?: string; state?: string; cashLiveDate?: string }
+  const byFr = new Map<string, SiteRow[]>()
+  for (const s of sites) byFr.set(s.frId, [...(byFr.get(s.frId) ?? []), { siteId: s.siteId, atmId: s.atmId, location: s.location, district: s.district, state: s.state, cashLiveDate: live.get(s.siteId) || undefined }])
   const gst = await gstOfFranchises(frIds)
   res.json({ ...page, items: page.items.map((f) => ({ ...f, sites: byFr.get((f as { frId: string }).frId) ?? [], appGst: gst.get((f as { frId: string }).frId) })) })
 })
@@ -101,7 +107,9 @@ franchisesRouter.use('/change-requests', franchiseRequestsRouter)
 franchisesRouter.get('/:frId', requireRight('Franchise', 'View'), async (req, res) => {
   const f = await Franchise.findOne({ frId: String(req.params.frId), ...(await scopeFilter(req, 'frId')) }).select('+bank.accountNo').lean()
   if (!f) throw notFound('Franchise')
-  res.json({ ...viewFranchise(f, req.auth!.role), appGst: (await gstOfFranchises([f.frId])).get(f.frId) })
+  const creator = f.createdBy ? await User.findOne({ userId: f.createdBy }, { name: 1 }).lean<{ name?: string }>() : null
+  // createdBy holds the user id; the record shows the person's name
+  res.json({ ...viewFranchise(f, req.auth!.role), createdByName: creator?.name, appGst: (await gstOfFranchises([f.frId])).get(f.frId) })
 })
 franchisesRouter.get('/:frId/children', requireRight('Franchise', 'View'), async (req, res) => {
   res.json({ items: await svc.childrenOf(String(req.params.frId)) })

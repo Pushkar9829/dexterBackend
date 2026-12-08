@@ -390,6 +390,8 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
       }
       doc.trail.push(trail('Approved', note))
       await doc.save(sess())
+      // Site flow: an approved SD / CLF / account record can complete the site's Finance and Legal steps
+      if (doc.siteId) await (await import('../sites/flow.js')).recomputeSteps(doc.siteId)
       await audit({ entity: `Finance:${def.key}`, ref: id, action: `${def.label} approved`, detail: note, after: { status: 'Approved', version: doc.version, ext: doc.ext } })
       await emit(doc.toObject(), 'Approve')
       return doc.toObject()

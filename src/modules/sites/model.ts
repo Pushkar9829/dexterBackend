@@ -32,7 +32,27 @@ export type PayoutMapping = { bank: string; accountNo: string; ifsc: string; sta
 export type PayoutRequest = { bank: string; accountNo: string; ifsc: string; status: 'Pending'; requestedBy: string; requestedByName: string; requestedAt: Date }
 export type EngineerAssignment = { engineerId: string; name: string; mobile: string; type: string; assignedOn: string; assignedBy: string }
 export type ManagerAssignment = { managerId: string; name: string; empCode: string; mobile: string; email: string; department: string; reportingManager: string; mappedOn: string }
-export type TisDetails = { createdBy: string; otherName?: string; responsible: string; createdOn: string; photos: number; verification: 'Pending' | 'Verified' | 'Rejected'; verifiedBy?: string; remarks?: string }
+export const HANDOVER_CHECKS = ['siteDetails', 'projectCompletion', 'firstTxn', 'clfLimit', 'cashRegister', 'documentsAccounts'] as const
+export type HandoverCheck = (typeof HANDOVER_CHECKS)[number]
+export type HandoverState = { status: 'Pending' | 'Completed'; alertAt: Date; operationsExecutive?: string; operationsExecutiveId?: string; assignedAt?: Date; assignedBy?: string; takenOverAt?: Date; takenOverBy?: string; checklist?: Partial<Record<HandoverCheck, boolean>>; remark?: string }
+/** UAT 08.12 §7.2: the eight TIS works (Back Room / Cabinet model decides which of the two applies). */
+export const TIS_WORKS = [
+  { key: 'backRoom', label: 'Back Room' }, { key: 'stand', label: 'Stand' }, { key: 'cabinet', label: 'Cabinet' }, { key: 'frontDoor', label: 'Front Door' },
+  { key: 'civil', label: 'Civil Work' }, { key: 'paint', label: 'Paint' }, { key: 'electrical', label: 'Electrical' }, { key: 'fabrication', label: 'Fabrication' },
+] as const
+export type TisWorkKey = (typeof TIS_WORKS)[number]['key']
+export const TIS_WORK_STATUSES = ['Pending', 'In Progress', 'Completed', 'N/A'] as const
+export type TisWork = { status: (typeof TIS_WORK_STATUSES)[number]; vendor?: string; remark?: string }
+/** UAT 08.12 §7.1: Site Feasibility Report — inspection + report upload; the TIS vendor is assigned from it. */
+export type SfrDetails = { status: 'Pending' | 'Done'; inspectedOn?: string; inspectedBy?: string; reportFileId?: string; reportName?: string; vendor?: string; remark?: string }
+export type TisDetails = { createdBy: string; otherName?: string; responsible: string; createdOn: string; photos: number; verification: 'Pending' | 'Verified' | 'Rejected'; verifiedBy?: string; remarks?: string; model?: 'Back Room' | 'Cabinet'; sfr?: SfrDetails; works?: Partial<Record<TisWorkKey, TisWork>> }
+/** Works that apply for the chosen model (Back Room model → no cabinet, Cabinet model → no back room). */
+export const tisWorksFor = (model?: TisDetails['model']) => TIS_WORKS.filter((w) => !(model === 'Back Room' && w.key === 'cabinet') && !(model === 'Cabinet' && w.key === 'backRoom'))
+/** Works still open (empty when no itemised works were recorded — legacy TIS records). */
+export function tisWorksOpen(t?: Pick<TisDetails, 'model' | 'works'> | null): string[] {
+  if (!t?.works || !Object.keys(t.works).length) return []
+  return tisWorksFor(t.model).filter((w) => !['Completed', 'N/A'].includes(t.works?.[w.key]?.status ?? 'Pending')).map((w) => w.label)
+}
 export type StepState = { status: StepStatus; assignedTo: string; since: Date; remark?: string; updatedAt?: Date; updatedBy?: string }
 export type LegalTrack = { upload: (typeof LEGAL_UPLOAD)[number]; verification: (typeof LEGAL_VERIFICATION)[number]; final: (typeof LEGAL_FINAL)[number]; fileId?: string; /** Original name of the stored file (from /files), shown on the Legal tab. */ fileName?: string; remark?: string; uploadedBy?: string; verifiedBy?: string; updatedAt?: Date; updatedBy?: string }
 
@@ -76,6 +96,10 @@ export type SiteDoc = {
   managerHistory: (ManagerAssignment & { removedOn: Date; removedBy?: string })[]
   franchiseHistory: { from: string; to: string; at: Date; by: string; transferId?: string; reason?: string }[]
   tis?: TisDetails
+  /** UAT 08.12 §12: the site is mapped in the Operations cash-loading register (last link of the CLF chain). */
+  cashRegister?: { mappedAt: Date; mappedBy: string; remark?: string }
+  /** UAT 08.12 §15–16: operations handover (alert on first transaction → takeover confirmed by Operations). */
+  handover?: HandoverState
   steps: Record<string, StepState>
   legal: Record<LegalDocKey, LegalTrack>
   installation: StepStatus
@@ -123,7 +147,9 @@ const SiteSchema = new Schema<SiteDoc>(
     manager: new Schema(ManagerSchema, { _id: false }),
     managerHistory: [new Schema({ ...ManagerSchema, removedOn: Date, removedBy: String }, { _id: false })],
     franchiseHistory: [{ _id: false, from: String, to: String, at: Date, by: String, transferId: String, reason: String }],
-    tis: new Schema({ createdBy: String, otherName: String, responsible: String, createdOn: String, photos: Number, verification: { type: String, enum: ['Pending', 'Verified', 'Rejected'] }, verifiedBy: String, remarks: String }, { _id: false }),
+    cashRegister: new Schema({ mappedAt: Date, mappedBy: String, remark: String }, { _id: false }),
+    handover: new Schema({ status: { type: String, enum: ['Pending', 'Completed'] }, alertAt: Date, operationsExecutive: String, operationsExecutiveId: String, assignedAt: Date, assignedBy: String, takenOverAt: Date, takenOverBy: String, checklist: { type: Schema.Types.Mixed }, remark: String }, { _id: false }),
+    tis: new Schema({ createdBy: String, otherName: String, responsible: String, createdOn: String, photos: Number, verification: { type: String, enum: ['Pending', 'Verified', 'Rejected'] }, verifiedBy: String, remarks: String, model: { type: String, enum: ['Back Room', 'Cabinet'] }, sfr: Schema.Types.Mixed, works: Schema.Types.Mixed }, { _id: false }),
     steps: { type: Schema.Types.Mixed, default: {} },
     legal: { type: Schema.Types.Mixed, default: {} },
     installation: { type: String, enum: STEP_STATUSES, default: 'Not Started' },

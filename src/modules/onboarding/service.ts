@@ -16,6 +16,9 @@ import { StoredFile } from '../files/model.js'
 import { Site } from '../sites/model.js'
 import { createSite } from '../sites/service.js'
 import { bizId } from '../projects/common.js'
+import { startInstallation } from '../projects/service.js'
+import { recomputeForFranchise, recomputeSteps } from '../sites/flow.js'
+import { loiVerified } from '../sites/lifecycle.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { KYC_DOCS, KycCase, OnboardingApplication, OnboardingEmployee, type AppStatus, type ApplicationDoc, type KycCaseDoc, type OnbEmployeeDoc } from './model.js'
 
@@ -270,7 +273,11 @@ export async function setApplicationStatus(appId: string, to: AppStatus, note?: 
     app.history.push({ at: new Date(), by: actor.name, byUserId: actor.userId, from, to, note })
     app.status = to
     await app.save(sess())
-    if (to === 'Approved') await provisionNetwork(app)
+    if (to === 'Approved') {
+      const network = await provisionNetwork(app)
+      await completeOnboardingStep(network.siteIds, appId)
+    for (const id of network.siteIds) await recomputeSteps(id)
+    }
     await audit({ entity: 'OnboardingApplication', ref: appId, action: `Application ${from} → ${to}`, detail: note, before: { status: from }, after: { status: to } })
     const event = to === 'Approved' ? 'Approve' : to === 'Rejected' ? 'Reject' : to === 'Under review' || to === 'Draft' ? 'Return' : 'Submit'
     await emitWorkflow({ module: 'Onboarding', event, refId: appId, vars: { Record_ID: appId, Franchise_Name: app.applicantName, Current_Status: to, Pending_Action: note }, nextAction: to === 'KYC pending' ? { title: `KYC verification for ${app.applicantName} (${app.kycCaseId})`, dueHours: 48 } : undefined })
@@ -344,12 +351,56 @@ export async function provisionNetwork(app: HydratedDocument<ApplicationDoc>) {
     }
   }
   skipped.push(...profileNotes) // site reasons first
+  await linkKycCase(app.kycCaseId, fr.frId)
   const actor = currentActor()
   app.network = { frId: fr.frId, siteIds, skipped, at: new Date(), by: actor.userId, dossierCopied: true }
   app.markModified('network')
   await app.save(sess())
   await audit({ entity: 'OnboardingApplication', ref: app.appId, action: 'Network records created from approved application', detail: `${fr.frId}${siteIds.length ? ` · sites ${siteIds.join(', ')}` : ''}${skipped.length ? ` · skipped: ${skipped.map((x) => x.reason).join('; ')}` : ''}`, after: app.network })
   return app.network
+}
+
+/**
+ * Site Master step 1 "Franchise Onboarding (Registration, KYC, Basic info)" is done once the application is finally
+ * approved (registration + KYC approved). Sites created earlier at installation start carry it as Pending until then.
+ */
+async function completeOnboardingStep(siteIds: string[], appId: string) {
+  const by = currentActor().name
+  for (const siteId of siteIds) {
+    const site = await Site.findOne({ siteId }, null, sess())
+    const prev = site?.steps?.onboarding
+    if (!site || prev?.status === 'Completed') continue
+    const next = { ...(prev ?? { assignedTo: '' }), status: 'Completed' as const, since: new Date(), updatedAt: new Date(), updatedBy: by, remark: `Application ${appId} approved (registration + KYC)` }
+    site.steps = { ...site.steps, onboarding: next }
+    site.markModified('steps')
+    await site.save(sess())
+    await audit({ entity: 'Site', ref: siteId, action: 'Step "onboarding" updated', before: { onboarding: prev }, after: { onboarding: next }, detail: `From application ${appId}` })
+  }
+}
+
+/**
+ * The application's KYC case is opened before the franchise exists, so it has no franchiseId. When the franchise is
+ * created (final approval, or earlier when site installation starts) the case is linked to it and the franchise KYC
+ * follows the case: Approved → Verified, still under verification → In review. Later KYC decisions then reach the
+ * franchise through decideKyc.
+ */
+async function linkKycCase(caseId: string | undefined, frId: string) {
+  if (!caseId) return
+  const k = await KycCase.findOne({ caseId }, null, sess())
+  if (!k) return
+  if (!k.franchiseId) {
+    k.franchiseId = frId
+    await k.save(sess())
+  }
+  const kyc = k.status === 'Approved' ? 'Verified' : k.status === 'Under Verification' ? 'In review' : null
+  if (!kyc) return
+  const fr = await Franchise.findOne({ frId }, null, sess())
+  if (fr && fr.kyc !== kyc) {
+    const before = fr.kyc
+    fr.kyc = kyc
+    await fr.save(sess())
+    await audit({ entity: 'Franchise', ref: frId, action: 'KYC status changed', before: { kyc: before }, after: { kyc }, detail: `From KYC case ${caseId}` })
+  }
 }
 
 /**
@@ -421,10 +472,11 @@ export async function backfillDossiersFromApplications(): Promise<number> {
  * Site installation in parallel with KYC (client, 07.12.2026): once the admin has verified & approved a unit franchise
  * application (status KYC pending), installation can start before KYC / final approval. It creates the network
  * records now (franchise, status Pending Approval, and the site with the given Site ID + ATM ID, both required), so the
- * site shows in Site master and its installation steps can be worked. The final approval later finds network.frId set
+ * site shows in Site master, and opens the installation record (Projects › Site installation, Project Executive + CRM
+ * Executive + target date) so the six-stage workflow starts at once. The final approval later finds network.frId set
  * and creates nothing again.
  */
-export async function startSiteInstallation(appId: string, input: { siteId: string; atmId: string }) {
+export async function startSiteInstallation(appId: string, input: { siteId: string; atmId: string; executive: string; crmExecutive: string; targetDate: string }) {
   return withTransaction(async () => {
     const app = await loadApp(appId)
     if (app.type !== 'Franchise') throw badRequest('Site installation is for a unit franchise application', undefined, 'NOT_UNIT_APPLICATION')
@@ -439,13 +491,39 @@ export async function startSiteInstallation(appId: string, input: { siteId: stri
     app.markModified('form')
     const network = await provisionNetwork(app)
     if (!network.siteIds.includes(siteId)) throw badRequest(`The site could not be created: ${network.skipped.map((x) => x.reason).join('; ') || 'unknown reason'}`, undefined, 'SITE_NOT_CREATED')
+    // UAT 08.12 LOI gate: the site (and its Legal / Finance / Onboarding tasks) exists now, but the installation record
+    // (Projects › Site installation) opens only once the signed LOI is uploaded and verified. The staff picked here are
+    // kept and used then (openPendingInstallation). startInstallation never duplicates a running record.
     const actor = currentActor()
-    app.network = { ...network, installation: { siteId, atmId, at: new Date(), by: actor.name } } as typeof app.network
+    const staff = { executive: input.executive, crmExecutive: input.crmExecutive, targetDate: input.targetDate }
+    const site = await Site.findOne({ siteId }, { legal: 1 }, sess()).lean()
+    if (loiVerified(site)) {
+      const { record } = await startInstallation(siteId, staff)
+      app.network = { ...network, installation: { siteId, atmId, installId: record.installId, at: new Date(), by: actor.name, openedAt: new Date() } } as typeof app.network
+    } else app.network = { ...network, installation: { siteId, atmId, at: new Date(), by: actor.name, pending: staff } } as typeof app.network
     app.markModified('network')
     await app.save(sess())
-    await audit({ entity: 'OnboardingApplication', ref: appId, action: 'Site installation started', detail: `Site ${siteId} · ATM ${atmId} · franchise ${network.frId} (KYC continues in parallel)` })
+    const inst = app.network!.installation!
+    await audit({ entity: 'OnboardingApplication', ref: appId, action: inst.installId ? 'Site installation started' : 'Site created — installation locked until the LOI is verified', detail: `Site ${siteId} · ATM ${atmId} · franchise ${network.frId}${inst.installId ? ` · installation ${inst.installId}` : ' · LOI task opened for Legal'} (KYC continues in parallel)` })
     return app.toObject()
   })
+}
+
+/**
+ * UAT 08.12 "LOI Signed, Uploaded & Verified → Project Initiation": opens the installation a start-installation request
+ * left pending (LOI gate) with the staff picked then. Called by Legal when a site's LOI becomes final Complete.
+ */
+export async function openPendingInstallation(siteId: string) {
+  const app = await OnboardingApplication.findOne({ 'network.installation.siteId': siteId, 'network.installation.pending': { $exists: true }, 'network.installation.installId': { $exists: false } }, null, sess())
+  if (!app?.network?.installation?.pending) return null
+  const p = app.network.installation.pending
+  const { record } = await startInstallation(siteId, p)
+  app.network = { ...app.network, installation: { ...app.network.installation, installId: record.installId, openedAt: new Date(), pending: undefined } } as typeof app.network
+  app.markModified('network')
+  await app.save(sess())
+  await audit({ entity: 'OnboardingApplication', ref: app.appId, action: 'Project initiated — LOI verified', detail: `Site ${siteId} · installation ${record.installId} opened for ${p.executive} / CRM ${p.crmExecutive}` })
+  await emitWorkflow({ module: 'Projects', event: 'Assign', refId: `${siteId}/project-initiation`, frId: app.network.frId, vars: { Site_ID: siteId, Current_Status: `LOI verified — project initiated (installation ${record.installId})` } })
+  return record.installId
 }
 
 /** Re-run provisioning for an approved application whose network records are missing (idempotent). */
@@ -642,6 +720,11 @@ export async function decideKyc(caseId: string, approve: boolean, reason?: strin
     k.status = approve ? 'Approved' : 'Resubmission requested'
     k.decision = { by: a.name, byUserId: a.userId, at: new Date(), reason }
     k.history.push({ at: new Date(), by: a.name, action: approve ? 'KYC approved' : 'Resubmission requested', detail: reason })
+    // A case opened from an application before its franchise existed: find the franchise through the application.
+    if (!k.franchiseId) {
+      const app = await OnboardingApplication.findOne({ kycCaseId: caseId, 'network.frId': { $exists: true } }, { network: 1 }, sess()).lean()
+      if (app?.network?.frId) k.franchiseId = app.network.frId
+    }
     await k.save(sess())
     if (k.franchiseId) {
       const fr = await Franchise.findOne({ frId: k.franchiseId }, null, sess())
@@ -652,6 +735,8 @@ export async function decideKyc(caseId: string, approve: boolean, reason?: strin
         await audit({ entity: 'Franchise', ref: fr.frId, action: 'KYC status changed', before: { kyc: before }, after: { kyc: fr.kyc } })
       }
     }
+    // an approved KYC case completes the sites' Legal › KYC track and re-checks their steps
+    if (k.franchiseId && approve) await recomputeForFranchise(k.franchiseId)
     await audit({ entity: 'KycCase', ref: caseId, action: approve ? 'KYC approved' : 'KYC resubmission requested', detail: reason })
     await emitWorkflow({ module: 'Onboarding', event: approve ? 'Approve' : 'Reject', refId: caseId, frId: k.franchiseId, vars: { Record_ID: caseId, Franchise_Name: k.applicant, Current_Status: k.status, Pending_Action: approve ? undefined : reason }, nextAction: approve ? undefined : { title: `Resubmit KYC documents (${caseId})`, dueHours: 72 } })
     return k.toObject()

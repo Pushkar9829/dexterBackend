@@ -101,17 +101,33 @@ describe('site installation in parallel with KYC (07.12)', () => {
     const c = await submit({ ...FORM, pinCode: '243001', panNumber: 'ABCDE1234F', dob: '1985-04-12', aadhaar: '123456789012', applicantName: 'Ravi Kumar' })
     expect(c.status, JSON.stringify(c.body)).toBe(201)
     const id = c.body.appId
-    const start = (body: Record<string, unknown>) => api().post(`${P}/onboarding/applications/${id}/start-installation`).set(auth(sub)).send(body)
+    const STAFF = { executive: 'Arjun Sethi', crmExecutive: 'Kiran Rao', targetDate: '2027-01-31' }
+    const start = (body: Record<string, unknown>) => api().post(`${P}/onboarding/applications/${id}/start-installation`).set(auth(sub)).send({ ...STAFF, ...body })
     // not before the admin approval
     expect((await start({ siteId: 'SIT-BRL-01', atmId: 'BRL00001' })).body.error.code).toBe('INVALID_STATE')
     await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(ph)).send({ status: 'KYC pending' }).expect(200)
-    // both IDs required
+    // both IDs and the installation staff are required
     expect((await start({ siteId: 'SIT-BRL-01' })).status).toBe(400)
+    expect((await start({ siteId: 'SIT-BRL-01', atmId: 'BRL00001', executive: '' })).status).toBe(400)
     const ok = await start({ siteId: 'SIT-BRL-01', atmId: 'brl00001' })
     expect(ok.status, JSON.stringify(ok.body)).toBe(200)
     expect(ok.body.status).toBe('KYC pending')
     expect(ok.body.network.siteIds).toEqual(['SIT-BRL-01'])
     expect(ok.body.network.installation).toMatchObject({ siteId: 'SIT-BRL-01', atmId: 'BRL00001' })
+    // UAT 08.12 LOI gate: the installation is held until Legal verifies the LOI, then opens by itself
+    const { SiteInstallation } = await import('../src/modules/projects/model.js')
+    expect(await SiteInstallation.findOne({ siteId: 'SIT-BRL-01' }).lean()).toBeNull()
+    expect(ok.body.network.installation.pending).toMatchObject({ executive: 'Arjun Sethi', crmExecutive: 'Kiran Rao', targetDate: '2027-01-31' })
+    await Site.updateOne({ siteId: 'SIT-BRL-01' }, { $set: { 'legal.LOI.upload': 'Uploaded', 'legal.LOI.verification': 'Verified', 'legal.LOI.final': 'Complete' } })
+    await (await import('../src/modules/sites/lifecycle.js')).afterLegalChange('SIT-BRL-01')
+    const opened = (await OnboardingApplication.findOne({ appId: id }).lean())!.network!.installation!
+    const ins = await SiteInstallation.findOne({ siteId: 'SIT-BRL-01' }).lean()
+    expect(ins).toMatchObject({ installId: opened.installId, status: 'In Progress', executive: 'Arjun Sethi', crmExecutive: 'Kiran Rao', targetDate: '2027-01-31' })
+    // the application's KYC case is linked to the new franchise, which shows KYC In review
+    const { Franchise } = await import('../src/modules/franchises/model.js')
+    const linked = await KycCase.findOne({ caseId: (await OnboardingApplication.findOne({ appId: id }).lean())!.kycCaseId }).lean()
+    expect(linked!.franchiseId).toBe(ok.body.network.frId)
+    expect((await Franchise.findOne({ frId: ok.body.network.frId }).lean())!.kyc).toBe('In review')
     const site = await Site.findOne({ siteId: 'SIT-BRL-01' }).lean()
     expect(site!.frId).toBe(ok.body.network.frId)
     expect(site!.atmId).toBe('BRL00001')
@@ -127,6 +143,8 @@ describe('site installation in parallel with KYC (07.12)', () => {
     await api().post(`${P}/onboarding/kyc/${caseId}/verify`).set(auth(legal)).expect(200)
     await api().patch(`${P}/onboarding/kyc/${caseId}`).set(auth(legal)).send({ checklist: { panActive: true, aadhaarConsent: true, addressLegible: true, rentValid: true } }).expect(200)
     expect((await api().post(`${P}/onboarding/kyc/${caseId}/decision`).set(auth(legal)).send({ approve: true })).body.status).toBe('Approved')
+    // the KYC decision reaches the franchise created at installation
+    expect((await Franchise.findOne({ frId: ok.body.network.frId }).lean())!.kyc).toBe('Verified')
     const fin = await api().post(`${P}/onboarding/applications/${id}/decision`).set(auth(ph)).send({ decision: 'Approved' })
     expect(fin.status, JSON.stringify(fin.body)).toBe(200)
     expect(fin.body.network.frId).toBe(ok.body.network.frId)

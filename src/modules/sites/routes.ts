@@ -8,9 +8,11 @@ import { requireAction, requireMasterAccess } from '../../middleware/rbac.js'
 import { BizProject } from '../projects/model.js'
 import { requireInstall } from '../projects/roles.js'
 import { assertLoiFree, saveProject } from '../projects/service.js'
-import { LEGAL_DOCS, LEGAL_FINAL, LEGAL_UPLOAD, LEGAL_VERIFICATION, STEP_STATUSES, Site } from './model.js'
+import { LEGAL_DOCS, LEGAL_FINAL, LEGAL_UPLOAD, LEGAL_VERIFICATION, STEP_STATUSES, Site, TIS_WORK_STATUSES, TIS_WORKS, type TisWorkKey } from './model.js'
 import { listProjection, projectSite } from './projection.js'
 import * as svc from './service.js'
+import { recomputeAll, recomputeSteps, stepReport } from './flow.js'
+import { assignHandover, confirmTakeover, lifecycleRows, lifecycleStatusOf, mapCashRegister } from './lifecycle.js'
 
 /**
  * Site Master (Master Data, spec §7–§12). Hidden from Operations / MIS / Field / Engineer / Franchisee / Sub-Admin
@@ -60,7 +62,8 @@ sitesRouter.get('/', requireMasterAccess(...ALL_PARTS), validate({ query: listQu
   const page = await paginate(Site, filter, q, { defaultSort: 'siteId', projection: listProjection(part(req)) })
   await svc.withAtmMapping(page.items)
   const lois = new Map((await BizProject.find({ siteId: { $in: page.items.map((s) => s.siteId) } }, { siteId: 1, loiNumber: 1 }).lean()).map((p) => [p.siteId, p.loiNumber]))
-  res.json({ ...page, access: part(req), items: page.items.map((s) => ({ ...projectSite(s, part(req)), loiNumber: lois.get(s.siteId) ?? '' })) })
+  const overall = await lifecycleStatusOf(page.items as never)
+  res.json({ ...page, access: part(req), items: page.items.map((s) => ({ ...projectSite(s, part(req)), loiNumber: lois.get(s.siteId) ?? '', lifecycleStatus: overall.get(s.siteId) })) })
 })
 /** Master Data overview / analytics — Admin and Project Head only ('full'). */
 sitesRouter.get('/overview', requireMasterAccess(), async (_req, res) => {
@@ -94,6 +97,38 @@ sitesRouter.get('/by-atm/:atmId', requireMasterAccess(...ALL_PARTS), async (req,
   if (!s) throw notFound('Site')
   await svc.withAtmMapping([s])
   res.json(projectSite(s, part(req)))
+})
+// UAT 08.12 Part 5: site lifecycle dashboard (one row per site, department cells, filters)
+sitesRouter.get('/lifecycle', requireMasterAccess(...ALL_PARTS), validate({ query: z.object({ frId: z.string().optional(), siteId: z.string().optional(), q: z.string().max(80).optional(), dept: z.string().max(40).optional(), executive: z.string().max(80).optional(), view: z.string().max(40).optional() }) }), async (req, res) => {
+  const items = await lifecycleRows(req.query as Record<string, string>)
+  res.json({ items, total: items.length })
+})
+// Site flow (08.12): every step re-derived from its owning module. Report (read-only) and re-check (forward-only save).
+sitesRouter.post('/recompute-steps', requireMasterAccess(), requireAction('Edit'), async (_req, res) => {
+  res.json(await recomputeAll())
+})
+sitesRouter.get('/:siteId/steps-check', requireMasterAccess(...ALL_PARTS), async (req, res) => {
+  const siteId = String(req.params.siteId)
+  const r = await stepReport(siteId)
+  if (!r) throw notFound('Site')
+  const [lifecycle] = await lifecycleRows({ siteId })
+  res.json({ items: r, lifecycle: lifecycle ?? null })
+})
+sitesRouter.post('/:siteId/recompute-steps', requireMasterAccess(...ALL_PARTS), requireAction('Edit'), async (req, res) => {
+  const siteId = String(req.params.siteId)
+  if (!(await Site.exists({ siteId }))) throw notFound('Site')
+  const out = await recomputeSteps(siteId)
+  res.json({ ...out, items: await stepReport(siteId) })
+})
+// UAT 08.12 §12 / §15 / §16: cash loading register, operations handover + takeover
+sitesRouter.post('/:siteId/cash-register', requireMasterAccess(...ALL_PARTS), requireAction('Edit'), validate({ body: z.object({ remark: z.string().trim().max(300).optional() }) }), async (req, res) => {
+  res.json({ site: await mapCashRegister(String(req.params.siteId), req.body.remark) })
+})
+sitesRouter.post('/:siteId/handover/assign', requireMasterAccess(...ALL_PARTS), requireAction('Edit'), validate({ body: z.object({ employeeId: z.string().trim().max(40).optional(), name: z.string().trim().min(2).max(80) }) }), async (req, res) => {
+  res.json({ site: await assignHandover(String(req.params.siteId), req.body) })
+})
+sitesRouter.post('/:siteId/handover/takeover', requireMasterAccess(...ALL_PARTS), requireAction('Approve'), validate({ body: z.object({ checklist: z.record(z.string(), z.boolean()), remark: z.string().trim().max(300).optional() }) }), async (req, res) => {
+  res.json({ site: await confirmTakeover(String(req.params.siteId), req.body.checklist, req.body.remark) })
 })
 sitesRouter.get('/:siteId', requireMasterAccess(...ALL_PARTS), async (req, res) => {
   const s = await Site.findOne({ siteId: String(req.params.siteId) }).lean()
@@ -166,7 +201,10 @@ sitesRouter.put(
   '/:siteId/tis',
   requireMasterAccess('project'),
   requireAction('Edit'),
-  validate({ body: z.object({ createdBy: z.string().min(1).max(60), otherName: z.string().max(100).optional(), responsible: z.string().min(2).max(100), createdOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), photos: z.number().int().min(0).max(100), verification: z.enum(['Pending', 'Verified', 'Rejected']), verifiedBy: z.string().max(100).optional(), remarks: z.string().max(500).optional() }) }),
+  validate({ body: z.object({ createdBy: z.string().min(1).max(60), otherName: z.string().max(100).optional(), responsible: z.string().min(2).max(100), createdOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), photos: z.number().int().min(0).max(100), verification: z.enum(['Pending', 'Verified', 'Rejected']), verifiedBy: z.string().max(100).optional(), remarks: z.string().max(500).optional(),
+    model: z.enum(['Back Room', 'Cabinet']).optional(),
+    sfr: z.object({ status: z.enum(['Pending', 'Done']), inspectedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), inspectedBy: z.string().max(100).optional(), reportFileId: z.string().max(80).optional(), reportName: z.string().max(200).optional(), vendor: z.string().max(100).optional(), remark: z.string().max(500).optional() }).optional(),
+    works: z.record(z.enum(TIS_WORKS.map((w) => w.key) as [TisWorkKey, ...TisWorkKey[]]), z.object({ status: z.enum(TIS_WORK_STATUSES), vendor: z.string().max(100).optional(), remark: z.string().max(300).optional() })).optional() }) }),
   async (req, res) => {
     res.json(projectSite(await svc.setTis(String(req.params.siteId), req.valid.body), part(req)))
   },
