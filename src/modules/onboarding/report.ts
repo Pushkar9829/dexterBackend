@@ -71,7 +71,7 @@ async function buildReport(a: AppLean | null, frId: string | undefined) {
   const { financeModel } = await import('../finance/engine.js')
   const [lc, installs, legalDocs, apnas, ...finLists] = await Promise.all([
     siteIds.length ? lifecycleRows(frId ? { frId } : { siteId: siteIds[0] }) : Promise.resolve([]),
-    SiteInstallation.find({ siteId: { $in: siteIds } }, { _id: 0, installId: 1, siteId: 1, atmId: 1, status: 1, approval: 1, locked: 1, activation: 1, targetDate: 1, executive: 1, crmExecutive: 1, startedAt: 1, approvedAt: 1, stages: 1, completion: 1 }).sort({ startedAt: -1 }).lean(),
+    SiteInstallation.find({ siteId: { $in: siteIds } }, { _id: 0, installId: 1, siteId: 1, atmId: 1, status: 1, approval: 1, locked: 1, activation: 1, targetDate: 1, executive: 1, crmExecutive: 1, engineers: 1, startedAt: 1, approvedAt: 1, stages: 1, completion: 1 }).sort({ startedAt: -1 }).lean(),
     LegalDocument.find({ siteId: { $in: siteIds } }, { _id: 0, docId: 1, siteId: 1, kind: 1, status: 1, dueDate: 1, createdAt: 1, updatedAt: 1, 'esign.status': 1, 'esign.signedAt': 1, couriers: 1 }).sort({ kind: 1, createdAt: 1 }).lean(),
     ApnaApp.find({ atmId: { $in: atmIds } }, { _id: 0, appId: 1, atmId: 1, sharedStatus: 1, createdAt: 1 }).lean(),
     ...FIN_KINDS.map((k) =>

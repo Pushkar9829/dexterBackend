@@ -47,6 +47,9 @@ const body = z.object({
   groupId: zText(20).optional(),
   groupPan: zText(10).optional(),
   remarks: zText(500).optional(),
+  /** client 10.12.2026: CLF return (date + UTR) on the same record */
+  returnDate: zDate.optional(),
+  returnUtr: zText(30).optional(),
 })
 export const clf = financeModule({
   key: 'clf',

@@ -66,7 +66,7 @@ export async function requireAccountMapping(siteId: string | undefined, what: st
   if (!siteId) return
   const a = await siteAccounts({ siteId })
   if (a && a.missing.length)
-    throw badRequest(`Map the ${a.missing.join(' and ')} of site ${a.siteId} (ATM ${a.atmId}) before submitting this ${what}. Finance & Accounts › Settlement account / Payout account.`, { missing: a.missing }, 'ACCOUNT_MAPPING_REQUIRED')
+    throw badRequest(`Map the ${a.missing.join(' and ')} of site ${a.siteId} (ATM ${a.atmId || 'not assigned yet'}) before submitting this ${what}. Finance & Accounts › Settlement account / Payout account.`, { missing: a.missing }, 'ACCOUNT_MAPPING_REQUIRED')
 }
 
 /** Site-wise master record of a franchise (§8): accounts + SD + CLF per site, never mixed between sites. */
