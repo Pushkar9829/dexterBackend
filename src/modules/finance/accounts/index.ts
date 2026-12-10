@@ -93,7 +93,7 @@ export const acChangeRequests = financeModule({
       const out: Record<string, string> = {}
       if (d.hasSettlementChange && d.settlementNew && rec.siteId) {
         await setAccount(rec.siteId, { type: 'Settlement', bank: d.settlementNew.bankName, holder: d.settlementNew.nameAsPerBank, accountNo: d.settlementNew.accountNumber, ifsc: d.settlementNew.ifscCode, branch: '' })
-        out.settlementSync = 'Site account mapping updated (pending Master Data approval)'
+        out.settlementSync = 'Site account mapping updated'
       }
       if (d.hasPayoutChange && d.payoutNew && rec.siteId) {
         await setPayout(rec.siteId, { bank: d.payoutNew.bankName, accountNo: d.payoutNew.accountNumber, ifsc: d.payoutNew.ifscCode }, { approvedVia: `A/C change request ${rec.recordId}`, maker: rec.createdBy })

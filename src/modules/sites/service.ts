@@ -5,7 +5,9 @@ import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { AuditLog } from '../audit/model.js'
 import { audit } from '../audit/service.js'
+import { Employee } from '../employees/model.js'
 import { Franchise } from '../franchises/model.js'
+import { Task } from '../workflow/model.js'
 import { raiseAlert } from '../security/service.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import {
@@ -25,13 +27,14 @@ async function load(siteId: string) {
   return s
 }
 
-export type CreateSiteInput = Pick<SiteDoc, 'siteId' | 'atmId' | 'frId' | 'projectType' | 'plan' | 'siteType' | 'machineType' | 'modelNo' | 'location' | 'address' | 'state' | 'district' | 'pin'> & { projectId?: string; investment?: number; city?: string }
+export type CreateSiteInput = Pick<SiteDoc, 'siteId' | 'atmId' | 'frId' | 'projectType' | 'plan' | 'siteType' | 'siteTypeDefaulted' | 'shopFormat' | 'machineType' | 'modelNo' | 'location' | 'address' | 'state' | 'district' | 'pin'> & { /** maker of the application the site came from */ createdBy?: string; projectId?: string; investment?: number; city?: string }
 
 /** Site ID is entered manually (§2) and ATM ID is the base for everything — both must be unique. */
 export async function createSite(input: CreateSiteInput) {
   return withTransaction(async () => {
-    const atmId = input.atmId.trim().toUpperCase()
-    if (await Site.findOne({ atmId }, { _id: 1 }, sess())) throw conflict(`ATM ID ${atmId} is already mapped to another site`, 'ATM_ID_TAKEN')
+    // ATM ID may be empty: it is entered at Tech live (client 09.12.2026)
+    const atmId = (input.atmId ?? '').trim().toUpperCase()
+    if (atmId && (await Site.findOne({ atmId }, { _id: 1 }, sess()))) throw conflict(`ATM ID ${atmId} is already mapped to another site`, 'ATM_ID_TAKEN')
     if (await Site.findOne({ siteId: input.siteId }, { _id: 1 }, sess())) throw conflict(`Site ID ${input.siteId} already exists`, 'SITE_ID_TAKEN')
     const fr = await Franchise.findOne({ frId: input.frId }, { tier: 1, status: 1, name: 1 }, sess()).lean()
     if (!fr) throw badRequest(`Franchise ${input.frId} not found`, undefined, 'FRANCHISE_NOT_FOUND')
@@ -42,7 +45,7 @@ export async function createSite(input: CreateSiteInput) {
     const steps = Object.fromEntries(COMPLETION_STEPS.map((c, i) => [c.key, { status: (i === 0 ? 'Pending' : 'Not Started') as StepStatus, assignedTo: '', since: now }]))
     const legal = Object.fromEntries(LEGAL_DOCS.map((d) => [d, { upload: 'Pending', verification: 'Pending', final: 'Pending' }])) as Record<LegalDocKey, LegalTrack>
     const [site] = await Site.create(
-      [{ ...input, atmId, atmMappedAt: now, atmMappedBy: actor.name, projectId: input.projectId ?? `PRJ-${now.getFullYear()}-${input.siteId}`, investment: input.investment ?? 0, operational: false, monthlyTxns: 0, steps, legal, installation: 'Not Started', accountHistory: [], payoutHistory: [], engineerHistory: [], managerHistory: [], franchiseHistory: [], createdBy: actor.userId }],
+      [{ ...input, ...(atmId ? { atmId, atmMappedAt: now, atmMappedBy: actor.name } : { atmId: undefined }), projectId: input.projectId ?? `PRJ-${now.getFullYear()}-${input.siteId}`, investment: input.investment ?? 0, operational: false, monthlyTxns: 0, steps, legal, installation: 'Not Started', accountHistory: [], payoutHistory: [], engineerHistory: [], managerHistory: [], franchiseHistory: [], createdBy: input.createdBy || actor.userId }],
       sess(),
     )
     await audit({ entity: 'Site', ref: site!.siteId, action: 'Site created', after: site!.toObject() })
@@ -110,6 +113,43 @@ export async function withAtmMapping<T extends AtmMappable>(sites: T[]): Promise
   return sites
 }
 
+/** Which completion step a site task belongs to (lifecycle task key, project-mapping task, installation tasks). */
+function stepOfTask(t: { refId?: string; title?: string; module?: string }, siteId: string): string | undefined {
+  const key = t.refId?.startsWith(`${siteId}/lifecycle/`) ? t.refId.slice(siteId.length + 11) : ''
+  if (key) return ({ loi: 'legal', agreement: 'legal', affidavit: 'legal', siteDocs: 'legal', clf: 'legal', apnaApp: 'legal', settlement: 'accountMapping', payout: 'accountMapping', cashRegister: 'firstTxn' } as Record<string, string>)[key]
+  if (t.title?.startsWith('Complete project mapping for')) return 'projectMapping'
+  if (t.module === 'Site Installation') return 'siteSetup'
+  return undefined
+}
+
+/**
+ * "Assigned to" on a completion step: the step's own assignee when one was set by hand, else the people who own the
+ * step's open tasks (lifecycle tasks are assigned by the workflow rules, so the step showed "Unassigned" while its task
+ * sat with a named employee). Read-time only — nothing is saved.
+ */
+export async function withStepOwners<T extends { siteId: string; steps?: Record<string, { assignedTo?: string } | undefined> }>(sites: T[]): Promise<T[]> {
+  if (!sites.length) return sites
+  const tasks = await Task.find({ siteId: { $in: sites.map((s) => s.siteId) }, status: { $in: ['Pending', 'In Progress', 'Overdue'] } }, { siteId: 1, refId: 1, title: 1, module: 1, assignedTo: 1 }).lean()
+  if (!tasks.length) return sites
+  const emps = new Map((await Employee.find({ employeeId: { $in: [...new Set(tasks.map((t) => t.assignedTo).filter(Boolean))] } }, { employeeId: 1, name: 1 }).lean()).map((e) => [e.employeeId, e.name]))
+  for (const s of sites) {
+    if (!s.steps) continue
+    const owners: Record<string, string[]> = {}
+    for (const t of tasks) {
+      if (t.siteId !== s.siteId || !t.assignedTo) continue
+      const step = stepOfTask(t, s.siteId)
+      if (!step) continue
+      const name = emps.get(t.assignedTo) ?? t.assignedTo
+      owners[step] = [...new Set([...(owners[step] ?? []), name])]
+    }
+    for (const [k, names] of Object.entries(owners)) {
+      const st = s.steps[k]
+      if (st && !st.assignedTo) s.steps[k] = { ...st, assignedTo: names.join(', ') }
+    }
+  }
+  return sites
+}
+
 /** Account mapping (§9.1): the previous mapping is moved to accountHistory, never overwritten. */
 export async function setAccount(siteId: string, acc: Omit<AccountMapping, 'mappedOn' | 'approval' | 'settlement'>) {
   return withTransaction(async () => {
@@ -117,30 +157,14 @@ export async function setAccount(siteId: string, acc: Omit<AccountMapping, 'mapp
     const before = s.toObject()
     const actor = currentActor()
     if (s.account) s.accountHistory.push({ ...(s.toObject().account as AccountMapping), replacedOn: new Date(), replacedBy: actor.name })
-    s.account = { ...acc, mappedOn: new Date().toISOString().slice(0, 10), approval: 'Pending', settlement: 'Pending', mappedBy: actor.userId }
+    // Client 09.12.2026: no separate Master Data approval. The mapping is checked once (Finance settlement mapping /
+    // A/C change request maker-checker) and is in force as soon as it lands on the site.
+    s.account = { ...acc, mappedOn: new Date().toISOString().slice(0, 10), approval: 'Approved', settlement: 'Active', mappedBy: actor.userId, decidedBy: actor.userId }
     await s.save(sess())
-    await audit({ entity: 'Site', ref: siteId, action: 'Account mapping changed', before: { account: before.account }, after: { account: s.toObject().account } })
-    await emitWorkflow({ module: 'Finance', event: 'Submit', refId: `${siteId}/account`, frId: s.frId, vars: { Site_ID: siteId, ATM_ID: s.atmId, Current_Status: 'Approval pending' }, nextAction: { title: `Approve account mapping for ${siteId}`, dueHours: 48 } })
-    return s.toObject()
-  })
-}
-
-/** Approve / reject an account mapping — maker-checker: whoever mapped it cannot approve it. */
-export async function decideAccount(siteId: string, decision: 'Approved' | 'Rejected', remark?: string) {
-  return withTransaction(async () => {
-    const s = await load(siteId)
-    if (!s.account) throw badRequest('No account mapping to decide', undefined, 'NO_ACCOUNT')
-    if (s.account.approval !== 'Pending') throw conflict(`Account mapping is already ${s.account.approval}`, 'INVALID_STATE')
-    if (s.account.mappedBy && s.account.mappedBy === currentActor().userId) throw forbidden('Maker-checker: you cannot approve an account mapping you entered.', 'MAKER_CHECKER')
-    const before = { ...s.toObject().account }
-    s.account.approval = decision
-    s.account.settlement = decision === 'Approved' ? 'Active' : 'Stopped'
-    s.account.decidedBy = currentActor().userId
-    await s.save(sess())
-    // Account Mapping completes only when the WLA account is approved AND the payout account is mapped (sites/flow)
+    // Account Mapping completes when the WLA account is approved AND the payout account is mapped (sites/flow)
     await recomputeSteps(siteId)
-    await audit({ entity: 'Site', ref: siteId, action: `Account mapping ${decision.toLowerCase()}`, detail: remark, before: { account: before }, after: { account: s.toObject().account } })
-    await emitWorkflow({ module: 'Finance', event: decision === 'Approved' ? 'Approve' : 'Reject', refId: `${siteId}/account`, frId: s.frId, vars: { Site_ID: siteId, ATM_ID: s.atmId, Current_Status: decision } })
+    await audit({ entity: 'Site', ref: siteId, action: 'Account mapping changed', before: { account: before.account }, after: { account: s.toObject().account } })
+    await emitWorkflow({ module: 'Finance', event: 'Approve', refId: `${siteId}/account`, frId: s.frId, vars: { Site_ID: siteId, ATM_ID: s.atmId, Current_Status: 'Approved' } })
     return s.toObject()
   })
 }
@@ -273,12 +297,20 @@ export async function setTis(siteId: string, tis: TisDetails) {
   return withTransaction(async () => {
     const s = await load(siteId)
     const before = s.toObject()
-    // UAT 08.12 §7.1/§7.2: once works are itemised, TIS is verified only after the SFR and every applicable work are done
-    if (tis.verification === 'Verified' && tis.works && Object.keys(tis.works).length) {
-      const open = tisWorksOpen(tis)
-      if (tis.sfr?.status !== 'Done') throw badRequest('Complete the Site Feasibility Report (SFR) before verifying TIS', undefined, 'SFR_PENDING')
+    // client 09.12.2026: no verify / verified by / remarks / SFR / vendor on TIS — the TIS is closed by its close date,
+    // allowed only once the site model is chosen and every applicable work is Completed or N/A. Closed = the TIS step done
+    // (verification is kept as the derived flag the readers already use: Verified ⇔ closed).
+    if (tis.closedOn) {
+      if (!tis.model) throw badRequest('Choose the site model (Back Room / Cabinet) before closing the TIS', undefined, 'TIS_MODEL_MISSING')
+      const open = tisWorksOpen(tis, true)
       if (open.length) throw badRequest(`TIS works still open: ${open.join(', ')}`, { open }, 'TIS_WORKS_OPEN')
+      if (tis.closedOn < tis.createdOn) throw badRequest('The close date cannot be before the TIS creation date', undefined, 'TIS_CLOSE_DATE')
+      if (tis.closedOn > new Date().toISOString().slice(0, 10)) throw badRequest('The close date cannot be in the future', undefined, 'TIS_CLOSE_DATE')
     }
+    const works = tis.works ? Object.fromEntries(Object.entries(tis.works).filter(([k]) => k !== 'fabrication').map(([k, w]) => [k, { status: w!.status, photoFileId: w!.photoFileId, photoName: w!.photoName }])) : undefined
+    tis = { createdBy: tis.createdBy, otherName: tis.otherName, responsible: tis.responsible, createdOn: tis.createdOn, photos: tis.photos, model: tis.model, works, closedOn: tis.closedOn, verification: tis.closedOn ? 'Verified' : 'Pending' }
+    // client 08.12.2026: photos are one per work row; the old counter is kept as the number of rows with a photo
+    if (tis.works && Object.keys(tis.works).length) tis = { ...tis, photos: Object.values(tis.works).filter((w) => !!w?.photoFileId).length }
     s.tis = tis
     s.markModified('tis')
     await s.save(sess())
@@ -334,8 +366,9 @@ export async function updateLegal(siteId: string, doc: LegalDocKey, patch: Parti
     s.legal = { ...s.legal, [doc]: next }
     s.markModified('legal')
     const allDone = LEGAL_DOCS.every((d) => (d === doc ? next : s.legal[d])?.final === 'Complete')
-    if (allDone && s.steps.legal && s.steps.legal.status !== 'Completed') {
-      s.steps = { ...s.steps, legal: { ...s.steps.legal, status: 'Completed', since: new Date(), updatedAt: new Date(), updatedBy: actor.name } }
+    // The Legal step completes only from recomputeSteps() (five documents + Apna App + CLF, sites/flow.ts).
+    if (!allDone && s.steps.legal?.status === 'Completed') {
+      s.steps = { ...s.steps, legal: { ...s.steps.legal, status: 'In Progress', since: new Date(), updatedAt: new Date(), updatedBy: actor.name } }
       s.markModified('steps')
     }
     await s.save(sess())

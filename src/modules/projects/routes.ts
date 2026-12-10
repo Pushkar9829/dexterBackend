@@ -14,7 +14,7 @@ import { franchiseeOnly, sendCsv } from './common.js'
 import { projectInsights } from './insights.js'
 import { ENTRY_STAGES, INSTALL_STATUSES, LIFECYCLES, PHOTO_STAGES, SITE_CATEGORIES, SiteInstallation, type InstallDoc } from './model.js'
 import { PHOTO_RULE_VERSION } from './photoChecks.js'
-import { accessSummary, inScope, requireInstall, scopeFilter, scopeOf } from './roles.js'
+import { accessSummary, inScope, requireInstall, requireInstallAny, scopeFilter, scopeOf } from './roles.js'
 import * as svc from './service.js'
 import { INSTALL_STAGE_KEYS, PHOTO_MIMES, SITE_MODELS, getProjectSettings, setFunctionalRoles, setProjectSettings } from './settings.js'
 
@@ -115,7 +115,7 @@ installationsRouter.get('/', requireAction('View'), validate({ query: listInst }
   const filter = { ...pickFilters(q, ['siteId', 'frId', 'status', 'approval', 'executive', 'executiveId', 'crmExecutiveId']), ...(scope.$or && text.$or ? { $and: [scope, text] } : { ...scope, ...text }) }
   const page = await paginate(SiteInstallation, filter, q, { defaultSort: '-updatedAt', projection: { versions: 0, history: 0 } })
   const settings = await getProjectSettings()
-  res.json({ ...page, items: await Promise.all(page.items.map(async (r) => { const d = await svc.decorate({ ...r, versions: [], history: [] } as InstallDoc, false, { settings }); return { ...r, completion: d.completion, currentStage: d.currentStage, overall: d.overall, crmContact: d.crmContact, franchiseContact: d.franchiseContact } })) })
+  res.json({ ...page, items: await Promise.all(page.items.map(async (r) => { const d = await svc.decorate({ ...r, versions: [], history: [] } as InstallDoc, false, { settings }); return { ...r, readiness: (d as { readiness?: InstallDoc['readiness'] }).readiness ?? r.readiness, documentation: (d as { documentation?: InstallDoc['documentation'] }).documentation ?? r.documentation, completion: d.completion, currentStage: d.currentStage, overall: d.overall, crmContact: d.crmContact, franchiseContact: d.franchiseContact } })) })
 })
 installationsRouter.get('/checklists', requireAction('View'), async (_req, res) => {
   res.json(await svc.getChecklists())
@@ -195,11 +195,11 @@ installationsRouter.post('/', requireInstall('Start'), validate({ body: z.object
   const out = await svc.startInstallation(req.valid.body.site, req.valid.body)
   res.status(out.existed ? 200 : 201).json(out)
 })
-const entryBody = z.object({ status: z.string().trim().min(1).max(40).optional(), value: z.string().max(150).optional(), vendor: z.string().trim().max(100).optional(), deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).or(z.literal('')).optional(), franchiseRemark: z.string().max(500).optional() }).strict()
+const entryBody = z.object({ status: z.string().trim().min(1).max(40).optional(), value: z.string().max(150).optional(), vendor: z.string().trim().max(100).optional(), deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).or(z.literal('')).optional(), installDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).or(z.literal('')).optional(), franchiseRemark: z.string().max(500).optional() }).strict()
 installationsRouter.patch('/:id/entries/:stage/:key', requireInstall('Edit'), installInScope, validate({ params: z.object({ id: z.string(), stage: z.enum(ENTRY_STAGES), key: z.string().max(40) }), body: entryBody.omit({ franchiseRemark: true }) }), async (req, res) => {
   res.json(await svc.updateEntry(req.valid.params.id, req.valid.params.stage, req.valid.params.key, req.valid.body, 'CRM'))
 })
-const activationBody = z.object({ techLive: z.enum(['Pending', 'Live']).optional(), techLiveDate: z.string().max(10).optional(), cashLive: z.enum(['Pending', 'Live']).optional(), cashLiveDate: z.string().max(10).optional(), projectionDate: z.string().max(10).optional(), remarks: z.string().max(500).optional() }).strict()
+const activationBody = z.object({ atmId: z.string().trim().max(20).optional(), techLive: z.enum(['Pending', 'Live']).optional(), techLiveDate: z.string().max(10).optional(), cashLive: z.enum(['Pending', 'Live']).optional(), cashLiveDate: z.string().max(10).optional(), projectionDate: z.string().max(10).optional(), remarks: z.string().max(500).optional() }).strict()
 installationsRouter.patch('/:id/activation', requireInstall('Edit'), installInScope, validate({ body: activationBody }), async (req, res) => {
   res.json(await svc.updateActivation(p(req.params.id), req.valid.body, 'CRM'))
 })
@@ -226,7 +226,7 @@ installationsRouter.post('/:id/photos', requireInstall('Upload'), installInScope
 installationsRouter.post('/:id/photos/:photoId/review', requireInstall('Verify'), installInScope, validate({ body: z.object({ decision: z.enum(['Accepted', 'Rejected']), reason: z.string().max(500).optional() }) }), async (req, res) => {
   res.json(await svc.reviewPhoto(p(req.params.id), p(req.params.photoId), req.valid.body.decision, req.valid.body.reason))
 })
-installationsRouter.delete('/:id/photos/:photoId', requireInstall('Verify'), installInScope, validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+installationsRouter.delete('/:id/photos/:photoId', requireInstallAny('Upload', 'Verify'), installInScope, validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(await svc.deletePhoto(p(req.params.id), p(req.params.photoId), req.valid.body.reason))
 })
 installationsRouter.post('/:id/entries/:stage/:key/review', requireInstall('Verify'), installInScope, validate({ params: z.object({ id: z.string(), stage: z.enum([...ENTRY_STAGES, 'activation']), key: z.string().max(40) }), body: z.object({ decision: z.enum(['Verified', 'Correction Requested']), remark: z.string().max(500).optional() }) }), async (req, res) => {

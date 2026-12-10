@@ -42,7 +42,7 @@ const mappingBody = z.object({
   // UAT 07.12.2026 design: WLA = bank account details; Axis Indent = HPY code + Axis branch (SOL-ID, address, IFSC) +
   // vendor KYC, no account number. Account fields are required in prepare() for WLA / ICICI only.
   contact: zMobile.optional(),
-  emailId: z.string().email(),
+  emailId: z.string().email().optional(), // asked on the WLA form only (required in prepare)
   location: zText(160).optional(),
   addressShortName: zText(80).optional(),
   nameAsPerBank: zText(160).min(2).optional(),
@@ -83,7 +83,7 @@ export const settlementMappings = financeModule({
       }
       if (axis) need(['hpyCode', 'branchSolId', 'ifscCode'], 'AXIS_BRANCH_REQUIRED', 'Axis Indent needs the HPY code, Axis SOL-ID and IFSC')
       else need(['nameAsPerBank', 'bankName', 'accountNumber', 'ifscCode'], 'ACCOUNT_REQUIRED', 'Enter the bank account details')
-      if (d0.mappingType === 'WLA') need(['aadhaarLinkedMobile'], 'MOBILE_REQUIRED', 'Enter the mobile number linked with Aadhaar')
+      if (d0.mappingType === 'WLA') need(['aadhaarLinkedMobile', 'emailId'], 'MOBILE_REQUIRED', 'Enter the mobile number linked with Aadhaar and the email ID')
       const d = {
         ...d0,
         contact: d0.contact ?? d0.aadhaarLinkedMobile,
@@ -96,7 +96,7 @@ export const settlementMappings = financeModule({
     },
     /**
      * Approved mapping → Site Master account (sites service setAccount: the previous mapping moves to accountHistory
-     * and the new one goes to its own Master Data approval, exactly like an approved A/C change request).
+     * and the new one is in force at once, exactly like an approved A/C change request).
      */
     async onApprove(rec) {
       if (!rec.siteId) return
@@ -106,7 +106,7 @@ export const settlementMappings = financeModule({
       if (site?.account && site.account.accountNo === d.accountNumber && site.account.ifsc === d.ifscCode && site.account.approval !== 'Rejected')
         return { siteSync: 'Site Master already holds this account — unchanged' }
       await setAccount(rec.siteId, { type: SITE_ACCOUNT_TYPE[d.mappingType], bank: d.bankName ?? '', holder: d.nameAsPerBank ?? '', accountNo: d.accountNumber, ifsc: d.ifscCode ?? '', branch: d.branchAddress ?? d.city ?? '' })
-      return { siteSync: `Site Master account updated (effective ${d.effectiveDate}; pending Master Data approval)` }
+      return { siteSync: `Site Master account updated (effective ${d.effectiveDate})` }
     },
   },
 })

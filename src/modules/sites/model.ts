@@ -38,20 +38,22 @@ export type HandoverState = { status: 'Pending' | 'Completed'; alertAt: Date; op
 /** UAT 08.12 §7.2: the eight TIS works (Back Room / Cabinet model decides which of the two applies). */
 export const TIS_WORKS = [
   { key: 'backRoom', label: 'Back Room' }, { key: 'stand', label: 'Stand' }, { key: 'cabinet', label: 'Cabinet' }, { key: 'frontDoor', label: 'Front Door' },
-  { key: 'civil', label: 'Civil Work' }, { key: 'paint', label: 'Paint' }, { key: 'electrical', label: 'Electrical' }, { key: 'fabrication', label: 'Fabrication' },
+  { key: 'civil', label: 'Civil Work' }, { key: 'paint', label: 'Paint' }, { key: 'electrical', label: 'Electrical' },
 ] as const
 export type TisWorkKey = (typeof TIS_WORKS)[number]['key']
 export const TIS_WORK_STATUSES = ['Pending', 'In Progress', 'Completed', 'N/A'] as const
-export type TisWork = { status: (typeof TIS_WORK_STATUSES)[number]; vendor?: string; remark?: string }
+/** Client 08.12.2026: one photo per work row (replaces the free TIS photo counter). */
+export type TisWork = { status: (typeof TIS_WORK_STATUSES)[number]; vendor?: string; remark?: string; photoFileId?: string; photoName?: string }
 /** UAT 08.12 §7.1: Site Feasibility Report — inspection + report upload; the TIS vendor is assigned from it. */
 export type SfrDetails = { status: 'Pending' | 'Done'; inspectedOn?: string; inspectedBy?: string; reportFileId?: string; reportName?: string; vendor?: string; remark?: string }
-export type TisDetails = { createdBy: string; otherName?: string; responsible: string; createdOn: string; photos: number; verification: 'Pending' | 'Verified' | 'Rejected'; verifiedBy?: string; remarks?: string; model?: 'Back Room' | 'Cabinet'; sfr?: SfrDetails; works?: Partial<Record<TisWorkKey, TisWork>> }
+export type TisDetails = { createdBy: string; otherName?: string; responsible: string; createdOn: string; photos: number; verification: 'Pending' | 'Verified' | 'Rejected'; verifiedBy?: string; remarks?: string; /** client 09.12: the TIS is closed on this date (replaces verify / verified by) */ closedOn?: string; model?: 'Back Room' | 'Cabinet'; sfr?: SfrDetails; works?: Partial<Record<TisWorkKey, TisWork>> }
 /** Works that apply for the chosen model (Back Room model → no cabinet, Cabinet model → no back room). */
-export const tisWorksFor = (model?: TisDetails['model']) => TIS_WORKS.filter((w) => !(model === 'Back Room' && w.key === 'cabinet') && !(model === 'Cabinet' && w.key === 'backRoom'))
+/** Client 08.12.2026: Cabinet → Cabinet + the common works (no Back Room, no Stand); Back Room → Back Room + Stand + the common works (no Cabinet). */
+export const tisWorksFor = (model?: TisDetails['model']) => TIS_WORKS.filter((w) => !(model === 'Back Room' && w.key === 'cabinet') && !(model === 'Cabinet' && (w.key === 'backRoom' || w.key === 'stand')))
 /** Works still open (empty when no itemised works were recorded — legacy TIS records). */
-export function tisWorksOpen(t?: Pick<TisDetails, 'model' | 'works'> | null): string[] {
-  if (!t?.works || !Object.keys(t.works).length) return []
-  return tisWorksFor(t.model).filter((w) => !['Completed', 'N/A'].includes(t.works?.[w.key]?.status ?? 'Pending')).map((w) => w.label)
+export function tisWorksOpen(t?: Pick<TisDetails, 'model' | 'works'> | null, all = false): string[] {
+  if (!all && (!t?.works || !Object.keys(t.works).length)) return []
+  return tisWorksFor(t?.model).filter((w) => !['Completed', 'N/A'].includes(t?.works?.[w.key]?.status ?? 'Pending')).map((w) => w.label)
 }
 export type StepState = { status: StepStatus; assignedTo: string; since: Date; remark?: string; updatedAt?: Date; updatedBy?: string }
 export type LegalTrack = { upload: (typeof LEGAL_UPLOAD)[number]; verification: (typeof LEGAL_VERIFICATION)[number]; final: (typeof LEGAL_FINAL)[number]; fileId?: string; /** Original name of the stored file (from /files), shown on the Legal tab. */ fileName?: string; remark?: string; uploadedBy?: string; verifiedBy?: string; updatedAt?: Date; updatedBy?: string }
@@ -68,6 +70,10 @@ export type SiteDoc = {
   projectType: string
   plan: string
   siteType: string
+  /** True while siteType is the FFM default set at registration approval (the unit form asks no funding model). */
+  siteTypeDefaulted?: boolean
+  /** Registration "8. Site Type" — shop format (Full Shop / Shop in Shop), not the funding model. */
+  shopFormat?: string
   machineType: string
   /** Sumit 8d8afe2 "Model No." (ATM model, e.g. HYN0108947) — shown on the franchise EOD form. */
   modelNo?: string
@@ -116,7 +122,9 @@ const ManagerSchema = { managerId: String, name: String, empCode: String, mobile
 const SiteSchema = new Schema<SiteDoc>(
   {
     siteId: { type: String, required: true, unique: true, trim: true },
-    atmId: { type: String, required: true, unique: true, trim: true, uppercase: true },
+    // client 09.12.2026: the ATM ID is entered at Tech live (Projects › installation › Operational activation), so a
+    // site may exist without one; it stays unique once filled (partial unique index below).
+    atmId: { type: String, trim: true, uppercase: true },
     atmMappedAt: Date,
     atmMappedBy: String,
     projectId: { type: String, index: true },
@@ -124,6 +132,8 @@ const SiteSchema = new Schema<SiteDoc>(
     projectType: String,
     plan: String,
     siteType: { type: String, index: true },
+    siteTypeDefaulted: Boolean,
+    shopFormat: String,
     machineType: String,
     modelNo: String,
     location: String,
@@ -149,7 +159,7 @@ const SiteSchema = new Schema<SiteDoc>(
     franchiseHistory: [{ _id: false, from: String, to: String, at: Date, by: String, transferId: String, reason: String }],
     cashRegister: new Schema({ mappedAt: Date, mappedBy: String, remark: String }, { _id: false }),
     handover: new Schema({ status: { type: String, enum: ['Pending', 'Completed'] }, alertAt: Date, operationsExecutive: String, operationsExecutiveId: String, assignedAt: Date, assignedBy: String, takenOverAt: Date, takenOverBy: String, checklist: { type: Schema.Types.Mixed }, remark: String }, { _id: false }),
-    tis: new Schema({ createdBy: String, otherName: String, responsible: String, createdOn: String, photos: Number, verification: { type: String, enum: ['Pending', 'Verified', 'Rejected'] }, verifiedBy: String, remarks: String, model: { type: String, enum: ['Back Room', 'Cabinet'] }, sfr: Schema.Types.Mixed, works: Schema.Types.Mixed }, { _id: false }),
+    tis: new Schema({ createdBy: String, otherName: String, responsible: String, createdOn: String, photos: Number, verification: { type: String, enum: ['Pending', 'Verified', 'Rejected'] }, verifiedBy: String, remarks: String, closedOn: String, model: { type: String, enum: ['Back Room', 'Cabinet'] }, sfr: Schema.Types.Mixed, works: Schema.Types.Mixed }, { _id: false }),
     steps: { type: Schema.Types.Mixed, default: {} },
     legal: { type: Schema.Types.Mixed, default: {} },
     installation: { type: String, enum: STEP_STATUSES, default: 'Not Started' },
@@ -157,6 +167,7 @@ const SiteSchema = new Schema<SiteDoc>(
   },
   { versionKey: false, timestamps: true, minimize: false },
 )
+SiteSchema.index({ atmId: 1 }, { unique: true, name: 'atmId_unique_when_set', partialFilterExpression: { atmId: { $type: 'string', $gt: '' } } })
 export const Site = mongoose.model<SiteDoc>('Site', SiteSchema)
 
 export const projectStatusOf = (s: Pick<SiteDoc, 'steps'>) => (COMPLETION_STEPS.every((c) => s.steps?.[c.key]?.status === 'Completed') ? 'Completed' : 'Incomplete')

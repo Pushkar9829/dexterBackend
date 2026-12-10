@@ -8,7 +8,7 @@ import { setPayout } from '../../sites/service.js'
 import { bindFiles } from '../../files/access.js'
 import { StoredFile } from '../../files/model.js'
 import { TEAM_LEADERS } from '../../../seed/frontendData.js'
-import { assertChecker, monthBounds, overlapsPeriod, pctOf, requireFranchise, requireSite, sitesByAtm, sumP, trail } from '../common.js'
+import { assertChecker, monthBounds, overlapsPeriod, pctOf, requireFranchise, requireSiteRef, sitesByAtm, sumP, trail } from '../common.js'
 import { getRules } from '../rules/index.js'
 import { PayoutBatch, PayoutLine } from '../monthly/model.js'
 import { BeneficiaryAccount, TlRule, TlShare, type BeneficiaryDoc, type BeneficiaryType, type TlRuleDoc } from './model.js'
@@ -26,7 +26,7 @@ export async function requireFile(fileId?: string) {
 }
 
 // ── beneficiaries ────────────────────────────────────────────────────────
-export type BeneficiaryInput = Pick<BeneficiaryDoc, 'beneficiaryType' | 'beneficiaryId' | 'pan' | 'bank' | 'holder' | 'accountNo' | 'ifsc' | 'accountType' | 'effectiveFrom'> & { atmId?: string; documentFileId?: string; name?: string }
+export type BeneficiaryInput = Pick<BeneficiaryDoc, 'beneficiaryType' | 'beneficiaryId' | 'pan' | 'bank' | 'holder' | 'accountNo' | 'ifsc' | 'accountType' | 'effectiveFrom'> & { atmId?: string; siteId?: string; documentFileId?: string; name?: string }
 
 async function beneficiaryName(type: BeneficiaryType, id: string, given?: string) {
   const tier = TIER_OF[type]
@@ -46,7 +46,8 @@ export async function createBeneficiary(input: BeneficiaryInput & { draft?: bool
     input = rest
     const name = await beneficiaryName(input.beneficiaryType, input.beneficiaryId, input.name)
     let site
-    if (input.atmId) site = await requireSite(input.atmId)
+    // The ATM ID is entered at Tech live, so a site without one yet is referenced by its Site ID (UAT 08.12 flow).
+    if (input.atmId || input.siteId) site = await requireSiteRef({ atmId: input.atmId, siteId: input.siteId })
     await requireFile(input.documentFileId)
     const dup = await BeneficiaryAccount.findOne({ accountNo: input.accountNo, ifsc: input.ifsc, beneficiaryId: { $ne: input.beneficiaryId }, status: { $in: ['Pending', 'Active'] } }, null, sess()).lean()
     if (dup) throw conflict(`Account ${input.accountNo} / ${input.ifsc} is already registered for ${dup.name} (${dup.accountId})`, 'DUPLICATE_ACCOUNT')
@@ -76,7 +77,7 @@ export async function updateBeneficiaryDraft(accountId: string, patch: Partial<B
     const merged = { ...before, ...patch }
     const name = await beneficiaryName(merged.beneficiaryType, merged.beneficiaryId, patch.name ?? before.name)
     let site
-    if (patch.atmId) site = await requireSite(patch.atmId)
+    if (patch.atmId || patch.siteId) site = await requireSiteRef({ atmId: patch.atmId, siteId: patch.siteId })
     await requireFile(patch.documentFileId)
     if (patch.accountNo || patch.ifsc) {
       const dup = await BeneficiaryAccount.findOne({ accountNo: merged.accountNo, ifsc: merged.ifsc, beneficiaryId: { $ne: merged.beneficiaryId }, status: { $in: ['Pending', 'Active'] } }, null, sess()).lean()

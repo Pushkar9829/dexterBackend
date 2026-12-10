@@ -2,7 +2,7 @@ import type { MasterAccess } from '../../config/constants.js'
 import { COMPLETION_STEPS, accountStatusOf, legalStatusOf, projectStatusOf, type SiteDoc } from './model.js'
 
 /** Fields every Master Data user may see (identification of the site). */
-const BASE = ['siteId', 'atmId', 'atmMappedAt', 'atmMappedBy', 'projectId', 'frId', 'projectType', 'plan', 'siteType', 'machineType', 'modelNo', 'location', 'address', 'state', 'district', 'city', 'pin', 'loiNumber', 'operational', 'installation', 'handover', 'cashRegister', 'updatedAt'] as const
+const BASE = ['siteId', 'atmId', 'atmMappedAt', 'atmMappedBy', 'projectId', 'frId', 'projectType', 'plan', 'siteType', 'siteTypeDefaulted', 'shopFormat', 'machineType', 'modelNo', 'location', 'address', 'state', 'district', 'city', 'pin', 'loiNumber', 'operational', 'installation', 'handover', 'cashRegister', 'updatedAt'] as const
 
 /** Extra fields per Master Data part (§19.1): finance sees the account part, legal sees the legal part. */
 const PART_FIELDS: Record<Exclude<MasterAccess, 'none'>, readonly string[] | 'all'> = {

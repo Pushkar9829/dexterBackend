@@ -78,7 +78,7 @@ export const DEFAULT_CHECKLISTS: Pick<ChecklistConfigDoc, 'readiness' | 'equipme
   ],
   equipment: [
     CK('atm_type', 'ATM Machine Type', ['Delivered', 'Pending']),
-    CK('atm_installed', 'ATM Machine', ['Delivered / Pending / Installation Pending', ...EQ]),
+    CK('atm_installed', 'ATM Machine', [...EQ]),
     CK('it', 'Isolation Transformer (IT)', EQ_NR),
     CK('stabilizer', 'Stabilizer', EQ_NR),
     CK('ups', 'UPS', EQ),
@@ -111,11 +111,13 @@ export const firstDoneStatus = (statuses: string[]) => statuses.find((s) => DONE
 // ── Site Installation ──
 export const STAGES = [
   { key: 'info', n: 1, label: 'Franchise & Site Info' },
-  { key: 'readiness', n: 2, label: 'Initial Readiness' },
-  { key: 'equipment', n: 3, label: 'Equipment Installation' },
-  { key: 'activation', n: 4, label: 'Operational Activation' },
-  { key: 'documentation', n: 5, label: 'Documentation & Account' },
-  { key: 'final', n: 6, label: 'Final Status' },
+  // 09.12: TIS details (the site's TIS record) are fed from the installation as stage 2; shown in order, never a gate.
+  { key: 'tis', n: 2, label: 'TIS Details' },
+  { key: 'readiness', n: 3, label: 'Initial Readiness' },
+  { key: 'equipment', n: 4, label: 'Equipment Installation' },
+  { key: 'activation', n: 5, label: 'Operational Activation' },
+  { key: 'documentation', n: 6, label: 'Documentation & Account' },
+  { key: 'final', n: 7, label: 'Final Status' },
 ] as const
 export type StageKey = (typeof STAGES)[number]['key']
 export const PHOTO_STAGES = ['readiness', 'equipment', 'activation', 'documentation'] as const
@@ -137,7 +139,7 @@ export const DOC_STATUSES = ['Pending', 'Submitted', 'Complete', 'N/A'] as const
 export const INSTALL_STATUSES = ['In Progress', 'Submitted by Franchise', 'Correction Requested', 'Pending Admin Approval', 'Rejected by Admin', 'Approved', 'Reopened'] as const
 export type InstallStatus = (typeof INSTALL_STATUSES)[number]
 
-export type ChecklistEntry = { status: string; value?: string; franchiseRemark?: string; /** UAT 08.12 §7.3/§7.4: responsible vendor + delivery date (equipment / installation sequence). */ vendor?: string; deliveryDate?: string; crmReview: ItemReview; crmRemark?: string; updatedBy?: string; updatedAt?: Date; /** Set when the status is read live from its source module (Legal / Finance / TIS register). */ linked?: string }
+export type ChecklistEntry = { status: string; value?: string; franchiseRemark?: string; /** UAT 08.12 §7.3/§7.4: responsible vendor + delivery date (equipment / installation sequence). */ vendor?: string; deliveryDate?: string; /** client 09.12.2026: installation date per equipment item */ installDate?: string; crmReview: ItemReview; crmRemark?: string; updatedBy?: string; updatedAt?: Date; /** Set when the status is read live from its source module (Legal / Finance / TIS register). */ linked?: string }
 export type InstallPhoto = {
   photoId: string
   stage: PhotoStage

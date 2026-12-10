@@ -139,9 +139,9 @@ describe('site installation in parallel with KYC (07.12)', () => {
     // KYC carries on; final approval keeps the same franchise / site
     const app = await OnboardingApplication.findOne({ appId: id }).lean()
     const caseId = app!.kycCaseId!
-    for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement']) await api().post(`${P}/onboarding/kyc/${caseId}/documents`).set(auth(sub)).send({ type, name: `${type}.pdf` }).expect(200)
+    for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement', 'EB Bill']) await api().post(`${P}/onboarding/kyc/${caseId}/documents`).set(auth(sub)).send({ type, name: `${type}.pdf` }).expect(200)
     await api().post(`${P}/onboarding/kyc/${caseId}/verify`).set(auth(legal)).expect(200)
-    await api().patch(`${P}/onboarding/kyc/${caseId}`).set(auth(legal)).send({ checklist: { panActive: true, aadhaarConsent: true, addressLegible: true, rentValid: true } }).expect(200)
+    for (const type of ['Aadhaar', 'Rent Agreement', 'EB Bill']) await api().post(`${P}/onboarding/kyc/${caseId}/document-review`).set(auth(legal)).send({ type, status: 'Verified' }).expect(200)
     expect((await api().post(`${P}/onboarding/kyc/${caseId}/decision`).set(auth(legal)).send({ approve: true })).body.status).toBe('Approved')
     // the KYC decision reaches the franchise created at installation
     expect((await Franchise.findOne({ frId: ok.body.network.frId }).lean())!.kyc).toBe('Verified')

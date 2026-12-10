@@ -13,6 +13,7 @@ import { listProjection, projectSite } from './projection.js'
 import * as svc from './service.js'
 import { recomputeAll, recomputeSteps, stepReport } from './flow.js'
 import { assignHandover, confirmTakeover, lifecycleRows, lifecycleStatusOf, mapCashRegister } from './lifecycle.js'
+import { siteReport } from './report.js'
 
 /**
  * Site Master (Master Data, spec §7–§12). Hidden from Operations / MIS / Field / Engineer / Franchisee / Sub-Admin
@@ -61,6 +62,7 @@ sitesRouter.get('/', requireMasterAccess(...ALL_PARTS), validate({ query: listQu
   const filter = { ...pickFilters(q, ['frId', 'state', 'siteType', 'installation']), ...(q.operational ? { operational: q.operational === 'true' } : {}), ...textFilter(q.q, ['siteId', 'atmId', 'projectId', 'location', 'frId']) }
   const page = await paginate(Site, filter, q, { defaultSort: 'siteId', projection: listProjection(part(req)) })
   await svc.withAtmMapping(page.items)
+  await svc.withStepOwners(page.items as never)
   const lois = new Map((await BizProject.find({ siteId: { $in: page.items.map((s) => s.siteId) } }, { siteId: 1, loiNumber: 1 }).lean()).map((p) => [p.siteId, p.loiNumber]))
   const overall = await lifecycleStatusOf(page.items as never)
   res.json({ ...page, access: part(req), items: page.items.map((s) => ({ ...projectSite(s, part(req)), loiNumber: lois.get(s.siteId) ?? '', lifecycleStatus: overall.get(s.siteId) })) })
@@ -114,6 +116,12 @@ sitesRouter.get('/:siteId/steps-check', requireMasterAccess(...ALL_PARTS), async
   const [lifecycle] = await lifecycleRows({ siteId })
   res.json({ items: r, lifecycle: lifecycle ?? null })
 })
+// 09.12 Master Data › Site master › Full report: every module's record and one status-history timeline (read-only).
+sitesRouter.get('/:siteId/report', requireMasterAccess(...ALL_PARTS), async (req, res) => {
+  const r = await siteReport(String(req.params.siteId))
+  if (!r) throw notFound('Site')
+  res.json(r)
+})
 sitesRouter.post('/:siteId/recompute-steps', requireMasterAccess(...ALL_PARTS), requireAction('Edit'), async (req, res) => {
   const siteId = String(req.params.siteId)
   if (!(await Site.exists({ siteId }))) throw notFound('Site')
@@ -134,6 +142,7 @@ sitesRouter.get('/:siteId', requireMasterAccess(...ALL_PARTS), async (req, res) 
   const s = await Site.findOne({ siteId: String(req.params.siteId) }).lean()
   if (!s) throw notFound('Site')
   await svc.withAtmMapping([s])
+  await svc.withStepOwners([s] as never)
   const loiNumber = (await BizProject.findOne({ siteId: s.siteId }, { loiNumber: 1 }).lean())?.loiNumber ?? ''
   res.json({ access: part(req), site: { ...projectSite(s, part(req)), loiNumber } })
 })
@@ -161,9 +170,6 @@ const accountBody = z.object({
 })
 sitesRouter.put('/:siteId/account', requireMasterAccess('finance'), requireAction('Edit'), validate({ body: accountBody }), async (req, res) => {
   res.json(projectSite(await svc.setAccount(String(req.params.siteId), req.valid.body), part(req)))
-})
-sitesRouter.post('/:siteId/account/decision', requireMasterAccess('finance'), requireAction('Approve'), validate({ body: z.object({ decision: z.enum(['Approved', 'Rejected']), remark: z.string().max(300).optional() }) }), async (req, res) => {
-  res.json(projectSite(await svc.decideAccount(String(req.params.siteId), req.valid.body.decision, req.valid.body.remark), part(req)))
 })
 sitesRouter.post('/:siteId/account/settlement', requireMasterAccess('finance'), requireAction('Edit'), validate({ body: z.object({ status: z.enum(['Active', 'Pending', 'Stopped']), reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(projectSite(await svc.requestSettlementChange(String(req.params.siteId), req.valid.body.status, req.valid.body.reason), part(req)))
@@ -201,10 +207,10 @@ sitesRouter.put(
   '/:siteId/tis',
   requireMasterAccess('project'),
   requireAction('Edit'),
-  validate({ body: z.object({ createdBy: z.string().min(1).max(60), otherName: z.string().max(100).optional(), responsible: z.string().min(2).max(100), createdOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), photos: z.number().int().min(0).max(100), verification: z.enum(['Pending', 'Verified', 'Rejected']), verifiedBy: z.string().max(100).optional(), remarks: z.string().max(500).optional(),
+  validate({ body: z.object({ createdBy: z.string().min(1).max(60), otherName: z.string().max(100).optional(), responsible: z.string().min(2).max(100), createdOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), photos: z.number().int().min(0).max(100), verification: z.enum(['Pending', 'Verified', 'Rejected']).optional(), closedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), verifiedBy: z.string().max(100).optional(), remarks: z.string().max(500).optional(),
     model: z.enum(['Back Room', 'Cabinet']).optional(),
     sfr: z.object({ status: z.enum(['Pending', 'Done']), inspectedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), inspectedBy: z.string().max(100).optional(), reportFileId: z.string().max(80).optional(), reportName: z.string().max(200).optional(), vendor: z.string().max(100).optional(), remark: z.string().max(500).optional() }).optional(),
-    works: z.record(z.enum(TIS_WORKS.map((w) => w.key) as [TisWorkKey, ...TisWorkKey[]]), z.object({ status: z.enum(TIS_WORK_STATUSES), vendor: z.string().max(100).optional(), remark: z.string().max(300).optional() })).optional() }) }),
+    works: z.record(z.enum(TIS_WORKS.map((w) => w.key) as [TisWorkKey, ...TisWorkKey[]]), z.object({ status: z.enum(TIS_WORK_STATUSES), vendor: z.string().max(100).optional(), remark: z.string().max(300).optional(), photoFileId: z.string().max(80).optional(), photoName: z.string().max(200).optional() })).optional() }) }),
   async (req, res) => {
     res.json(projectSite(await svc.setTis(String(req.params.siteId), req.valid.body), part(req)))
   },

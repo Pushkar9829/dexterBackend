@@ -47,7 +47,7 @@ async function derive(siteId: string) {
   if (!s) return null
   const [app, install, kyc, pvc, apna, sds, clfs] = await Promise.all([
     OnboardingApplication.findOne({ 'network.siteIds': siteId }, { appId: 1, status: 1 }, sess()).lean(),
-    SiteInstallation.findOne({ siteId }, { installId: 1, status: 1, locked: 1, activation: 1, 'photos.stage': 1, 'photos.review': 1, targetDate: 1, executive: 1, crmExecutive: 1 }, sess()).sort({ startedAt: -1 }).lean(),
+    SiteInstallation.findOne({ siteId }, { installId: 1, status: 1, locked: 1, activation: 1, 'photos.stage': 1, 'photos.review': 1, targetDate: 1, executive: 1, crmExecutive: 1, engineers: 1 }, sess()).sort({ startedAt: -1 }).lean(),
     s.frId ? KycCase.findOne({ franchiseId: s.frId, status: 'Approved' }, { caseId: 1 }, sess()).lean() : null,
     LegalPvc.findOne({ deleted: false, status: 'Active', $or: [{ siteId }, ...(s.atmId ? [{ atmId: s.atmId }] : [])] }, { pvcId: 1 }, sess()).lean(),
     s.atmId ? ApnaApp.findOne({ atmId: s.atmId }, { appId: 1, sharedStatus: 1 }, sess()).lean() : null,
@@ -77,14 +77,24 @@ async function derive(siteId: string) {
   const v: Record<string, Verdict> = {
     onboarding: { done: app?.status === 'Approved', started: !!app, source: app ? `Application ${app.appId} ${app.status}` : 'No application' },
     projectMapping: { done: !!(s.projectId && s.projectType && s.plan) && (loiVerified(s) || !!install), started: !!s.projectId, source: `Project ${s.projectId ?? '—'} · ${s.projectType ?? '—'} · ${s.plan ?? '—'}${loiVerified(s) || install ? '' : ' · locked until the LOI is verified'}` },
-    tis: { done: s.tis?.verification === 'Verified', started: !!s.tis, source: `TIS register ${s.tis?.verification ?? 'not created'}` },
+    tis: { done: s.tis?.verification === 'Verified', started: !!s.tis, source: s.tis ? (s.tis.closedOn ? `TIS closed on ${s.tis.closedOn}` : s.tis.verification === 'Verified' ? 'TIS verified' : 'TIS open (no close date)') : 'TIS not created' },
     siteSetup: { done: approvedInstall, started: !!install, source: install ? `Installation ${install.installId} ${install.status}` : 'No installation' },
     assetsDelivery: { done: approvedInstall, started: !!install, source: install ? `Installation ${install.installId} ${install.status}` : 'No installation' },
     sdMapping: { done: sdDone, started: sds.length > 0, source: `Finance SD: ${approvedSd.length} approved of ${sds.length}${required ? ` · ₹${(net / 100).toLocaleString('en-IN')} of ₹${(required / 100).toLocaleString('en-IN')}` : ''}`, missing: sdDone ? [] : ['Approved security deposit'] },
     accountMapping: { done: accMissing.length === 0, started: accMissing.length < 2, source: `WLA ${s.account?.approval ?? 'not mapped'} · payout ${s.payout?.status ?? 'not mapped'}`, missing: accMissing },
     legal: { done: legalMissing.length === 0, started: legalMissing.length < LEGAL_DOCS.length + 2, source: legalMissing.length ? `Pending: ${legalMissing.join(', ')}` : 'All legal documents, Apna App and CLF complete', missing: legalMissing },
-    engineerMapping: { done: !!(s.engineer?.engineerId || s.engineer?.name), started: false, source: s.engineer ? `Engineer ${s.engineer.name}` : 'No engineer assigned' },
-    firstTxn: { done: approvedInstall && firstTxnRecorded(install as never), started: !!install, source: install ? `Cash ${install.activation?.cashLive ?? 'not live'}${firstTxnRecorded(install as never) ? ' · first-transaction slip verified' : ''}` : 'No installation' },
+    // Engineers are entered at installation Stage 7 (ATM / UPS / Network engineer contacts); once that installation is
+    // approved they are the site's engineer mapping. A Master Data assignment (s.engineer) still counts on its own.
+    engineerMapping: (() => {
+      const eng = (install as { engineers?: Record<string, string> } | null)?.engineers ?? {}
+      const named = ([['ATM', 'atmEngineerName'], ['UPS', 'upsEngineerName'], ['Network', 'networkEngineerName']] as const).filter(([, k]) => eng[k]?.trim()).map(([t, k]) => `${t} ${eng[k]!.trim()}`)
+      const fromInstall = approvedInstall && named.length > 0
+      const done = !!(s.engineer?.engineerId || s.engineer?.name) || fromInstall
+      const source = s.engineer ? `Engineer ${s.engineer.name}` : named.length ? `Installation ${install!.installId}${approvedInstall ? '' : ' (awaiting approval)'} · ${named.join(', ')}` : 'No engineer assigned'
+      return { done, started: named.length > 0, source }
+    })(),
+    // started only once the ATM is cash live — an open installation alone is not a transaction in progress
+    firstTxn: { done: approvedInstall && firstTxnRecorded(install as never), started: install?.activation?.cashLive === 'Live', source: install ? `Cash ${install.activation?.cashLive ?? 'not live'}${firstTxnRecorded(install as never) ? ' · first-transaction slip verified' : ''}` : 'No installation' },
   }
   return { s, v, legal, legalSync, install, apnaRegistered: !!apna, kycDone: !!kyc, pvcDone: !!pvc, clfs }
 }
@@ -105,9 +115,16 @@ export async function recomputeSteps(siteId: string): Promise<{ siteId: string; 
   const steps = { ...(doc.steps ?? {}) } as Record<string, StepState>
   const move = (key: string, to: StepStatus, why: string) => {
     const prev = steps[key] ?? { status: 'Not Started' as StepStatus, assignedTo: '', since: now }
+    if (prev.status === to && prev.remark?.startsWith('Auto · ') && prev.remark !== `Auto · ${why}` && !prev.remark.startsWith(`Auto · ${why} · on `)) {
+      steps[key] = { ...prev, updatedAt: now, updatedBy: 'System (auto)', remark: `Auto · ${why}` }
+      changed.push(`${key} note`)
+      return
+    }
     if (prev.status === 'Completed' || prev.status === 'On Hold' || prev.status === to) return
     if (to === 'In Progress' && prev.status === 'Email Submitted') return
-    steps[key] = { ...prev, status: to, since: now, updatedAt: now, updatedBy: by, remark: `Auto · ${why}` }
+    // auto moves are the system's, not the person whose save triggered the re-check (a Legal approval completed
+    // Project Mapping "by Kavita Rao"); the trigger stays in the remark
+    steps[key] = { ...prev, status: to, since: now, updatedAt: now, updatedBy: 'System (auto)', remark: `Auto · ${why}${by && by !== 'System' ? ` · on ${by}'s update` : ''}` }
     changed.push(`${key} → ${to}`)
   }
   for (const c of COMPLETION_STEPS) {

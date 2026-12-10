@@ -50,11 +50,11 @@ describe('KYC case details edit (PATCH /onboarding/kyc/:id fields)', () => {
 
   it('changing PAN (or name / DOB) resets the PAN check; approval then needs the check again', async () => {
     const id = await openCase()
-    for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement']) await api().post(`${P}/onboarding/kyc/${id}/documents`).set(auth(sub)).send({ type, name: `${type}.pdf` }).expect(200)
+    for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement', 'EB Bill']) await api().post(`${P}/onboarding/kyc/${id}/documents`).set(auth(sub)).send({ type, name: `${type}.pdf` }).expect(200)
     const v = await api().post(`${P}/onboarding/kyc/${id}/verify`).set(auth(legal))
     expect(v.body.api).toBeTruthy()
     expect(v.body.checklist.panActive).toBe(true)
-    await api().patch(`${P}/onboarding/kyc/${id}`).set(auth(legal)).send({ checklist: { aadhaarConsent: true, addressLegible: true, rentValid: true } }).expect(200)
+    for (const type of ['Aadhaar', 'Rent Agreement', 'EB Bill']) await api().post(`${P}/onboarding/kyc/${id}/document-review`).set(auth(legal)).send({ type, status: 'Verified' }).expect(200)
     // address only: check result kept
     const addr = await api().patch(`${P}/onboarding/kyc/${id}`).set(auth(sub)).send({ fields: { address: 'New address, Pune' } })
     expect(addr.body.api).toBeTruthy()
@@ -70,7 +70,7 @@ describe('KYC case details edit (PATCH /onboarding/kyc/:id fields)', () => {
     expect(a!.before).toMatchObject({ fields: { pan: 'PQRSX6789L' }, panActive: true })
     expect(a!.after).toMatchObject({ fields: { pan: 'ABCDE1234F' }, api: null, panActive: false })
     // cannot approve until the PAN check is run again
-    expect((await api().post(`${P}/onboarding/kyc/${id}/decision`).set(auth(legal)).send({ approve: true })).body.error.code).toBe('KYC_CHECKLIST')
+    expect((await api().post(`${P}/onboarding/kyc/${id}/decision`).set(auth(legal)).send({ approve: true })).body.error.code).toBe('KYC_DOCS_UNVERIFIED')
     expect((await api().post(`${P}/onboarding/kyc/${id}/verify`).set(auth(legal))).body.checklist.panActive).toBe(true)
     // DOB change resets as well
     expect((await api().patch(`${P}/onboarding/kyc/${id}`).set(auth(sub)).send({ fields: { dob: '1981-02-03' } })).body.checklist.panActive).toBe(false)

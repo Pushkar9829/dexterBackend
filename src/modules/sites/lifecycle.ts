@@ -19,10 +19,10 @@ import { LegalDocument } from '../legal/model.js'
 import { BizProject, SiteInstallation } from '../projects/model.js'
 import { Task, type WfModule } from '../workflow/model.js'
 import { emitWorkflow } from '../workflow/service.js'
-import { HANDOVER_CHECKS, Site, type HandoverCheck, type SiteDoc } from './model.js'
+import { HANDOVER_CHECKS, LEGAL_DOCS, Site, type HandoverCheck, type LegalDocKey, type SiteDoc } from './model.js'
 
 type Lean<T> = T & { _id?: unknown }
-type InstallLite = { installId: string; status: string; locked?: boolean; activation?: { cashLive?: string; crmReview?: string }; photos?: { stage: string; review: string }[]; targetDate?: string; executive?: string; crmExecutive?: string }
+type InstallLite = { installId: string; status: string; locked?: boolean; approval?: string; activation?: { techLive?: string; cashLive?: string; crmReview?: string }; photos?: { stage: string; review: string }[]; targetDate?: string; executive?: string; crmExecutive?: string }
 
 // ══════════════════════════════ LOI gate (§2, Part 6) ══════════════════════════════
 
@@ -176,6 +176,28 @@ export async function syncLifecycle(f: LifecycleFacts) {
   }
   const events: string[] = []
   for (const d of ALL_TASKS) if (done[d.key]![0] && (await closeTask(s.siteId, d.key, done[d.key]![1]))) events.push(`task ${d.key} closed`)
+  // Master Data account approval was removed (client 09.12.2026): any old "Approve account mapping" task closes.
+  if (s.account?.approval === 'Approved') {
+    const stale = await Task.find({ title: `Approve account mapping for ${s.siteId}`, status: { $in: ['Pending', 'In Progress', 'Overdue'] } }, null, sess())
+    for (const t of stale) {
+      t.status = 'Completed'
+      t.completedAt = new Date()
+      t.history.push({ at: new Date(), by: currentActor().name || 'System', text: 'Closed automatically: the separate account-mapping approval was removed' })
+      await t.save(sess())
+      events.push('account approval task closed')
+    }
+  }
+  // The Master Data "Complete project mapping for <site>" next-action task (sites/service createSite) closes with the step.
+  if (s.steps?.projectMapping?.status === 'Completed') {
+    const open = await Task.find({ refId: s.siteId, title: `Complete project mapping for ${s.siteId}`, status: { $in: ['Pending', 'In Progress', 'Overdue'] } }, null, sess())
+    for (const t of open) {
+      t.status = 'Completed'
+      t.completedAt = new Date()
+      t.history.push({ at: new Date(), by: currentActor().name || 'System', text: 'Completed automatically: project mapping completed' })
+      await t.save(sess())
+      events.push('task projectMapping closed')
+    }
+  }
 
   // §7.5 / Part 4: first-transaction slip verified → Apna App registration task for the CRM Executive
   if (firstTxnSlipVerified(f.install) && !f.apnaRegistered) {
@@ -273,12 +295,19 @@ async function clfRecords(siteId: string | string[]) {
 }
 
 type Cell = 'Done' | 'In Progress' | 'Pending' | 'Locked'
+const docCell = (t?: { upload?: string; verification?: string; final?: string }): Cell => (t?.final === 'Complete' ? 'Done' : t?.upload === 'Uploaded' || (t?.verification && t.verification !== 'Pending') ? 'In Progress' : 'Pending')
 export type LifecycleRow = {
   siteId: string; atmId: string; frId: string; franchiseName: string; state?: string; executive?: string
   status: SiteLifecycle; loiStage: LoiStage; clfStage: ClfStage
   loi: Cell; project: Cell; legal: Cell; settlement: Cell; payout: Cell; clf: Cell; firstTxn: Cell; handover: Cell
   operationsExecutive?: string; handoverAt?: string
   tasks: { open: number; overdue: number; byDept: Record<string, number> }
+  /** Master Data view-only grid (09.12): one status per legal document, SD, Apna App and the installation record. */
+  docs: Record<LegalDocKey, Cell>
+  sd: Cell; apna: Cell; techLive: Cell; cashLive: Cell
+  installStatus?: string; installId?: string
+  /** Status of each completion step on the site record (onboarding, projectMapping, tis, …). */
+  steps: Record<string, string>
 }
 
 export async function lifecycleRows(filter: { frId?: string; siteId?: string; q?: string; dept?: string; executive?: string; view?: string } = {}) {
@@ -289,12 +318,12 @@ export async function lifecycleRows(filter: { frId?: string; siteId?: string; q?
   const sites = await Site.find(q).lean()
   const ids = sites.map((s) => s.siteId)
   const [installs, apnas, docs, clfs, frs, tasks] = await Promise.all([
-    SiteInstallation.find({ siteId: { $in: ids } }, { siteId: 1, installId: 1, status: 1, locked: 1, activation: 1, 'photos.stage': 1, 'photos.review': 1, targetDate: 1, executive: 1, crmExecutive: 1, startedAt: 1 }).sort({ startedAt: -1 }).lean(),
+    SiteInstallation.find({ siteId: { $in: ids } }, { siteId: 1, installId: 1, status: 1, approval: 1, locked: 1, activation: 1, 'photos.stage': 1, 'photos.review': 1, targetDate: 1, executive: 1, crmExecutive: 1, startedAt: 1 }).sort({ startedAt: -1 }).lean(),
     ApnaApp.find({ atmId: { $in: sites.map((s) => s.atmId) } }, { atmId: 1, sharedStatus: 1 }).lean(),
     LegalDocument.find({ siteId: { $in: ids }, kind: 'LOI' }, { siteId: 1, status: 1, versions: 1, uploads: 1, couriers: 1, esign: 1, dueDate: 1 }).lean(),
     clfRecords(ids),
     Franchise.find({ frId: { $in: [...new Set(sites.map((s) => s.frId))] } }, { frId: 1, name: 1 }).lean(),
-    Task.find({ siteId: { $in: ids }, refId: /\/lifecycle\//, status: { $in: ['Pending', 'In Progress', 'Overdue'] } }, { siteId: 1, module: 1, status: 1, dueAt: 1 }).lean(),
+    Task.find({ siteId: { $in: ids }, status: { $in: ['Pending', 'In Progress', 'Overdue'] } }, { siteId: 1, module: 1, status: 1, dueAt: 1 }).lean(),
   ])
   const inst = new Map<string, InstallLite>()
   for (const i of installs) if (!inst.has(i.siteId)) inst.set(i.siteId, i as unknown as InstallLite)
@@ -325,6 +354,15 @@ export async function lifecycleRows(filter: { frId?: string; siteId?: string; q?
       handover: s.handover?.status === 'Completed' ? 'Done' : s.handover ? 'In Progress' : 'Pending',
       operationsExecutive: s.handover?.operationsExecutive, handoverAt: s.handover?.takenOverAt ? new Date(s.handover.takenOverAt).toISOString() : undefined,
       tasks: { open: myTasks.length, overdue: myTasks.filter((t) => t.status === 'Overdue' || (t.dueAt && new Date(t.dueAt).getTime() < now)).length, byDept },
+      docs: Object.fromEntries(LEGAL_DOCS.map((d) => [d, docCell(s.legal?.[d])])) as Record<LegalDocKey, Cell>,
+      sd: s.steps?.sdMapping?.status === 'Completed' ? 'Done' : s.steps?.sdMapping?.status === 'In Progress' ? 'In Progress' : 'Pending',
+      apna: apnaRegistered ? 'Done' : 'Pending',
+      // an open installation is not "in progress" for go-live: Tech / Cash live stay Pending until marked Live (same as the site page)
+      techLive: i?.activation?.techLive === 'Live' ? 'Done' : 'Pending',
+      cashLive: i?.activation?.cashLive === 'Live' ? 'Done' : 'Pending',
+      installStatus: i ? (i.locked || i.approval === 'Approved' ? 'Approved' : i.status) : undefined,
+      installId: i?.installId,
+      steps: Object.fromEntries(Object.entries(s.steps ?? {}).map(([k, v]) => [k, (v as { status?: string })?.status ?? 'Not Started'])),
     }
   })
   const deptModules: Record<string, string[]> = { Legal: ['Legal'], Finance: ['Finance'], Onboarding: ['Onboarding'], Operations: ['Operations'], Project: ['Projects', 'Site Installation', 'Franchise'] }

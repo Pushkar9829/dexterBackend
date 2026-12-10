@@ -99,9 +99,9 @@ describe('onboarding: master / super-master applications (category-aware submit 
     const k = await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(ph)).send({ status: 'KYC pending' })
     expect(k.status).toBe(200)
     const caseId = k.body.kycCaseId
-    for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement']) await api().post(`${P}/onboarding/kyc/${caseId}/documents`).set(auth(sub)).send({ type, name: `${type}.pdf` }).expect(200)
+    for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement', 'EB Bill']) await api().post(`${P}/onboarding/kyc/${caseId}/documents`).set(auth(sub)).send({ type, name: `${type}.pdf` }).expect(200)
     await api().post(`${P}/onboarding/kyc/${caseId}/verify`).set(auth(legal)).expect(200)
-    await api().patch(`${P}/onboarding/kyc/${caseId}`).set(auth(legal)).send({ checklist: { panActive: true, aadhaarConsent: true, addressLegible: true, rentValid: true } }).expect(200)
+    for (const type of ['Aadhaar', 'Rent Agreement', 'EB Bill']) await api().post(`${P}/onboarding/kyc/${caseId}/document-review`).set(auth(legal)).send({ type, status: 'Verified' }).expect(200)
     const kyc = await api().post(`${P}/onboarding/kyc/${caseId}/decision`).set(auth(legal)).send({ approve: true })
     expect(kyc.body.status, JSON.stringify(kyc.body)).toBe('Approved')
     const a = await api().post(`${P}/onboarding/applications/${id}/decision`).set(auth(ph)).send({ decision: 'Approved' })

@@ -101,6 +101,7 @@ async function applyChange(c: mongoose.HydratedDocument<FundingChangeDoc>, by: s
   if (!s) throw notFound('Site')
   const before = s.siteType
   s.siteType = c.toType
+  s.siteTypeDefaulted = false
   await s.save(sess())
   c.status = 'Applied'
   c.appliedAt = new Date()

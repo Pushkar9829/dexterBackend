@@ -20,7 +20,7 @@ if ((process.env.NODE_ENV ?? '').toLowerCase() === 'production' && !flag('allow-
   process.exit(2)
 }
 
-const SECTIONS = ['operations', 'operations2', 'business', 'business2', 'finance', 'platform'] as const
+const SECTIONS = ['operations', 'operations2', 'business', 'business2', 'finance', 'platform', 'lifecycle'] as const
 const loaded: { section: string; flows: Flows }[] = []
 for (const s of SECTIONS) {
   if (!fs.existsSync(new URL(`./demo/${s}.ts`, import.meta.url))) continue

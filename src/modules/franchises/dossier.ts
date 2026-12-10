@@ -12,7 +12,13 @@ export const atmRow = z.object({ atmId: cell, bank: cell, siteType: z.enum(['', 
 /** Checklist for WLA Site (8 documents, Sumit's DOCUMENTS order): Yes / No + attachment. */
 export const docRow = z.object({ status: z.enum(['', 'Yes', 'No']).optional(), file: fileRef.nullable().optional() }).strict()
 
-export const DOSSIER_LIMITS = { nearestAtms: 5, hitachiAtms: 2, documents: 8, images: 15 } as const
+export const DOSSIER_LIMITS = { nearestAtms: 5, hitachiAtms: 2, documents: 8, images: 10 } as const
+/** Client 08.12.2026: the PPT images went from 15 slots to 10. Old 15-slot index of each new slot (terrace right /
+ *  left / opposite / back and satellite view were dropped). Same map as the frontend (src/data/applications.ts). */
+export const OLD_IMAGE_INDEX = [0, 1, 2, 3, 4, 5, 6, 7, 12, 13] as const
+/** An images array in the 10-slot order; an old 15-slot array is remapped and the dropped views are left out. */
+export const imagesOf = <T>(a: readonly (T | null | undefined)[]): (T | null)[] =>
+  (a.length > DOSSIER_LIMITS.images ? OLD_IMAGE_INDEX.map((i) => a[i]) : a.slice()).map((x) => x ?? null)
 
 /** Structured dossier fields; `null` clears one. */
 export const dossierStructFields = {
@@ -21,7 +27,8 @@ export const dossierStructFields = {
   nearestAtms: z.array(atmRow).max(DOSSIER_LIMITS.nearestAtms).nullable().optional(),
   hitachiAtms: z.array(atmRow).max(DOSSIER_LIMITS.hitachiAtms).nullable().optional(),
   documents: z.array(docRow).max(DOSSIER_LIMITS.documents).nullable().optional(),
-  images: z.array(fileRef.nullable()).max(DOSSIER_LIMITS.images).nullable().optional(),
+  images: z.preprocess((v) => (Array.isArray(v) && v.length === 15 ? imagesOf(v) : v), // an old 15-slot array is remapped
+    z.array(fileRef.nullable()).max(DOSSIER_LIMITS.images)).nullable().optional(),
 } satisfies Record<(typeof DOSSIER_STRUCT_KEYS)[number], z.ZodTypeAny>
 
 /** PATCH body: text fields ('' clears) + structured fields (null clears). Unknown keys are rejected. */

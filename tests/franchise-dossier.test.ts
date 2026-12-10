@@ -92,7 +92,7 @@ describe('approval copies the WLA Franchise Application Form into the franchise'
     expect(d.nearestAtms![0]).toEqual(row('SBI001'))
     expect(d.hitachiAtms![0]!.atmId).toBe('HIT01')
     expect(d.documents![0]).toEqual({ status: 'Yes', file: file('site.pptx') })
-    expect(d.images).toHaveLength(15)
+    expect(d.images).toHaveLength(10) // client 08.12.2026: 15 slots → 10
     expect(d.images![0]).toEqual(file('front.jpg'))
     // site: created with the city; funding model from the form's fundingModel, never from "Full Shop"
     expect(await Site.findOne({ siteId: 'SITE-UP-MTH-01' }).lean()).toMatchObject({ atmId: 'DXUP77701', frId: f.frId, city: 'Mathura', siteType: 'SF' })

@@ -69,6 +69,16 @@ export function requireInstall(action: InstallAction) {
   }
 }
 
+/** Passes when the user holds ANY of the actions (client 09.12.2026: uploaders may also delete / replace a stage photo). */
+export function requireInstallAny(...actions: InstallAction[]) {
+  return async (req: Request, _res: Response, next: NextFunction) => {
+    const a = req.auth
+    if (!a) throw unauthorized()
+    for (const action of actions) if (await installCan({ role: a.role, employeeId: a.employeeId }, action)) return next()
+    throw forbidden('This step needs the upload or verify right on installations (or full Projects access).', 'FUNCTIONAL_ROLE_REQUIRED', { actions })
+  }
+}
+
 /** Employee ids this employee covers: own id + exited employees they replaced (follows chains). */
 export async function coveredEmployees(employeeId?: string) {
   if (!employeeId) return { ids: [] as string[], names: [] as string[] }

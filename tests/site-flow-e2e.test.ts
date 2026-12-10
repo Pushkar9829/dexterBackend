@@ -21,7 +21,7 @@ const SITE = 'SIT-FLW-01'
 const ATM = 'FLW00001'
 const FORM = {
   ...UNIT_STEP1,
-  siteName: 'Flow Cash Point', state: 'Uttar Pradesh', city: 'Bareilly', district: 'Bareilly', franchiseName: 'Flow Cash Point',
+  siteName: 'Flow Cash Point', state: 'Uttar Pradesh', city: 'Bareilly', district: 'Bareilly', franchiseName: 'Flow Cash Point', siteNumber: 'SITE-UP-BRL-01',
   contactNumber: '9876500021', email: 'flow.cash@example.com', pinCode: '243001', panNumber: 'ABCDE1234F', dob: '1985-04-12', aadhaar: '123456789012', applicantName: 'Ravi Kumar',
   documents: [{ file: { name: 'ppt.pdf', size: 1000 } }, { file: { name: 'pan.pdf', size: 1000 } }],
 }
@@ -58,9 +58,9 @@ describe('site flow: every module completes its own Site Master step', () => {
     expect(tis.body.error.code).toBe('LOI_NOT_VERIFIED')
     // KYC runs in parallel: approved by Legal → the site's Legal › KYC track completes
     const caseId = (await OnboardingApplication.findOne({ appId }).lean())!.kycCaseId!
-    for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement']) await api().post(`${P}/onboarding/kyc/${caseId}/documents`).set(auth(sub)).send({ type, name: `${type}.pdf` }).expect(200)
+    for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement', 'EB Bill']) await api().post(`${P}/onboarding/kyc/${caseId}/documents`).set(auth(sub)).send({ type, name: `${type}.pdf` }).expect(200)
     await api().post(`${P}/onboarding/kyc/${caseId}/verify`).set(auth(legal)).expect(200)
-    await api().patch(`${P}/onboarding/kyc/${caseId}`).set(auth(legal)).send({ checklist: { panActive: true, aadhaarConsent: true, addressLegible: true, rentValid: true } }).expect(200)
+    for (const type of ['Aadhaar', 'Rent Agreement', 'EB Bill']) await api().post(`${P}/onboarding/kyc/${caseId}/document-review`).set(auth(legal)).send({ type, status: 'Verified' }).expect(200)
     expect((await api().post(`${P}/onboarding/kyc/${caseId}/decision`).set(auth(legal)).send({ approve: true })).body.status).toBe('Approved')
     expect((await KycCase.findOne({ caseId }).lean())!.franchiseId).toBe(frId)
     expect((await site()).legal.KYC.final).toBe('Complete')

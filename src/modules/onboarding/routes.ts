@@ -21,7 +21,10 @@ onboardingRouter.get('/applications', requireRight('Onboarding', 'View'), valida
   const page = await paginate(OnboardingApplication, { ...pickFilters(q, ['status', 'type', 'state']), ...(q.frId ? { 'network.frId': q.frId } : {}), ...textFilter(q.q, ['appId', 'applicantName', 'applicantEmail', 'city']) }, q, { defaultSort: '-updatedAt' })
   const counts = Object.fromEntries(await Promise.all(APP_STATUSES.map(async (s) => [s, await OnboardingApplication.countDocuments({ status: s })])))
   // Bank account numbers masked in the list as on GET /applications/:id.
-  res.json({ ...page, items: page.items.map((a) => ({ ...a, form: { ...(a.form ?? {}), ...('accountNumber' in (a.form ?? {}) ? { accountNumber: svc.maskAccount(a.form.accountNumber) } : {}) } })), counts })
+  // Client 09.12.2026: each row carries its KYC case status, so Master data shows the real KYC state of an application.
+  const caseIds = page.items.map((a) => a.kycCaseId).filter(Boolean) as string[]
+  const kycOf = new Map((caseIds.length ? await KycCase.find({ caseId: { $in: caseIds } }, { caseId: 1, status: 1 }).lean() : []).map((k) => [k.caseId, k.status]))
+  res.json({ ...page, items: page.items.map((a) => ({ ...a, kycStatus: a.kycCaseId ? kycOf.get(a.kycCaseId) : undefined, form: { ...(a.form ?? {}), ...('accountNumber' in (a.form ?? {}) ? { accountNumber: svc.maskAccount(a.form.accountNumber) } : {}) } })), counts })
 })
 onboardingRouter.get('/applications/export.csv', requireRight('Onboarding', 'Export'), async (_req, res) => {
   const rows = await OnboardingApplication.find().sort('appId').lean()
@@ -71,7 +74,7 @@ onboardingRouter.post('/applications/:id/decision', requireRight('Onboarding', '
   res.json(await svc.setApplicationStatus(p(req.params.id), req.valid.body.decision, req.valid.body.reason))
 })
 
-onboardingRouter.post('/applications/:id/start-installation', requireRight('Onboarding', 'Edit'), validate({ body: z.object({ siteId: z.string().trim().regex(/^[A-Za-z0-9-]{4,40}$/, 'Site ID: 4–40 letters, digits or hyphens'), atmId: z.string().trim().regex(/^[A-Za-z0-9]{4,20}$/, 'ATM ID: 4–20 letters or digits'), executive: z.string().trim().min(1, 'Select the Project Executive'), crmExecutive: z.string().trim().min(1, 'Select the CRM Executive'), targetDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Target date: YYYY-MM-DD') }) }), async (req, res) => {
+onboardingRouter.post('/applications/:id/start-installation', requireRight('Onboarding', 'Edit'), validate({ body: z.object({ siteId: z.string().trim().regex(/^[A-Za-z0-9-]{4,40}$/, 'Site ID: 4–40 letters, digits or hyphens'), atmId: z.string().trim().regex(/^([A-Za-z0-9]{4,20})?$/, 'ATM ID: 4–20 letters or digits').optional(), executive: z.string().trim().min(1, 'Select the Project Executive'), crmExecutive: z.string().trim().min(1, 'Select the CRM Executive'), targetDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Target date: YYYY-MM-DD') }) }), async (req, res) => {
   res.json(await svc.startSiteInstallation(p(req.params.id), req.valid.body))
 })
 onboardingRouter.post('/applications/:id/provision', requireRight('Onboarding', 'Approve'), async (req, res) => {
@@ -126,6 +129,10 @@ const kycFieldsPatch = z
   .strict()
 onboardingRouter.patch('/kyc/:id', reviewer, validate({ body: z.object({ note: z.string().max(1000).optional(), checklist: z.object({ panActive: z.boolean(), aadhaarConsent: z.boolean(), addressLegible: z.boolean(), rentValid: z.boolean() }).partial().optional(), checkedDocs: z.array(z.enum(KYC_DOCS)).optional(), fields: kycFieldsPatch.optional() }).strict() }), async (req, res) => {
   res.json(await svc.updateKycReview(p(req.params.id), req.valid.body))
+})
+/** Client 08.12.2026: verify or reject one KYC document; a rejection needs the reason and sends the case back for resubmission. */
+onboardingRouter.post('/kyc/:id/document-review', reviewer, validate({ body: z.object({ type: z.enum(KYC_DOCS), status: z.enum(['Verified', 'Rejected']), reason: z.string().trim().max(500).optional() }).strict() }), async (req, res) => {
+  res.json(await svc.reviewKycDoc(p(req.params.id), req.valid.body.type, req.valid.body.status, req.valid.body.reason))
 })
 onboardingRouter.post('/kyc/:id/verify', reviewer, async (req, res) => {
   res.json(await svc.runKycCheck(p(req.params.id)))

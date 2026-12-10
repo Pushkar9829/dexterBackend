@@ -34,6 +34,8 @@ export async function resolveParent(tier: Tier, ref: { kind: ParentRef['kind']; 
 export type CreateFranchiseInput = Pick<FranchiseDoc, 'name' | 'tier' | 'state' | 'city'> & {
   atms?: number; entity?: EntityType; parent: { kind: ParentRef['kind']; id?: string }; agreementNo?: string; agreementDate?: string; agreementValidTill?: string;
   reportingManager?: string; assignedTeam?: string; contactEmail?: string; contactMobile?: string
+  /** From an application: the franchisee as owner and the application's maker as creator (not the approving admin). */
+  owner?: string; createdBy?: string
   /** Approval copy of the application form (onboarding provisionNetwork); callers validate these. */
   dossier?: FranchiseDoc['dossier']; bank?: FranchiseDoc['bank']; pan?: string; gstin?: string; registeredAddress?: string; pin?: string
 }
@@ -78,8 +80,8 @@ export async function createFranchise(input: CreateFranchiseInput) {
     const actor = currentActor()
     const [f] = await Franchise.create(
       [{
-        ...input, dossier: { ...(input.dossier ?? {}), dexterErpUserId }, frId, code, partnerCode: `PC-${sc}-NEW`, parent, atms: input.atms ?? 0, kyc: 'Pending', status: 'Pending Approval', owner: actor.name, entity: input.entity ?? 'Individual', nocPending: false,
-        mappingHistory: [{ id: `MAP-${frId}-0`, to: parent, at: new Date(), by: actor.name, reason: 'Created' }], entityHistory: [], statusHistory: [], createdBy: actor.userId,
+        ...input, dossier: { ...(input.dossier ?? {}), dexterErpUserId }, frId, code, partnerCode: `PC-${sc}-NEW`, parent, atms: input.atms ?? 0, kyc: 'Pending', status: 'Pending Approval', owner: input.owner || actor.name, entity: input.entity ?? 'Individual', nocPending: false,
+        mappingHistory: [{ id: `MAP-${frId}-0`, to: parent, at: new Date(), by: actor.name, reason: 'Created' }], entityHistory: [], statusHistory: [], createdBy: input.createdBy || actor.userId,
       }],
       sess(),
     )

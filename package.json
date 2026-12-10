@@ -20,7 +20,8 @@
     "lint": "eslint . && tsc -p tsconfig.json --noEmit",
     "mongo:start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-mongo.ps1",
     "mongo:stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop-mongo.ps1",
-    "seed:edge": "tsx --env-file-if-exists=.env scripts/seed-edge-cases.ts"
+    "seed:edge": "tsx --env-file-if-exists=.env scripts/seed-edge-cases.ts",
+    "migrate:images-10": "tsx --env-file-if-exists=.env scripts/migrate-images-10.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

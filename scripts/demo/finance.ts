@@ -230,6 +230,7 @@ const REGS: RegSpec[] = [
       hpyCode: 'HPY-TN-0082',
       contact: '9840012345',
       emailId: 'chola.cashpoint@example.in',
+      aadhaarLinkedMobile: '9840012345',
       nameAsPerBank: 'Chola Cash Point Services LLP',
       bankName: v === 'cor' ? 'Indian Bank' : 'ICICI Bank',
       accountNumber: v === 'cor' ? '6050012345671' : '6050012345672',
@@ -367,30 +368,67 @@ const REGS: RegSpec[] = [
   },
 ]
 
+/** Approve / reject a register record; registers with a Finance verification stage get verified (or rejected) by Finance first. */
+async function decide(path: string, id: string, how: 'approve' | 'reject', body: Record<string, unknown>) {
+  const first = await as(how === 'approve' ? 'admin' : 'admin', 'POST', `${path}/${id}/${how}`, body)
+  if (first.status < 300) return first.body
+  const code = first.body?.error?.code
+  if (how === 'approve' && code === 'NOT_VERIFIED') {
+    expectStatus(await as('finance', 'POST', `${path}/${id}/verify`, {}), 200)
+    return expectStatus(await as('admin', 'POST', `${path}/${id}/approve`, body), 200)
+  }
+  if (how === 'reject' && code === 'APPROVAL_STAGE') return expectStatus(await as('finance', 'POST', `${path}/${id}/reject`, body), 200)
+  return expectStatus(first, 200)
+}
+
+/** SD / CLF need the site's WLA account (approved) and payout account (Mapped) first — map them once per demo site. */
+async function ensureAccounts(atmId: string) {
+  const s = (await as('admin', 'GET', `/sites/by-atm/${atmId}`)).body
+  const site = s?.site ?? s
+  if (!site?.siteId) return
+  const wla = await allPages('finance', `/finance/settlement-mappings?q=${encodeURIComponent(`DEMO-MAP-${atmId}`)}`)
+  if (!wla.some((r: any) => r.status === 'Approved' && r.data?.mappingType === 'WLA')) {
+    const fid = await uploadDoc('finance', `cancelled-cheque-${atmId}.pdf`, 'ac-change-request')
+    const c0 = await as('finance', 'POST', '/finance/settlement-mappings', { atmId, mappingType: 'WLA', franchiseeName: `DEMO-MAP-${atmId}`, nameAsPerBank: 'Demo Franchise Account', bankName: 'Indian Bank', accountNumber: `60500${atmId.replace(/\D/g, '').padStart(8, '0')}`, ifscCode: 'IDIB000T012', aadhaarLinkedMobile: '9840012345', emailId: 'demo.franchise@example.in', documentFileIds: [fid], effectiveDate: '2026-10-01', submit: true })
+    const c = c0.body?.error?.code === 'DUPLICATE' ? null : expectStatus(c0, 201) // already mapped by an earlier run
+    if (c) await decide('/finance/settlement-mappings', c.recordId, 'approve', { note: demo('cancelled cheque matches') })
+  }
+  if (site.payout?.status !== 'Mapped') {
+    const fid = await uploadDoc('finance', `payout-proof-${atmId}.pdf`, 'ac-change-request')
+    const c = await call('finance', 'POST', '/finance/payout-accounts', { atmId, loiCode: `LOI-${site.siteId}`, panName: 'DEMO FRANCHISE', panNo: 'AAJFT3411K', accName: 'Demo Franchise Account', accNo: `91200${atmId.replace(/\D/g, '').padStart(8, '0')}`, bankName: 'Axis Bank', ifsc: 'UTIB0000456', documentFileId: fid, submit: true }, 201)
+    await decide('/finance/payout-accounts', c.recordId, 'approve', { note: demo('payout account verified') })
+  }
+}
+
 /** Drive one register record to its target state (resumable). */
 async function driveRegister(spec: RegSpec, v: 'rej' | 'cor') {
   const path = `/finance/${spec.key}`
+  const maker: Persona = ['gst-invoices', 'clf', 'security-deposits'].includes(spec.key) ? 'mis' : 'finance'
   for (let i = 0; i < 8; i++) {
     const acted = i > 0
     const list = await allPages('finance', path)
     const rec = list.find((r) => spec.is(r, v))
     if (!rec) {
+      const b0 = spec.body(v, 'x') as { atmId?: string }
+      if (['clf', 'security-deposits'].includes(spec.key) && b0.atmId) await ensureAccounts(b0.atmId)
       const fid = await uploadDoc('finance', `demo-${spec.key}-${v}.pdf`, spec.filePurpose ?? 'ac-change-request')
-      await call('finance', 'POST', path, { ...spec.body(v, fid), submit: true }, 201)
+      // registers with a Finance verification stage: MIS makes, so Finance can verify / reject (maker-checker)
+      await call(['gst-invoices', 'clf', 'security-deposits'].includes(spec.key) ? 'mis' : 'finance', 'POST', path, { ...spec.body(v, fid), submit: true }, 201)
       continue
     }
     const id = rec.recordId
     if (v === 'rej') {
       if (rec.status === 'Rejected') return { id, done: rec.rejectReason ? 'Rejected' : 'Rejected (no reason)', acted }
-      if (rec.status === 'Submitted') await call('admin', 'POST', `${path}/${id}/reject`, { reason: spec.rejectReason })
-      else if (rec.status === 'Draft') await call('finance', 'POST', `${path}/${id}/submit`)
+      if (rec.status === 'Submitted' || rec.status === 'Verified') await decide(path, id, 'reject', { reason: spec.rejectReason })
+      else if (rec.status === 'Draft') await call(maker, 'POST', `${path}/${id}/submit`)
       else throw new Error(`${id} is ${rec.status} — not the rejected DEMO record`)
       continue
     }
     if (rec.status === 'Approved' && rec.correctedBy) return { id, done: `Approved v${rec.version} (corrected)`, acted }
-    if (rec.status === 'Submitted') await call('admin', 'POST', `${path}/${id}/approve`, { note: demo(rec.correctedBy ? 'correction verified against the documents' : 'verified against the documents') })
-    else if (rec.status === 'Approved') await call('finance', 'POST', `${path}/${id}/correct`, spec.correct)
-    else if (rec.status === 'Draft' || rec.status === 'Rejected') await call('finance', 'POST', `${path}/${id}/submit`)
+    if (rec.status === 'Submitted' || rec.status === 'Verified') await decide(path, id, 'approve', { note: demo(rec.correctedBy ? 'correction verified against the documents' : 'verified against the documents') })
+    else if (rec.status === 'Approved' && maker === 'mis') return { id, done: 'Approved (the correction step needs a second Finance Team user: verification is Finance-only, maker-checker)', acted }
+    else if (rec.status === 'Approved') await call(maker, 'POST', `${path}/${id}/correct`, spec.correct)
+    else if (rec.status === 'Draft' || rec.status === 'Rejected') await call(maker, 'POST', `${path}/${id}/submit`)
   }
   throw new Error(`${spec.key} ${v}: target state not reached`)
 }
@@ -614,7 +652,7 @@ export const flows: Flows = {
     await step(`${MAR_NAME}: released by Super Admin (dev NEFT file)`, async () => {
       mar = await findBatch(MAR_NAME)
       if (mar.status !== 'Approved') throw new Already(`${mar.batchId} ${mar.status} (${mar.releases?.length ?? 0} release(s))`)
-      const r = await call('sa', 'POST', `/payout/batches/${mar.batchId}/release`, { paymentMode: 'NEFT', debitAccount: 'Dexter Nodal A/c 921020054812301', valueDate: '2026-04-07' })
+      const r = await call('sa', 'POST', `/payout/batches/${mar.batchId}/release`, { paymentMode: 'NEFT', debitAccount: 'Dexter Payout Account - 5012004471', valueDate: '2026-04-07' })
       return `${r.releaseId}: ${r.count} line(s), ${r.held} held`
     })
     await step('bank status entered manually: A/B/E credited (UTR), C and D failed (reason)', async () => {
@@ -630,7 +668,7 @@ export const flows: Flows = {
       if (!l) throw new Skip(`${MAR.C} has no line`)
       if ((l.attempt ?? 1) > 1) throw new Already(`${l.lineId} attempt ${l.attempt} (${l.pay}/${l.utrStatus})`)
       if (l.pay === 'Failed' && l.failSource === 'Manual') await call('admin', 'POST', `/payout/batches/${mar.batchId}/lines/${l.lineId}/failure/confirm`, { reason: demo('bank return advice R03 checked in the NEFT return file') })
-      const r = await call('admin', 'POST', `/payout/batches/${mar.batchId}/release`, { paymentMode: 'NEFT', debitAccount: 'Dexter Nodal A/c 921020054812301', valueDate: '2026-04-14' })
+      const r = await call('admin', 'POST', `/payout/batches/${mar.batchId}/release`, { paymentMode: 'NEFT', debitAccount: 'Dexter Payout Account - 5012004471', valueDate: '2026-04-14' })
       return `${r.releaseId}: ${r.count} line(s) re-sent`
     })
     await step(`re-released ${MAR.C} credited (UTR); ${MAR.D} stays Failed awaiting confirmation`, async () => {
@@ -876,6 +914,10 @@ export const flows: Flows = {
         body: (fid: string) => ({ atmId: 'DXUP70035', mobileNo: '8126817131', requestDate: '2026-11-20', hasSettlementChange: true, settlementNew: { nameAsPerBank: 'Ranjeet Pal', bankName: 'Bank of Baroda', accountNumber: '29870100012345', ifscCode: 'BARB0KANPUR', reasonForChange: 'Moving settlement to the Bank of Baroda current account' }, hasPayoutChange: false, documentFileIds: [fid], note: demo('DEMO-FR settlement account change from the franchise portal') }),
       },
     ]
+    await step('franchisee site DXUP70042: WLA + payout accounts mapped (needed before a CLF)', async () => {
+      await ensureAccounts('DXUP70042')
+      return 'mapped'
+    }, { soft: true })
     for (const K of KINDS) {
       await step(`franchisee submits ${K.kind} (own site) → Finance ${K.decide}s`, async () => {
         let rec = (await allPages('fr', `/my/finance/${K.kind}`)).find(K.is)
@@ -887,7 +929,7 @@ export const flows: Flows = {
           rec = await call('fr', 'POST', `/my/finance/${K.kind}`, b, 201)
         }
         const path = `/finance/${K.reg}/${rec.recordId}`
-        const r = K.decide === 'approve' ? await call('finance', 'POST', `${path}/approve`, { note: demo('checked against the franchise documents') }) : await call('finance', 'POST', `${path}/reject`, { reason: demo('cancelled cheque is not legible — upload a clear copy with the bank seal') })
+        const r = K.decide === 'approve' ? await decide(`/finance/${K.reg}`, rec.recordId, 'approve', { note: demo('checked against the franchise documents') }) : await call('finance', 'POST', `${path}/reject`, { reason: demo('cancelled cheque is not legible — upload a clear copy with the bank seal') })
         return `${r.recordId} ${r.status}${r.ext?.irnStatus ? ` (IRN ${r.ext.irnStatus})` : ''}`
       })
     }

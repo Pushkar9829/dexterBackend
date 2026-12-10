@@ -8,9 +8,9 @@ import { audit } from '../audit/service.js'
 import { Employee } from '../employees/model.js'
 import { createEmployee } from '../employees/service.js'
 import type { HydratedDocument } from 'mongoose'
-import { Franchise, type ParentRef, type Tier } from '../franchises/model.js'
-import { ALLOWED_PARENT, createFranchise } from '../franchises/service.js'
-import { dossierFromForm } from '../franchises/dossier.js'
+import { ENTITY_TYPES, Franchise, type EntityType, type ParentRef, type Tier } from '../franchises/model.js'
+import { ALLOWED_PARENT, changeStatus, createFranchise } from '../franchises/service.js'
+import { dossierFromForm, imagesOf } from '../franchises/dossier.js'
 import { ACCOUNT_RX, GSTIN_RX, IFSC_RX as FR_IFSC_RX, PAN_RX, PIN_RX as FR_PIN_RX } from '../franchises/profile.js'
 import { StoredFile } from '../files/model.js'
 import { Site } from '../sites/model.js'
@@ -20,7 +20,7 @@ import { startInstallation } from '../projects/service.js'
 import { recomputeForFranchise, recomputeSteps } from '../sites/flow.js'
 import { loiVerified } from '../sites/lifecycle.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
-import { KYC_DOCS, KycCase, OnboardingApplication, OnboardingEmployee, type AppStatus, type ApplicationDoc, type KycCaseDoc, type OnbEmployeeDoc } from './model.js'
+import { KYC_DOCS, KYC_REQUIRED_DOCS, KycCase, type KycDocType, OnboardingApplication, OnboardingEmployee, type AppStatus, type ApplicationDoc, type KycCaseDoc, type OnbEmployeeDoc } from './model.js'
 
 // ══════════════════════════════ Applications ══════════════════════════════
 
@@ -230,6 +230,10 @@ export async function saveApplication(appId: string | null, input: { applicantNa
     if (gstFile && doc.gst?.status !== 'Verified' && doc.gst?.fileId !== gstFile.fileId)
       doc.gst = { status: 'Uploaded', fileId: gstFile.fileId, name: gstFile.name, gstin: txt(form.gstin) || doc.gst?.gstin, uploadedAt: new Date(), uploadedBy: actor.name, uploadedByUserId: actor.userId }
     else if (!doc.gst && doc.status !== 'Draft') doc.gst = { status: 'Pending', gstin: txt(form.gstin) || undefined }
+    // client 09.12.2026: a unit franchise is submitted with its Site Number — Projects › Site installation finds the
+    // approved application by it, and an approved application can no longer be edited to add it.
+    if (input.submit && doc.type === 'Franchise' && !/^[A-Za-z0-9-]{4,40}$/.test(txt(form.siteNumber)))
+      throw badRequest('Enter the Site Number (4–40 letters, digits or hyphens) before submitting', { siteNumber: 'Required' }, 'SITE_NUMBER_REQUIRED')
     // Registration shows in KYC at once (same onboarding record), but verification waits for the admin approval.
     if (input.submit && !doc.kycCaseId) doc.kycCaseId = (await openKycFromApplication(doc.toObject(), 'Awaiting admin approval')).caseId
     await doc.save(sess())
@@ -269,20 +273,31 @@ export async function setApplicationStatus(appId: string, to: AppStatus, note?: 
       const k = app.kycCaseId ? await KycCase.findOne({ caseId: app.kycCaseId }, { status: 1 }, sess()).lean() : null
       if (k?.status !== 'Approved') throw conflict('KYC must be approved before the application can be approved', 'KYC_NOT_APPROVED')
     }
-    if (to === 'Approved' || to === 'Rejected') app.decision = { by: actor.name, byUserId: actor.userId, at: new Date(), reason: note }
-    app.history.push({ at: new Date(), by: actor.name, byUserId: actor.userId, from, to, note })
-    app.status = to
-    await app.save(sess())
-    if (to === 'Approved') {
-      const network = await provisionNetwork(app)
-      await completeOnboardingStep(network.siteIds, appId)
-    for (const id of network.siteIds) await recomputeSteps(id)
-    }
-    await audit({ entity: 'OnboardingApplication', ref: appId, action: `Application ${from} → ${to}`, detail: note, before: { status: from }, after: { status: to } })
-    const event = to === 'Approved' ? 'Approve' : to === 'Rejected' ? 'Reject' : to === 'Under review' || to === 'Draft' ? 'Return' : 'Submit'
-    await emitWorkflow({ module: 'Onboarding', event, refId: appId, vars: { Record_ID: appId, Franchise_Name: app.applicantName, Current_Status: to, Pending_Action: note }, nextAction: to === 'KYC pending' ? { title: `KYC verification for ${app.applicantName} (${app.kycCaseId})`, dueHours: 48 } : undefined })
+    await moveApplication(app, to, note)
     return app.toObject()
   })
+}
+
+/** The status move itself (decision, history, save, network on approval, audit, workflow). Runs inside a transaction. */
+async function moveApplication(app: HydratedDocument<ApplicationDoc>, to: AppStatus, note?: string) {
+  const actor = currentActor()
+  const from = app.status
+  const appId = app.appId
+  if (to === 'Approved' || to === 'Rejected') app.decision = { by: actor.name, byUserId: actor.userId, at: new Date(), reason: note }
+  app.history.push({ at: new Date(), by: actor.name, byUserId: actor.userId, from, to, note })
+  app.status = to
+  await app.save(sess())
+  if (to === 'Approved') {
+    const network = await provisionNetwork(app)
+    await completeOnboardingStep(network.siteIds, appId)
+    for (const id of network.siteIds) await recomputeSteps(id)
+    // client 09.12.2026: an approved application (= KYC approved) makes the franchise Active — no separate network approval
+    const fr = network.frId ? await Franchise.findOne({ frId: network.frId }, { status: 1 }, sess()).lean() : null
+    if (fr?.status === 'Pending Approval') await changeStatus(network.frId, 'Active', `Application ${appId} approved (KYC ${app.kycCaseId ?? ''} approved)`)
+  }
+  await audit({ entity: 'OnboardingApplication', ref: appId, action: `Application ${from} → ${to}`, detail: note, before: { status: from }, after: { status: to } })
+  const event = to === 'Approved' ? 'Approve' : to === 'Rejected' ? 'Reject' : to === 'Under review' || to === 'Draft' ? 'Return' : 'Submit'
+  await emitWorkflow({ module: 'Onboarding', event, refId: appId, vars: { Record_ID: appId, Franchise_Name: app.applicantName, Current_Status: to, Pending_Action: note }, nextAction: to === 'KYC pending' ? { title: `KYC verification for ${app.applicantName} (${app.kycCaseId})`, dueHours: 48 } : undefined })
 }
 
 // ══════════════════════════ Approval → network ══════════════════════════
@@ -310,13 +325,25 @@ async function parentFromForm(tier: Tier, form: Record<string, unknown>): Promis
  * Site details that are missing / invalid / taken are skipped (reason recorded) — they never block the approval.
  */
 export async function provisionNetwork(app: HydratedDocument<ApplicationDoc>) {
-  if (app.network?.frId) return app.network
   const form = app.form as Record<string, unknown>
   const tier = TIER_OF_TYPE[app.type] ?? 'Franchise'
   const state = s(form.state) || s(app.state)
   const city = s(form.city) || s(app.city)
+  if (app.network?.frId) {
+    // client 09.12.2026: the franchise exists (KYC approval approves the application) but its site does not yet —
+    // "Start site installation" adds the site to the existing franchise.
+    if (tier !== 'Franchise' || app.network.siteIds?.length) return app.network
+    const fr = await Franchise.findOne({ frId: app.network.frId }, { frId: 1, name: 1 }, sess()).lean()
+    if (!fr) return app.network
+    const made = await siteFromForm(form, fr, state, city, app.createdBy)
+    if (!made.siteIds.length) return { ...app.network, skipped: made.skipped }
+    app.network = { ...app.network, siteIds: made.siteIds, skipped: made.skipped }
+    app.markModified('network')
+    await app.save(sess())
+    await audit({ entity: 'OnboardingApplication', ref: app.appId, action: 'Site created for the approved franchise', detail: `${fr.frId} · sites ${made.siteIds.join(', ')}`, after: app.network })
+    return app.network
+  }
   if (!state || !city) throw badRequest('The application has no state / city — complete the form before approval', undefined, 'INCOMPLETE_APPLICATION')
-  const skipped: { reason: string }[] = []
   const profileNotes: { reason: string }[] = []
   const fr = await createFranchise({
     name: s(form.franchiseName) || app.applicantName, tier, state, city, parent: await parentFromForm(tier, form),
@@ -324,32 +351,10 @@ export async function provisionNetwork(app: HydratedDocument<ApplicationDoc>) {
     contactMobile: [s(form.contactNumber), s(form.businessMobile)].map((m) => m.replace(/\D/g, '')).find((m) => MOBILE_10.test(m)) || undefined,
     ...profileFromForm(form, profileNotes),
     dossier: dossierFromForm(form, isMasterType(app.type)),
+    // owner is the franchisee, creator is the application's maker (the approving admin showed as both)
+    owner: s(form.applicantAuthorizedPersonName) || s(form.nameOnCheque) || app.applicantName, createdBy: app.createdBy,
   })
-  const siteIds: string[] = []
-  const siteId = s(form.siteNumber) || s(form.siteId)
-  const atmId = (s(form.existingAtmId) || s(form.atmId)).toUpperCase()
-  if (tier === 'Franchise' && (siteId || atmId)) {
-    const pin = s(form.pinCode)
-    const reason = !siteId || !/^[A-Za-z0-9-]{4,40}$/.test(siteId) ? 'Site ID missing or invalid'
-      : !atmId || !/^[A-Z0-9]{4,20}$/.test(atmId) ? 'ATM ID missing or invalid'
-      : !/^\d{6}$/.test(pin) ? 'PIN code missing or invalid'
-      : (await Site.exists({ $or: [{ siteId }, { atmId }] }).session(sess().session ?? null)) ? `Site ${siteId} / ATM ${atmId} already exists`
-      : null
-    if (reason) skipped.push({ reason })
-    else {
-      // Funding model: the form's "8. Site Type" (Full Shop / Shop in Shop) is the shop format, not the funding model,
-      // so it is never mapped here. The unit wizard has no funding-model field; an application that carries one
-      // (fundingModel) uses it, otherwise the site starts as FFM (the existing default) and is changed later through
-      // the funding change request (sites/fundingChange.ts).
-      const fm = s(form.fundingModel).toUpperCase()
-      const siteType = (FUNDING_MODELS as readonly string[]).includes(fm) ? (fm as (typeof FUNDING_MODELS)[number]) : 'FFM'
-      const site = await createSite({
-        siteId, atmId, frId: fr.frId, projectType: s(form.projectType) || 'WLA', plan: s(form.plan) || 'Standard', siteType, machineType: s(form.machineType) || 'ATM',
-        location: s(form.siteName) || `${fr.name} - ${city}`, address: s(form.siteAddress) || s(form.corrAddress) || city, state, district: s(form.district) || city, city, pin,
-      })
-      siteIds.push(site.siteId)
-    }
-  }
+  const { siteIds, skipped } = tier === 'Franchise' ? await siteFromForm(form, fr, state, city, app.createdBy) : { siteIds: [] as string[], skipped: [] as { reason: string }[] }
   skipped.push(...profileNotes) // site reasons first
   await linkKycCase(app.kycCaseId, fr.frId)
   const actor = currentActor()
@@ -358,6 +363,36 @@ export async function provisionNetwork(app: HydratedDocument<ApplicationDoc>) {
   await app.save(sess())
   await audit({ entity: 'OnboardingApplication', ref: app.appId, action: 'Network records created from approved application', detail: `${fr.frId}${siteIds.length ? ` · sites ${siteIds.join(', ')}` : ''}${skipped.length ? ` · skipped: ${skipped.map((x) => x.reason).join('; ')}` : ''}`, after: app.network })
   return app.network
+}
+
+/** The site of a unit application (Site ID + ATM ID from the form); missing / invalid / taken values are skipped with a reason. */
+async function siteFromForm(form: Record<string, unknown>, fr: { frId: string; name: string }, state: string, city: string, maker?: string) {
+  const siteIds: string[] = []
+  const skipped: { reason: string }[] = []
+  const siteId = s(form.siteNumber) || s(form.siteId)
+  const atmId = (s(form.existingAtmId) || s(form.atmId)).toUpperCase()
+  if (!siteId && !atmId) return { siteIds, skipped }
+  const pin = s(form.pinCode)
+  const reason = !siteId || !/^[A-Za-z0-9-]{4,40}$/.test(siteId) ? 'Site ID missing or invalid'
+    : atmId && !/^[A-Z0-9]{4,20}$/.test(atmId) ? 'ATM ID invalid'
+    : !/^\d{6}$/.test(pin) ? 'PIN code missing or invalid'
+    : (await Site.exists({ $or: [{ siteId }, ...(atmId ? [{ atmId }] : [])] }).session(sess().session ?? null)) ? `Site ${siteId}${atmId ? ` / ATM ${atmId}` : ''} already exists`
+    : null
+  if (reason) skipped.push({ reason })
+  else {
+    // Funding model: the form's "8. Site Type" (Full Shop / Shop in Shop) is the shop format, not the funding model,
+    // so it is never mapped here. The unit wizard has no funding-model field; an application that carries one
+    // (fundingModel) uses it, otherwise the site starts as FFM (the existing default) and is changed later through
+    // the funding change request (sites/fundingChange.ts).
+    const fm = s(form.fundingModel).toUpperCase()
+    const siteType = (FUNDING_MODELS as readonly string[]).includes(fm) ? (fm as (typeof FUNDING_MODELS)[number]) : 'FFM'
+    const site = await createSite({
+      createdBy: maker, siteId, atmId, frId: fr.frId, projectType: s(form.projectType) || 'WLA', plan: s(form.plan) || 'Standard', siteType, siteTypeDefaulted: siteType !== fm, shopFormat: s(form.siteType) || undefined, machineType: s(form.machineType) || 'ATM',
+      location: s(form.siteName) || `${fr.name} - ${city}`, address: s(form.siteAddress) || s(form.corrAddress) || city, state, district: s(form.district) || city, city, pin,
+    })
+    siteIds.push(site.siteId)
+  }
+  return { siteIds, skipped }
 }
 
 /**
@@ -410,7 +445,10 @@ async function linkKycCase(caseId: string | undefined, frId: string) {
  * field); master form: bankName, bankAccountNumber, ifscCode.
  */
 function profileFromForm(form: Record<string, unknown>, skipped: { reason: string }[]) {
-  const out: { bank?: { name?: string; ifsc?: string; accountNo?: string }; pan?: string; gstin?: string; registeredAddress?: string; pin?: string } = {}
+  const out: { bank?: { name?: string; ifsc?: string; accountNo?: string }; pan?: string; gstin?: string; registeredAddress?: string; pin?: string; entity?: EntityType } = {}
+  // client 09.12.2026: the form's Business Type is the franchise's entity type (was left at the default "Individual")
+  const ent = s(form.businessType)
+  if ((ENTITY_TYPES as readonly string[]).includes(ent)) out.entity = ent as EntityType
   const bank: { name?: string; ifsc?: string; accountNo?: string } = {}
   const name = s(form.bankName).slice(0, 100)
   if (name) bank.name = name
@@ -476,21 +514,27 @@ export async function backfillDossiersFromApplications(): Promise<number> {
  * Executive + target date) so the six-stage workflow starts at once. The final approval later finds network.frId set
  * and creates nothing again.
  */
-export async function startSiteInstallation(appId: string, input: { siteId: string; atmId: string; executive: string; crmExecutive: string; targetDate: string }) {
+export async function startSiteInstallation(appId: string, input: { siteId: string; atmId?: string; executive: string; crmExecutive: string; targetDate: string }) {
   return withTransaction(async () => {
     const app = await loadApp(appId)
     if (app.type !== 'Franchise') throw badRequest('Site installation is for a unit franchise application', undefined, 'NOT_UNIT_APPLICATION')
-    if (app.status !== 'KYC pending') throw conflict(app.status === 'Under review' ? 'An Admin must verify & approve the application before site installation starts' : `Site installation cannot start while the application is ${app.status}`, 'INVALID_STATE')
+    if (app.status !== 'KYC pending' && app.status !== 'Approved') throw conflict(app.status === 'Under review' ? 'An Admin must verify & approve the application before site installation starts' : `Site installation cannot start while the application is ${app.status}`, 'INVALID_STATE')
     if (app.network?.siteIds?.length) throw conflict(`Site installation already started (site ${app.network.siteIds.join(', ')})`, 'ALREADY_STARTED')
     const siteId = input.siteId.trim()
-    const atmId = input.atmId.trim().toUpperCase()
-    const taken = await Site.findOne({ $or: [{ siteId }, { atmId }] }, { siteId: 1, atmId: 1 }, sess()).lean()
+    // client 09.12.2026: the ATM ID is optional here — it is entered at Tech live
+    const atmId = (input.atmId ?? '').trim().toUpperCase()
+    const taken = await Site.findOne({ $or: [{ siteId }, ...(atmId ? [{ atmId }] : [])] }, { siteId: 1, atmId: 1 }, sess()).lean()
     if (taken) throw conflict(taken.siteId === siteId ? `Site ID ${siteId} already exists` : `ATM ID ${atmId} is already mapped to site ${taken.siteId}`, taken.siteId === siteId ? 'SITE_ID_TAKEN' : 'ATM_ID_TAKEN')
     if (!/^\d{6}$/.test(s((app.form as Record<string, unknown>).pinCode))) throw badRequest('The application has no valid 6-digit PIN code — correct the form first', undefined, 'PIN_REQUIRED')
     app.form = { ...(app.form as Record<string, unknown>), siteNumber: siteId, existingAtmId: atmId }
     app.markModified('form')
     const network = await provisionNetwork(app)
     if (!network.siteIds.includes(siteId)) throw badRequest(`The site could not be created: ${network.skipped.map((x) => x.reason).join('; ') || 'unknown reason'}`, undefined, 'SITE_NOT_CREATED')
+    // Approved already (registration + KYC done): the new site's onboarding step is complete straight away.
+    if (app.status === 'Approved') {
+      await completeOnboardingStep(network.siteIds, appId)
+      for (const id of network.siteIds) await recomputeSteps(id)
+    }
     // UAT 08.12 LOI gate: the site (and its Legal / Finance / Onboarding tasks) exists now, but the installation record
     // (Projects › Site installation) opens only once the signed LOI is uploaded and verified. The staff picked here are
     // kept and used then (openPendingInstallation). startInstallation never duplicates a running record.
@@ -538,8 +582,6 @@ export async function provisionApplication(appId: string) {
 
 // ══════════════════════════════ KYC ══════════════════════════════
 
-/** Form documents that are KYC documents (PAN, Aadhaar, rent agreement): copied into the case as version 1. */
-const KYC_FROM_FORM: Record<(typeof KYC_DOCS)[number], number> = { 'PAN Card': 1, Aadhaar: 2, 'Rent Agreement': 7 }
 type FormFile = { name?: string; fileId?: string }
 const fileOf = (v: unknown): FormFile | null => (v && typeof v === 'object' && txt((v as FormFile).name) ? (v as FormFile) : null)
 /** The form's GST certificate (unit form: documents[5]; master form: gstCertificate). */
@@ -548,19 +590,31 @@ function gstFileOf(form: Record<string, unknown>): FormFile | null {
   return fileOf(docs[5]?.file) ?? fileOf(form.gstCertificateDoc) ?? fileOf(form.gstCertificate)
 }
 
+/** Form documents that are KYC documents (PAN, Aadhaar, GST, MSME, rent agreement): copied into the case as version 1. */
+function kycFileFromForm(type: KycDocType, f: Record<string, unknown>): FormFile | null {
+  const docs = Array.isArray(f.documents) ? (f.documents as { file?: unknown }[]) : []
+  switch (type) {
+    case 'PAN Card': return fileOf(docs[1]?.file)
+    case 'Aadhaar': return fileOf(docs[2]?.file)
+    case 'Rent Agreement': return fileOf(docs[7]?.file)
+    case 'GST': return gstFileOf(f)
+    case 'MSME': return fileOf(f.msmeCertificate)
+    default: return null
+  }
+}
+
 async function openKycFromApplication(app: ApplicationDoc, status: KycCaseDoc['status'] = 'Under Verification') {
   const f = app.form as Record<string, any>
   const caseId = await bizId('KYCCASE', 'FR-APP', 4, 2418)
-  const formDocs = Array.isArray(f.documents) ? (f.documents as { file?: unknown }[]) : []
   const now = new Date()
   const [k] = await KycCase.create(
     [{
-      caseId, applicationId: app.appId, applicant: app.applicantName, loi: String(f.loiNumber ?? `LOI-${app.appId}`), region: [app.city, app.state].filter(Boolean).join(', '), status,
+      caseId, applicationId: app.appId, applicant: app.applicantName, loi: String(f.loiNumber || (txt(f.siteNumber) ? `LOI-${txt(f.siteNumber)}` : `LOI-${app.appId}`)), region: [app.city, app.state].filter(Boolean).join(', '), status,
       docs: KYC_DOCS.map((type) => {
-        const file = fileOf(formDocs[KYC_FROM_FORM[type]]?.file)
+        const file = kycFileFromForm(type, f)
         return { type, versions: file ? [{ v: 1, fileId: file.fileId, file: file.name!, at: now, by: `${currentActor().name} (application)` }] : [], checked: false }
       }),
-      fields: { pan: String(f.panNumber ?? f.pan ?? '').toUpperCase(), entityType: String(f.businessType ?? 'Proprietorship'), nameOnPan: String(f.shopOwnerName ?? app.applicantName), dob: String(f.dob ?? ''), aadhaarLast4: String(f.aadhaarLast4 ?? String(f.aadhaar ?? '').replace(/\D/g, '').slice(-4)), address: String(f.corrAddress ?? f.siteAddress ?? '') },
+      fields: { pan: String(f.panNumber ?? f.pan ?? '').toUpperCase(), entityType: String(f.businessType ?? 'Proprietorship'), nameOnPan: String(f.applicantAuthorizedPersonName || f.nameOnPan || app.applicantName), fatherName: String(f.fatherSpouseName ?? ''), dob: String(f.dob ?? ''), aadhaarLast4: String(f.aadhaarLast4 ?? String(f.aadhaar ?? '').replace(/\D/g, '').slice(-4)), address: String(f.corrAddress ?? f.siteAddress ?? '') },
       note: '', checklist: { panActive: false, aadhaarConsent: false, addressLegible: false, rentValid: false }, submittedBy: currentActor().userId, submittedAt: new Date(), history: [{ at: new Date(), by: currentActor().name, action: 'KYC case opened', detail: status === 'Awaiting admin approval' ? `From application ${app.appId} — verification starts after the admin approval` : `From application ${app.appId}` }],
     }],
     sess(),
@@ -572,7 +626,64 @@ async function openKycFromApplication(app: ApplicationDoc, status: KycCaseDoc['s
 async function loadCase(caseId: string) {
   const k = await KycCase.findOne({ caseId }, null, sess())
   if (!k) throw notFound('KYC case')
+  // cases opened before the six-document list (client 08.12.2026) get the new document rows, empty
+  const have = new Set(k.docs.map((d) => d.type))
+  const add = KYC_DOCS.filter((t) => !have.has(t))
+  if (add.length) {
+    k.docs = KYC_DOCS.map((t) => k.docs.find((d) => d.type === t) ?? { type: t, versions: [], checked: false }) as typeof k.docs
+    k.markModified('docs')
+  }
   return k
+}
+
+const OPEN_FOR_REVIEW: KycCaseDoc['status'][] = ['Under Verification', 'Resubmission requested']
+/** The status of one document: Pending until a reviewer (or the PAN API) verifies it or rejects it with a reason. */
+export const docReview = (d: KycCaseDoc['docs'][number]) => d.review?.status ?? 'Pending'
+
+/**
+ * Client 08.12.2026: verify or reject ONE KYC document (reason required on reject). A rejection sends the case back
+ * for resubmission; the franchise uploads a new version of that document, which resets it to Pending.
+ */
+export async function reviewKycDoc(caseId: string, type: KycDocType, status: 'Verified' | 'Rejected', reason?: string) {
+  return withTransaction(async () => {
+    const k = await loadCase(caseId)
+    if (k.status === 'Awaiting admin approval') throw conflict('The application is not admin-approved yet; KYC verification starts after the admin approval', 'ADMIN_APPROVAL_PENDING')
+    if (k.status === 'Approved') throw conflict('KYC is approved and locked', 'LOCKED')
+    if (!OPEN_FOR_REVIEW.includes(k.status)) throw conflict(`KYC case is ${k.status}`, 'INVALID_STATE')
+    assertNotOwnRecord({ submittedBy: k.submittedBy }, 'a KYC case')
+    const d = k.docs.find((x) => x.type === type)
+    if (!d) throw notFound('KYC document')
+    if (!d.versions.length) throw conflict(`${type} has not been uploaded yet`, 'KYC_DOC_MISSING')
+    if (status === 'Rejected' && !reason?.trim()) throw badRequest('Give the reason for rejecting this document', undefined, 'REASON_REQUIRED')
+    const a = currentActor()
+    const before = d.review ?? { status: 'Pending' }
+    d.review = { status, reason: status === 'Rejected' ? reason!.trim() : undefined, by: a.name, byUserId: a.userId, at: new Date(), method: 'Manual' }
+    d.checked = status === 'Verified'
+    k.markModified('docs')
+    k.history.push({ at: new Date(), by: a.name, action: `${type} ${status === 'Verified' ? 'verified' : 'rejected'}`, detail: status === 'Rejected' ? reason!.trim() : `v${d.versions[0]!.v}` })
+    const sendBack = status === 'Rejected' && k.status === 'Under Verification'
+    if (sendBack) {
+      k.status = 'Resubmission requested'
+      k.decision = { by: a.name, byUserId: a.userId, at: new Date(), reason: `${type}: ${reason!.trim()}` }
+    }
+    await k.save(sess())
+    // Client 09.12.2026: GST is checked once. Verifying / rejecting it here also updates the application's GST certificate.
+    if (type === 'GST') {
+      const app = await OnboardingApplication.findOne({ kycCaseId: caseId }, null, sess())
+      if (app && app.gst && app.gst.status !== (status === 'Verified' ? 'Verified' : 'Pending')) {
+        const g = app.toObject().gst!
+        app.gst = status === 'Verified' ? { ...g, status: 'Verified', verifiedAt: new Date(), verifiedBy: a.name, reason: undefined } : { ...g, status: 'Pending', reason: reason!.trim() }
+        await app.save(sess())
+        await audit({ entity: 'OnboardingApplication', ref: app.appId, action: status === 'Verified' ? 'GST certificate verified' : 'GST certificate rejected', detail: `From KYC ${caseId}${status === 'Rejected' ? ` — ${reason!.trim()}` : ''}` })
+      }
+    }
+    await audit({ entity: 'KycCase', ref: caseId, action: `KYC document ${status === 'Verified' ? 'verified' : 'rejected'}`, detail: `${type}${status === 'Rejected' ? ` — ${reason!.trim()}` : ''}`, before: { [type]: before }, after: { [type]: d.review } })
+    if (sendBack) {
+      if (k.franchiseId) await Franchise.updateOne({ frId: k.franchiseId }, { $set: { kyc: 'Pending' } }, sess())
+      await emitWorkflow({ module: 'Onboarding', event: 'Reject', refId: caseId, frId: k.franchiseId, vars: { Record_ID: caseId, Franchise_Name: k.applicant, Current_Status: k.status, Pending_Action: `${type}: ${reason!.trim()}` }, nextAction: { title: `Re-upload ${type} for KYC ${caseId}`, dueHours: 72 } })
+    }
+    return k.toObject()
+  })
 }
 
 /** Open a KYC case for an existing franchise (KYC upload page). Franchise KYC → "In review". */
@@ -597,7 +708,7 @@ export async function openKycCase(input: { franchiseId: string; applicant?: stri
   })
 }
 
-export async function addKycDocVersion(caseId: string, type: (typeof KYC_DOCS)[number], file: { fileId?: string; name: string }) {
+export async function addKycDocVersion(caseId: string, type: KycDocType, file: { fileId?: string; name: string }) {
   return withTransaction(async () => {
     const k = await loadCase(caseId)
     if (k.status === 'Approved') throw conflict('KYC is approved and locked', 'LOCKED')
@@ -606,7 +717,9 @@ export async function addKycDocVersion(caseId: string, type: (typeof KYC_DOCS)[n
     const v = (d.versions[0]?.v ?? 0) + 1
     d.versions.unshift({ v, fileId: file.fileId, file: file.name, at: new Date(), by: currentActor().name })
     d.checked = false
-    if (k.status === 'Resubmission requested') k.status = 'Under Verification'
+    d.review = undefined // a new version is reviewed again
+    // back to verification once no document is left rejected
+    if (k.status === 'Resubmission requested' && !k.docs.some((x) => x.review?.status === 'Rejected')) k.status = 'Under Verification'
     k.markModified('docs')
     k.history.push({ at: new Date(), by: currentActor().name, action: `${type} v${v} uploaded`, detail: file.name })
     await k.save(sess())
@@ -653,6 +766,12 @@ export async function updateKycReview(caseId: string, patch: { note?: string; ch
       k.set('api', undefined)
       k.checklist = { ...k.checklist, panActive: false }
     }
+    // client 08.12.2026: a PAN / name / DOB change also un-verifies the PAN document (verify again by API or by hand)
+    const panDoc = k.docs.find((d) => d.type === 'PAN Card')
+    if (changed.some((c) => PAN_CHECK_INPUTS.includes(c)) && panDoc?.review) {
+      panDoc.review = undefined
+      panDoc.checked = false
+    }
     if (changed.length) k.history.push({ at: new Date(), by: currentActor().name, action: 'KYC details updated', detail: `${changed.join(', ')}${panReset ? ' · PAN check reset' : ''}` })
     k.markModified('docs')
     await k.save(sess())
@@ -696,6 +815,14 @@ export async function runKycCheck(caseId: string) {
     const r = await p.verifyPan({ pan: k.fields.pan, name: k.fields.nameOnPan, dob: k.fields.dob })
     k.api = { at: r.checkedAt, nameMatch: r.nameMatch, panStatus: r.panStatus, providerRef: r.providerRef, provider: p.name }
     if (r.panStatus === 'Active') k.checklist = { ...k.checklist, panActive: true }
+    // client 08.12.2026: an Active PAN from the API verifies the uploaded PAN document (method API)
+    const pan = k.docs.find((d) => d.type === 'PAN Card')
+    if (r.panStatus === 'Active' && pan?.versions.length && OPEN_FOR_REVIEW.includes(k.status)) {
+      const a = currentActor()
+      pan.review = { status: 'Verified', by: a.name, byUserId: a.userId, at: new Date(), method: 'API' }
+      pan.checked = true
+      k.markModified('docs')
+    }
     k.history.push({ at: new Date(), by: currentActor().name, action: 'PAN verification run', detail: `${r.panStatus} · name match ${r.nameMatch}%` })
     await k.save(sess())
     await audit({ entity: 'KycCase', ref: caseId, action: 'PAN verification run', after: k.api })
@@ -712,11 +839,33 @@ export async function decideKyc(caseId: string, approve: boolean, reason?: strin
     assertNotOwnRecord({ submittedBy: k.submittedBy }, 'a KYC case')
     if (!approve && !reason?.trim()) throw badRequest('A reason is required to request resubmission', undefined, 'REASON_REQUIRED')
     if (approve) {
-      const missing = k.docs.filter((d) => !d.versions.length).map((d) => d.type)
+      // client 08.12.2026: every required document uploaded, and every uploaded document verified one by one
+      const missing = KYC_REQUIRED_DOCS.filter((t) => !k.docs.find((d) => d.type === t)?.versions.length)
       if (missing.length) throw conflict(`Documents missing: ${missing.join(', ')}`, 'KYC_INCOMPLETE')
-      if (!k.checklist.panActive || !k.checklist.aadhaarConsent || !k.checklist.addressLegible) throw conflict('Complete the verification checklist (PAN active, Aadhaar consent, address legible) before approving', 'KYC_CHECKLIST')
+      // client 09.12.2026: optional documents (GST, MSME) never block the approval — only the required ones are verified
+      const open = k.docs.filter((d) => KYC_REQUIRED_DOCS.includes(d.type) && d.versions.length && docReview(d) !== 'Verified').map((d) => `${d.type} (${docReview(d)})`)
+      if (open.length) throw conflict(`Verify each document before approving: ${open.join(', ')}`, 'KYC_DOCS_UNVERIFIED')
     }
     const a = currentActor()
+    let approvedApp: HydratedDocument<ApplicationDoc> | null = null
+    if (approve) {
+      // An approved KYC reads as approved everywhere: optional documents still waiting for a check are approved with it.
+      for (const d of k.docs) {
+        if (!KYC_REQUIRED_DOCS.includes(d.type) && d.versions.length && docReview(d) === 'Pending') {
+          d.review = { status: 'Verified', by: a.name, byUserId: a.userId, at: new Date(), method: 'Manual' }
+          d.checked = true
+        }
+      }
+      k.markModified('docs')
+      const app = await OnboardingApplication.findOne({ kycCaseId: caseId }, null, sess())
+      if (app?.gst && app.gst.status === 'Uploaded') {
+        // no separate GST check happened: say so wherever the status shows (franchise page read "GST Verified" as if checked)
+        app.gst = { ...app.toObject().gst!, status: 'Verified', verifiedAt: new Date(), verifiedBy: a.name, reason: undefined, via: `KYC ${caseId} approval (no separate GST check)` }
+        await app.save(sess())
+        await audit({ entity: 'OnboardingApplication', ref: app.appId, action: 'GST certificate verified', detail: `With KYC ${caseId} approval` })
+      }
+      approvedApp = app?.status === 'KYC pending' ? app : null
+    }
     k.status = approve ? 'Approved' : 'Resubmission requested'
     k.decision = { by: a.name, byUserId: a.userId, at: new Date(), reason }
     k.history.push({ at: new Date(), by: a.name, action: approve ? 'KYC approved' : 'Resubmission requested', detail: reason })
@@ -733,6 +882,15 @@ export async function decideKyc(caseId: string, approve: boolean, reason?: strin
         fr.kyc = approve ? 'Verified' : 'Pending'
         await fr.save(sess())
         await audit({ entity: 'Franchise', ref: fr.frId, action: 'KYC status changed', before: { kyc: before }, after: { kyc: fr.kyc } })
+      }
+    }
+    // client 09.12.2026: approving the KYC approves the application too (franchise, site and ATM are created now)
+    if (approvedApp) {
+      await moveApplication(approvedApp, 'Approved', `KYC ${caseId} approved`)
+      if (!k.franchiseId && approvedApp.network?.frId) {
+        k.franchiseId = approvedApp.network.frId
+        await k.save(sess())
+        await Franchise.updateOne({ frId: k.franchiseId }, { $set: { kyc: 'Verified' } }, sess())
       }
     }
     // an approved KYC case completes the sites' Legal › KYC track and re-checks their steps
@@ -848,7 +1006,7 @@ export async function applicationDocuments(appId: string) {
   }
   const DOC_NAMES = ['PPT', 'PAN Card', 'Aadhaar Card', 'Pass-book / cancelled cheque', 'Bank statement (6 months)', 'GST Certificate', 'Other business proof', 'Rent agreement']
   ;(Array.isArray(f.documents) ? (f.documents as { file?: unknown }[]) : []).forEach((d, i) => add(d?.file, DOC_NAMES[i] ?? `Document ${i + 1}`, i === 0 ? 'PPT' : i === 1 || i === 2 || i === 7 ? 'KYC' : 'Document'))
-  ;(Array.isArray(f.images) ? (f.images as unknown[]) : []).forEach((v, i) => add(v, `PPT image ${i + 1}`, 'PPT'))
+  imagesOf(Array.isArray(f.images) ? (f.images as unknown[]) : []).forEach((v, i) => add(v, `PPT image ${i + 1}`, 'PPT'))
   add(f.applicantPhoto, 'Applicant photograph', 'Photo')
   add(f.signature, 'Franchise signature proof', 'Photo')
   add(f.msmeCertificate, 'MSME Certificate', 'GST / MSME')
@@ -904,6 +1062,18 @@ export async function verifyApplicationGst(appId: string, approve: boolean, reas
     const g = app.toObject().gst!
     app.gst = approve ? { ...g, status: 'Verified', verifiedAt: new Date(), verifiedBy: a.name, reason: undefined } : { status: 'Pending', gstin: app.gst.gstin, reason }
     await app.save(sess())
+    // Client 09.12.2026: GST is checked once. The same decision is recorded on the GST document of the KYC case.
+    if (app.kycCaseId) {
+      const k = await KycCase.findOne({ caseId: app.kycCaseId }, null, sess())
+      const d = k?.docs.find((x) => x.type === 'GST')
+      if (k && d?.versions.length && k.status !== 'Approved') {
+        d.review = { status: approve ? 'Verified' : 'Rejected', reason: approve ? undefined : reason?.trim(), by: a.name, byUserId: a.userId, at: new Date(), method: 'Manual' }
+        d.checked = approve
+        k.markModified('docs')
+        k.history.push({ at: new Date(), by: a.name, action: `GST ${approve ? 'verified' : 'rejected'} on the application`, detail: approve ? `v${d.versions[0]!.v}` : reason?.trim() })
+        await k.save(sess())
+      }
+    }
     await audit({ entity: 'OnboardingApplication', ref: appId, action: approve ? 'GST certificate verified' : 'GST certificate rejected', detail: reason })
     return app.toObject()
   })

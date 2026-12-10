@@ -249,14 +249,14 @@ async function projectsFlow() {
     const own: any[] = p.ownership ?? []
     const has = (field: string, to: string) => own.some((o) => o.field === field && o.to === to && isDemo(o.reason))
     const OWNER = 'Ramesh Kisan (landlord)'
-    if (has('Project Executive', 'Imran Khan') && p.siteOwner === OWNER) throw new Already(`${own.length} ownership changes`)
+    if (has('Project Executive', 'Rohit Verma') && p.siteOwner === OWNER) throw new Already(`${own.length} ownership changes`)
     const change = async (field: string, to: string, reason: string) => {
       const cur = expectStatus(await as('ph', 'GET', `/projects/${site.siteId}`), 200)
       if ((field === 'Project Executive' ? cur.executive : cur.siteOwner) === to) return
       expectStatus(await as('ph', 'POST', `/projects/${site.siteId}/ownership`, { field, to, reason: demo(reason) }), 200)
     }
-    if (!has('Project Executive', 'Arjun Sethi') && !has('Project Executive', 'Imran Khan')) await change('Project Executive', 'Arjun Sethi', 'Site taken up in the November rollout batch')
-    if (!has('Project Executive', 'Imran Khan')) await change('Project Executive', 'Imran Khan', 'Handover — Arjun moved to the CRM desk; Imran covers this district')
+    if (!has('Project Executive', 'Arjun Sethi') && !has('Project Executive', 'Rohit Verma')) await change('Project Executive', 'Arjun Sethi', 'Site taken up in the November rollout batch')
+    if (!has('Project Executive', 'Rohit Verma')) await change('Project Executive', 'Rohit Verma', 'Handover — Arjun moved to the CRM desk; Rohit covers this district')
     // (an earlier run recorded the franchise account owner here — the follow-up change corrects it to the landlord)
     await change('Site Owner', OWNER, 'Site owner as per the registered rent agreement')
     p = expectStatus(await as('ph', 'GET', `/projects/${site.siteId}`), 200)
@@ -279,12 +279,16 @@ async function fillInstallation(id: string, site: any) {
     if (it.photos !== 'None') await photo('readiness', it.key, it.key)
   }
   for (const it of (cl.equipment ?? []).filter((x: any) => x.mandatory && x.active !== false)) {
-    if (view.equipment?.[it.key]?.status !== it.statuses[0]) expectStatus(await as('ph', 'PATCH', `/installations/${id}/entries/equipment/${it.key}`, { status: it.statuses[0] }), 200)
+    const st = it.key === 'vsat_company' ? 'Company name' : ((it.statuses as string[]).find((x) => /^(Installation Done|Delivered|Working \/ Live|Configured \/ Live)$/.test(x)) ?? it.statuses[1] ?? it.statuses[0])
+    if (view.equipment?.[it.key]?.status !== st) expectStatus(await as('ph', 'PATCH', `/installations/${id}/entries/equipment/${it.key}`, { status: st, deliveryDate: daysAgo(9), installDate: daysAgo(6), ...(it.key === 'vsat_company' ? { value: 'Hughes Communications' } : {}) }), 200)
     if (it.photos !== 'None') await photo('equipment', it.key, it.key)
   }
-  for (const d of Object.keys(view.documentation ?? {})) if (!['Complete', 'N/A'].includes(view.documentation[d]?.status)) expectStatus(await as('ph', 'PATCH', `/installations/${id}/entries/documentation/${d}`, { status: 'Complete' }), 200)
+  for (const d of Object.keys(view.documentation ?? {})) if (!['Complete', 'N/A'].includes(view.documentation[d]?.status)) {
+    const r = await as('ph', 'PATCH', `/installations/${id}/entries/documentation/${d}`, { status: 'Complete' })
+    if (r.body?.error?.code !== 'LINKED_ITEM') expectStatus(r, 200) // LOI / WLA / Apna App … are read from their own registers
+  }
   if (view.activation?.techLive !== 'Live' || view.activation?.cashLive !== 'Live')
-    expectStatus(await as('ph', 'PATCH', `/installations/${id}/activation`, { techLive: 'Live', techLiveDate: daysAgo(4), cashLive: 'Live', cashLiveDate: daysAgo(3), remarks: demo('First cash load done; test withdrawal successful') }), 200)
+    expectStatus(await as('ph', 'PATCH', `/installations/${id}/activation`, { ...(site.atmId ? {} : { atmId: `DXDM${String(Date.now()).slice(-5)}` }), techLive: 'Live', techLiveDate: daysAgo(4), cashLive: 'Live', cashLiveDate: daysAgo(3), remarks: demo('First cash load done; test withdrawal successful') }), 200)
   await photo('activation', 'proof', 'first_txn_slip')
   view = expectStatus(await as('ph', 'GET', `/installations/${id}`), 200)
   check(Array.isArray(view.validation) && view.validation.length === 0, `validation issues: ${JSON.stringify(view.validation)}`)
@@ -297,7 +301,7 @@ async function installFlow() {
   let site: any
   await step('find / start the DEMO installation (site without one, not FR-UP-00305)', async () => {
     const all = await allPages('ph', '/installations')
-    rec = all.find((r) => isDemo(r.finalRemarks))
+    rec = all.find((r) => isDemo(r.finalRemarks) && String(r.finalRemarks).includes('landlord coordination')) // not the life.* lifecycle sites
     const sites = await allSites()
     if (rec) {
       site = sites.find((s) => s.siteId === rec.siteId)
@@ -307,7 +311,7 @@ async function installFlow() {
     const inst = new Set(all.map((r) => r.siteId))
     site = sites.filter((s) => s.frId !== FR_PERSONA && s.siteId !== a.siteId && !inst.has(s.siteId) && s.installation !== 'Completed').sort((x, y) => x.siteId.localeCompare(y.siteId))[0]
     check(site, 'no site without an installation record')
-    const b = expectStatus(await as('ph', 'POST', '/installations', { site: site.siteId, executive: 'Imran Khan', crmExecutive: 'Kiran Rao', targetDate: daysAgo(-30) }), 201, 200)
+    const b = expectStatus(await as('ph', 'POST', '/installations', { site: site.siteId, executive: 'Rohit Verma', crmExecutive: 'Kiran Rao', targetDate: daysAgo(-30) }), 201, 200)
     rec = b.record
     expectStatus(await as('ph', 'PUT', `/installations/${rec.installId}/final-remarks`, { text: demo('Site ready for go-live; landlord coordination handled by the franchise') }), 200)
     return `${rec.installId} started on ${site.siteId}`
@@ -361,8 +365,11 @@ async function installFrFlow() {
     if (done) throw new Already(`${done.installId} submitted by franchise at ${done.franchiseSubmittedAt}`)
     const r = mine.find((x) => ['In Progress', 'Correction Requested', 'Reopened'].includes(x.status) && !x.locked)
     if (!r) throw new Skip(`no editable installation for FR-UP-00305 (${mine.map((x) => `${x.installId} ${x.status}`).join(', ') || 'none'})`)
-    const key = r.checklists?.readiness?.find((i: any) => r.readiness?.[i.key]?.status !== 'Complete')?.key ?? 'tis_status'
-    expectStatus(await as('fr', 'PATCH', `/my/installations/${r.installId}/entries/readiness/${key}`, { status: 'Complete', franchiseRemark: demo('Work completed by the electrician today') }), 200)
+    // first readiness item that is not linked to another register and not yet done; its own "done" status from the checklist
+    const item = r.checklists?.readiness?.find((i: any) => i.key !== 'tis_status' && !/^(Complete|Done|Installation Done)$/.test(r.readiness?.[i.key]?.status ?? '')) ?? { key: 'electrical_work', statuses: ['Complete'] }
+    const key = item.key as string
+    const doneStatus = (item.statuses as string[] | undefined)?.find((x) => /^(Complete|Done|Installation Done)$/.test(x)) ?? 'Complete'
+    expectStatus(await as('fr', 'PATCH', `/my/installations/${r.installId}/entries/readiness/${key}`, { status: doneStatus, franchiseRemark: demo('Work completed by the electrician today') }), 200)
     let fileId: string | undefined
     try {
       fileId = await upload('fr', `${r.siteId}_${key}_gps.jpg`, { purpose: 'installation', entity: 'SiteInstallation', ref: r.installId })
@@ -394,7 +401,10 @@ async function onboardingFlow() {
         franchiseName: 'Agarwal ATM Services', shopOwnerName: 'Sunita Agarwal', contactNumber: '9414056782', email: APP_EMAIL, businessType: 'Proprietorship',
         panNumber: 'BQKPA4821M', dob: '1984-03-12', aadhaar: '4821 6639 1047', state: 'Rajasthan', city: 'Jaipur', district: 'Jaipur', pinCode: '302017',
         siteName: 'Malviya Nagar Sector 7 Market', siteAddress: 'Shop 14, Sector 7 Market, Malviya Nagar, Jaipur', corrAddress: '22 Gopalpura Bypass, Jaipur 302018',
-        siteNumber: NEW_SITE.siteNumber, atmId: NEW_SITE.atmId, siteType: 'FFM', projectType: 'WLA', plan: 'Standard', machineType: 'ATM',
+        siteNumber: NEW_SITE.siteNumber, atmId: NEW_SITE.atmId, siteType: 'Full Shop', projectType: 'WLA Franchise Model', plan: 'Topaz', machineType: 'ATM',
+        circle: 'RJ West', landmark: 'Opp. Sector 7 community hall', rbiCategory: 'Tier 2', latitude: '26.8530', longitude: '75.8150', tisType: 'Full TIS',
+        applicantPhoto: { name: 'Sunita_Agarwal_photo.jpg', size: 118_000 }, applicantName: 'Sunita Agarwal', nearbyAtmAvailable: 'No', noNearbyAtmConfirmed: true,
+        documents: [{ file: { name: 'Passport_photo.pdf', size: 90_000 } }, { file: { name: 'PAN.pdf', size: 110_000 } }],
         remarks: demo('Referred by an existing franchise; shop already rented'),
       },
     }), 201)
@@ -403,7 +413,7 @@ async function onboardingFlow() {
   })
   await step('→ KYC pending (opens the KYC case)', async () => {
     if (app.status !== 'Under review') throw new Already(app.status)
-    app = expectStatus(await as('ph', 'POST', `/onboarding/applications/${app.appId}/status`, { status: 'KYC pending', note: demo('Application complete — KYC documents requested') }), 200)
+    app = expectStatus(await as('admin', 'POST', `/onboarding/applications/${app.appId}/status`, { status: 'KYC pending', note: demo('Application complete — KYC documents requested') }), 200)
     return `${app.appId} KYC pending · case ${app.kycCaseId}`
   })
   await step('KYC: documents → review note + checklist → PAN check → resubmission requested → re-upload → approved', async () => {
@@ -416,7 +426,7 @@ async function onboardingFlow() {
       const f = await upload('ph', name, { purpose: 'kyc', entity: 'KycCase', ref: k.caseId }, { kind: name.endsWith('.jpg') ? 'jpg' : 'pdf' })
       k = expectStatus(await as('ph', 'POST', `/onboarding/kyc/${k.caseId}/documents`, { type, fileId: f, name }), 200)
     }
-    for (const [type, name] of [['PAN Card', 'PAN_Sunita_Agarwal.jpg'], ['Aadhaar', 'Aadhaar_masked_Sunita_Agarwal.pdf'], ['Rent Agreement', 'Rent_Agreement_Shop14_Malviya_Nagar.pdf']] as const)
+    for (const [type, name] of [['PAN Card', 'PAN_Sunita_Agarwal.jpg'], ['Aadhaar', 'Aadhaar_masked_Sunita_Agarwal.pdf'], ['Rent Agreement', 'Rent_Agreement_Shop14_Malviya_Nagar.pdf'], ['EB Bill', 'EB_Bill_Shop14_Nov2026.pdf']] as const)
       if (!k.docs.find((d: any) => d.type === type)?.versions?.length) {
         await addDoc(type, name)
         log.push(type)
@@ -433,6 +443,7 @@ async function onboardingFlow() {
     k = expectStatus(await as('ph', 'POST', `/onboarding/kyc/${k.caseId}/verify`), 200)
     log.push(`PAN check ${k.api?.panStatus} ${k.api?.nameMatch}%`)
     k = expectStatus(await as('ph', 'PATCH', `/onboarding/kyc/${k.caseId}`, { note: demo('PAN re-uploaded in full; Aadhaar masked copy with consent; rent agreement valid till 2029'), checklist: { panActive: true, aadhaarConsent: true, addressLegible: true, rentValid: true }, checkedDocs: ['PAN Card', 'Aadhaar', 'Rent Agreement'] }), 200)
+    for (const type of ['PAN Card', 'Aadhaar', 'Rent Agreement', 'EB Bill']) await as('legal', 'POST', `/onboarding/kyc/${k.caseId}/document-review`, { type, status: 'Verified' })
     k = expectStatus(await as('admin', 'POST', `/onboarding/kyc/${k.caseId}/decision`, { approve: true, reason: demo('All KYC documents verified') }), 200)
     eq(k.status, 'Approved', 'KYC status')
     return `${k.caseId}: ${log.join(' → ')} → Approved`

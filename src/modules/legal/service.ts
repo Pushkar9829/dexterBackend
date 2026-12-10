@@ -7,6 +7,8 @@ import { DAY } from '../../lib/misc.js'
 import { esignProvider } from '../../providers/esign.js'
 import { audit } from '../audit/service.js'
 import { Franchise } from '../franchises/model.js'
+import { KycCase } from '../onboarding/model.js'
+import { BizProject } from '../projects/model.js'
 import { bizId, isoDay, notifyRecipients, resolveSite, resolveSitePair } from '../projects/common.js'
 import { LEGAL_DOCS, Site, type LegalDocKey, type LegalTrack, type SiteDoc } from '../sites/model.js'
 import { withAtmMapping } from '../sites/service.js'
@@ -28,6 +30,21 @@ export async function logEvent(e: { ref: string; siteId?: string; event: string;
   const a = currentActor()
   const ctx = getContext()
   await LegalEvent.create([{ eventId: await bizId('LEGEV', 'LEV', 6), at: e.at ?? new Date(), actor: a.name, actorUserId: a.userId, role: actorRole(), source: e.source ?? 'Workspace', ip: ctx?.ip, userAgent: ctx?.userAgent, ...e }], sess())
+}
+
+/**
+ * One LOI number per site: the number Legal issues the LOI under is written to the site's project record (Site Master /
+ * Projects / installation search read it there) and replaces the provisional number on the franchise's KYC case.
+ * Never overwrites a number already set by hand; a number used by another site is left alone (unique index).
+ */
+async function syncLoiNumber(siteId: string, frId: string, loi?: string) {
+  const n = (loi ?? '').trim()
+  if (!n) return
+  const p = await BizProject.findOne({ siteId }, { loiNumber: 1 }, sess()).lean()
+  if (p && !p.loiNumber && !(await BizProject.exists({ siteId: { $ne: siteId }, loiNumber: n }).session(sess().session ?? null))) {
+    await BizProject.updateOne({ siteId }, { $set: { loiNumber: n, updatedBy: currentActor().name } }, sess())
+  }
+  await KycCase.updateMany({ franchiseId: frId, $or: [{ loi: { $exists: false } }, { loi: '' }, { loi: /^LOI-(APP|FR)-/ }, { loi: `LOI-${siteId}` }], loi: { $ne: n } }, { $set: { loi: n } }, sess())
 }
 
 const nextVersion = (v: string) => `v${(Number(v.replace(/^v/, '')) || 1) + 1}.0`
@@ -54,7 +71,9 @@ export async function syncSiteLegal(siteId: string, kind: DocKind, patch: Partia
   s.markModified('legal')
   const allDone = LEGAL_DOCS.every((d) => s.legal[d]?.final === 'Complete')
   if (s.steps?.legal) {
-    const want = allDone ? 'Completed' : s.steps.legal.status === 'Completed' ? 'In Progress' : s.steps.legal.status === 'Not Started' ? 'In Progress' : s.steps.legal.status
+    // All five documents final is not the whole Legal step (UAT 08.12: also Apna App shared + CLF approved) —
+    // recomputeSteps() completes it from sites/flow.ts. Here we only start it, or reopen it when a document is undone.
+    const want = !allDone && s.steps.legal.status === 'Completed' ? 'In Progress' : s.steps.legal.status === 'Not Started' ? 'In Progress' : s.steps.legal.status
     if (want !== s.steps.legal.status) {
       s.steps = { ...s.steps, legal: { ...s.steps.legal, status: want, since: new Date(), updatedAt: new Date(), updatedBy: a.name } }
       s.markModified('steps')
@@ -66,25 +85,17 @@ export async function syncSiteLegal(siteId: string, kind: DocKind, patch: Partia
   if (key === 'LOI') await afterLegalChange(siteId)
 }
 
-/** The per-site sequence: a document can be submitted only after the previous one in LOI → AFF → AGR → KYC → PVC is approved. */
-async function assertSequence(siteId: string, kind: DocKind) {
-  const i = DOC_SEQUENCE.indexOf(kind)
-  if (i <= 0) return
-  const prevKind = DOC_SEQUENCE[i - 1]!
-  const prev = await LegalDocument.findOne({ siteId, kind: prevKind }, { status: 1 }, sess()).lean()
-  if (prev?.status !== 'Approved') throw conflict(`${DOC_META[kind].short} can be submitted only after the ${DOC_META[prevKind].short} is approved`, 'LEGAL_SEQUENCE', { required: prevKind, current: prev?.status ?? 'Not started' })
-}
-
 async function loadDoc(docId: string) {
   const d = await LegalDocument.findOne({ docId }, null, sess())
   if (!d) throw notFound('Legal document')
   return d
 }
 
-export function readiness(docs: Pick<LegalDocDoc, 'kind' | 'status'>[]) {
-  const req = DOC_SEQUENCE.map((k) => docs.find((d) => d.kind === k))
-  const approved = req.filter((d) => d?.status === 'Approved').length
-  const next = DOC_SEQUENCE.find((k, i) => req[i]?.status !== 'Approved')
+/** Done = the Legal record is Approved OR the Site Master tracker is Complete (KYC / PVC complete outside Legal documents). */
+export function readiness(docs: Pick<LegalDocDoc, 'kind' | 'status'>[], legal?: Partial<Record<LegalDocKey, Pick<LegalTrack, 'final'> | undefined>> | null) {
+  const done = (k: DocKind) => docs.find((d) => d.kind === k)?.status === 'Approved' || (!!SITE_LEGAL_KEY[k] && legal?.[SITE_LEGAL_KEY[k]!]?.final === 'Complete')
+  const approved = DOC_SEQUENCE.filter(done).length
+  const next = DOC_SEQUENCE.find((k) => !done(k))
   return { approved, total: DOC_SEQUENCE.length, needAction: DOC_SEQUENCE.length - approved, cleared: approved === DOC_SEQUENCE.length, nextInSequence: next ?? null, compliance: approved === DOC_SEQUENCE.length ? 'Legally cleared' : 'Compliance pending' }
 }
 
@@ -94,7 +105,6 @@ export type UploadInput = { siteRef: string; kind: DocKind; fileId?: string; fil
 export async function workspaceUpload(input: UploadInput) {
   return withTransaction(async () => {
     const site = await resolveSite(input.siteRef)
-    await assertSequence(site.siteId, input.kind)
     const a = currentActor()
     const m = DOC_META[input.kind]
     const now = new Date()
@@ -123,6 +133,7 @@ export async function workspaceUpload(input: UploadInput) {
       await logEvent({ ref: docId, siteId: site.siteId, event: 'Created', outcome: 'Received', context: `${m.short} created and uploaded · ${input.fileName}`, version: 'v1.0', note })
     }
     await syncSiteLegal(site.siteId, input.kind, { upload: 'Uploaded', verification: 'Pending', final: 'Pending', fileId: input.fileId })
+    if (input.kind === 'LOI') await syncLoiNumber(site.siteId, site.frId, d!.siteLoi)
     await audit({ entity: 'LegalDocument', ref: d!.docId, action: `${m.short} uploaded (Under Review)`, after: { status: d!.status, version: d!.version, file: input.fileName } })
     await emitWorkflow({ module: 'Legal', event: 'Submit', refId: d!.docId, frId: site.frId, vars: wfVars(d!, await franchiseName(site.frId), 'Under Review'), nextAction: { title: `Verify ${m.short} for ${site.siteId}`, dueHours: 48 } })
     return d!.toObject()
@@ -143,6 +154,7 @@ export async function issueOriginal(input: { siteRef: string; kind: DocKind; ins
       sess(),
     )
     await logEvent({ ref: docId, siteId: site.siteId, event: 'Shared', outcome: 'Delivered', context: `Original ${m.short} shared with the franchise`, version: 'v1.0', note: input.instructions })
+    if (input.kind === 'LOI') await syncLoiNumber(site.siteId, site.frId, d!.siteLoi)
     await audit({ entity: 'LegalDocument', ref: docId, action: `${m.short} original shared`, after: d!.toObject() })
     const users = await User.find({ franchiseId: site.frId, role: 'Franchisee', status: 'Active' }, { userId: 1, email: 1 }, sess()).lean()
     await notifyRecipients({ module: 'Legal', refId: docId, text: `Sign and upload ${m.short} for ${site.siteId} by ${input.dueDate}`, recipients: users.map((u) => ({ userId: u.userId, email: u.email })), push: true })
@@ -156,7 +168,6 @@ export async function submitSignedUpload(docId: string, frId: string, file: { fi
     const d = await loadDoc(docId)
     if (d.frId !== frId) throw notFound('Legal document')
     if (d.status === 'Under Review' || d.status === 'Approved' || d.locked) throw conflict(d.status === 'Approved' ? 'Document is already approved' : 'Document is under review — the file cannot be replaced now', 'INVALID_STATE')
-    await assertSequence(d.siteId, d.kind)
     const a = currentActor()
     const up: SignedUpload = { uploadId: `${d.docId}-S${d.uploads.length + 1}`, version: d.version, fileId: file.fileId, file: file.name, sizeKb: file.sizeKb, uploadedAt: new Date(), by: a.name, byUserId: a.userId, source: 'Mobile app' }
     d.uploads.push(up)
@@ -403,7 +414,7 @@ export async function siteRecord(ref: string) {
   return {
     site: { siteId: site.siteId, atmId: site.atmId, atmMappedAt: site.atmMappedAt ?? null, atmMappedBy: site.atmMappedBy ?? null, frId: site.frId, franchiseName: fr?.name, ...(await signatoryOf(site.siteId, fr?.name)), relationshipManager: fr?.owner, contact: { phone: fr?.contactMobile ?? null, email: fr?.contactEmail ?? null }, location: site.location, address: site.address, state: site.state, district: site.district, pin: site.pin, model: site.siteType, legal: site.legal },
     docs: docs.sort((a, b) => DOC_SEQUENCE.indexOf(a.kind) - DOC_SEQUENCE.indexOf(b.kind)),
-    readiness: readiness(docs),
+    readiness: readiness(docs, site.legal),
     cheques: await LegalCheque.find({ siteId: site.siteId, deleted: false }).lean(),
     pvc: await LegalPvc.find({ siteId: site.siteId, deleted: false }).lean(),
     otherDocs: await LegalOtherDoc.find({ siteId: site.siteId, deleted: false }).lean(),

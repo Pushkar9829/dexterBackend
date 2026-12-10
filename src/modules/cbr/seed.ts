@@ -25,8 +25,10 @@ export const at = (d: string, h: number, m = 15) => new Date(`${d}T${String(h).p
 
 /** Sites of a type, the demo franchisee's own sites first (so the self-service persona has data). */
 export async function sitesOfType(filter: Record<string, unknown>, n: number): Promise<SiteDoc[]> {
-  const own = await Site.find({ ...filter, frId: 'FR-UP-00305' }).sort('siteId').lean()
-  const rest = await Site.find({ ...filter, frId: { $ne: 'FR-UP-00305' } }).sort('siteId').limit(n).lean()
+  // only sites that already have an ATM ID (sites still in the new-site flow have none until it is generated)
+  const hasAtm = { atmId: { $exists: true, $nin: ['', null] } }
+  const own = await Site.find({ ...filter, ...hasAtm, frId: 'FR-UP-00305' }).sort('siteId').lean()
+  const rest = await Site.find({ ...filter, ...hasAtm, frId: { $ne: 'FR-UP-00305' } }).sort('siteId').limit(n).lean()
   return [...own, ...rest].slice(0, n)
 }
 

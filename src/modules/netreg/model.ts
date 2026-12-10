@@ -20,6 +20,9 @@ export const ENTITY_DOCS: Record<EntityType, string[]> = {
   Partnership: ['Partnership Deed', 'PAN', 'KYC'],
   'Private Limited': ['Certificate of Incorporation', 'PAN', 'GST', 'Authorized Signatory'],
   Firm: ['Firm Registration', 'PAN', 'GST'],
+  Proprietorship: ['PAN', 'KYC (Aadhaar / permitted)', 'GST / MSME'],
+  LLP: ['LLP Agreement', 'PAN', 'GST', 'Authorized Signatory'],
+  'Public Limited': ['Certificate of Incorporation', 'PAN', 'GST', 'Authorized Signatory'],
 }
 
 /** The registration form — all 8 sections of the v1 / v2 form (basic, entity, business, address, bank, agreement, KYC, mapping). */

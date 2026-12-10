@@ -159,11 +159,11 @@ export const flows: Flows = {
     // expense claims (claimant: Deepak Joshi, MIS) at every stage of Senior → HR → Admin → Finance
     const line = (purpose: string, category: string, amount: number, extra: Record<string, unknown> = {}) => ({ date: '2026-11-20', category, purpose, vendorRef: 'N/A', amountPaise: amount * 100, paymentMode: 'UPI', remarks: demo('bill attached'), ...extra })
     await claimCase(step, 'draft', 'Office', [line(demo('Printer toner for MIS reports desk'), 'Office supplies', 2450)], { status: 'Draft' })
-    await claimCase(step, 'senior', 'Field', [line(demo('Cab to Ghaziabad cash vault for CBR reconciliation'), 'Local conveyance', 860, { route: 'Noida Sec 63 → Ghaziabad', travelMode: 'Cab', km: 24 })], { status: 'Pending', stage: 'Senior' })
-    await claimCase(step, 'hr', 'Field', [line(demo('Train fare Noida to Lucknow for franchise MIS training'), 'Travel', 1840, { route: 'New Delhi → Lucknow', travelMode: 'Train' }), line(demo('Hotel stay Lucknow, 1 night'), 'Lodging', 3200)], { status: 'Pending', stage: 'HR' })
-    await claimCase(step, 'admin', 'Office', [line(demo('Team lunch for month-end MIS closing'), 'Staff welfare', 4200)], { status: 'Pending', stage: 'Admin' })
-    await claimCase(step, 'finance', 'Field', [line(demo('Two-wheeler fuel for ATM site visits — Noida Extension'), 'Fuel', 1260, { travelMode: 'Bike', km: 140 })], { status: 'Pending', stage: 'Finance' })
-    await claimCase(step, 'approved', 'Other', [line(demo('Data card recharge for remote MIS access'), 'Internet', 599)], { status: 'Approved' })
+    await claimCase(step, 'senior', 'Field', [line(demo('Cab to Ghaziabad cash vault for CBR reconciliation'), 'Local Transportation (Auto/Taxi/Bus)', 860, { route: 'Noida Sec 63 → Ghaziabad', travelMode: 'Cab', km: 24 })], { status: 'Pending', stage: 'Senior' })
+    await claimCase(step, 'hr', 'Field', [line(demo('Train fare Noida to Lucknow for franchise MIS training'), 'Field Visit Conveyance', 1840, { route: 'New Delhi → Lucknow', travelMode: 'Train' }), line(demo('Hotel stay Lucknow, 1 night'), 'Accommodation Expenses', 3200)], { status: 'Pending', stage: 'HR' })
+    await claimCase(step, 'admin', 'Office', [line(demo('Team lunch for month-end MIS closing'), 'Staff Welfare & Tea', 4200)], { status: 'Pending', stage: 'Admin' })
+    await claimCase(step, 'finance', 'Field', [line(demo('Two-wheeler fuel for ATM site visits — Noida Extension'), 'Fuel & Vehicle Running Expenses', 1260, { travelMode: 'Bike', km: 140 })], { status: 'Pending', stage: 'Finance' })
+    await claimCase(step, 'approved', 'Other', [line(demo('Data card recharge for remote MIS access'), 'Recharge (Mobile/Internet)', 599)], { status: 'Approved' })
     await claimCase(step, 'rejected', 'Office', [line(demo('Personal mobile accessories purchase'), 'Office supplies', 1899)], { status: 'Rejected', stage: 'HR' }, demo('Rejected — accessories are not reimbursable under the expense policy'))
   },
 

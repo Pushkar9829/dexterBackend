@@ -31,11 +31,12 @@ describe('legal workspace', () => {
     for (const d of await LegalDocument.find({ kind: 'AFF' }).lean()) expect((await LegalDocument.findOne({ siteId: d.siteId, kind: 'LOI' }).lean())!.status).toBe('Approved')
   })
 
-  it('LOI → Affidavit sequence, review with reason, re-upload, approval locks and syncs the Site Master', async () => {
+  it('documents in any order (Affidavit before LOI), review with reason, re-upload, approval locks and syncs the Site Master', async () => {
     const s = await freshSite()
-    const aff = await api().post(`${P}/legal/docs/upload`).set(auth(sub)).send({ siteId: s.siteId, kind: 'AFF', fileName: 'aff.pdf', fileSizeKb: 300 })
-    expect(aff.status).toBe(409)
-    expect(aff.body.error.code).toBe('LEGAL_SEQUENCE')
+    const other = await freshSite(1)
+    const aff = await api().post(`${P}/legal/docs/upload`).set(auth(sub)).send({ siteId: other.siteId, kind: 'AFF', fileName: 'aff.pdf', fileSizeKb: 300 })
+    // No order is enforced (client 09.12.2026): the Affidavit can be uploaded before the LOI.
+    expect(aff.status).toBe(201)
     const up = await api().post(`${P}/legal/docs/upload`).set(auth(sub)).send({ atmId: s.atmId, kind: 'LOI', fileName: 'loi.pdf', fileSizeKb: 300 })
     expect(up.status).toBe(201)
     expect(up.body.status).toBe('Under Review')

@@ -18,6 +18,7 @@ const benBody = z.object({
   beneficiaryId: z.string().trim().min(2).max(40),
   name: z.string().trim().min(2).max(120).optional(),
   atmId: z.string().trim().min(3).max(20).optional(),
+  siteId: z.string().trim().min(3).max(40).optional(),
   pan: z.string().trim().toUpperCase().regex(svc.PAN_RE, 'PAN format AAAAA9999A'),
   bank: z.string().trim().min(2).max(80),
   holder: z.string().trim().min(2).max(120),

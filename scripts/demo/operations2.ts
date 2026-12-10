@@ -535,13 +535,13 @@ async function complaintsFlow() {
     if (c) throw new Already(`${c.complaintId} ${c.status}`)
     const photo = await upload('fr', 'dispenser jam photo.jpg', { purpose: 'complaint-evidence' })
     const pdf = await upload('fr', 'note reject counter printout.pdf', { purpose: 'complaint-evidence' })
-    c = await post('fr', '/complaints', { atmOrSite: ATM, category: 'Cash dispenser', subcategory: 'Dispenser jam', priority: 'High', title: CMP_REOPEN, details: demo('Machine stops dispensing after 3–4 txns; reject bin filling fast. Photo + counter printout attached.'), impact: 'Degraded', attachments: [photo, pdf] })
+    c = await post('fr', '/complaints', { atmOrSite: ATM, category: 'ATM', subcategory: 'ATM Dispenser Issue', priority: 'High', title: CMP_REOPEN, details: demo('Machine stops dispensing after 3–4 txns; reject bin filling fast. Photo + counter printout attached.'), impact: 'Degraded', attachments: [photo, pdf] })
     return `${c.complaintId} (${c.attachments.length} attachments)`
   })
   const at = (...s: string[]) => s.includes(c.status)
   await step('assign to engineer Ajay Chauhan (ops)', async () => {
     if (c.owner) throw new Already(`owner ${c.ownerName}`)
-    c = await post('ops', `/complaints/${c.complaintId}/assign`, { employeeId: 'EMP-014', note: demo('Nearest engineer, Prayagraj cluster') })
+    c = await post('admin', `/complaints/${c.complaintId}/assign`, { employeeId: 'EMP-014', note: demo('Nearest engineer, Prayagraj cluster') })
     return c.ownerName
   })
   await step('engineer visit update with proposed fix + photo (eng)', async () => {
@@ -554,7 +554,7 @@ async function complaintsFlow() {
   await step('engineer resolves, ops closes (first closure)', async () => {
     if ((c.reopens ?? []).length || !at('Open')) throw new Already(`status ${c.status}, reopens ${(c.reopens ?? []).length}`)
     await post('eng', `/complaints/${c.complaintId}/resolve`, { outcome: 'Resolved', note: demo('Rollers cleaned, sensor recalibrated; 20 test dispenses OK'), downtimeH: 6 })
-    c = await post('ops', `/complaints/${c.complaintId}/close`, { hdValidation: true, frSignOff: true, note: demo('HD validated with 5 live txns') })
+    c = await post('admin', `/complaints/${c.complaintId}/close`, { hdValidation: true, frSignOff: true, note: demo('HD validated with 5 live txns') })
     return c.status
   })
   await step('franchise reopens — jam recurred (fr)', async () => {
@@ -568,7 +568,7 @@ async function complaintsFlow() {
       await post('eng', `/complaints/${c.complaintId}/updates`, { kind: 'Spare', text: demo('Pick-module roller kit received from vendor and fitted'), subStatus: 'In progress' })
       await post('eng', `/complaints/${c.complaintId}/resolve`, { outcome: 'Resolved', note: demo('Roller kit replaced; 50 test notes without reject'), replacement: 'Pick-module roller kit · NCR S2', downtimeH: 4 })
     }
-    c = await post('ops', `/complaints/${c.complaintId}/close`, { hdValidation: true, frSignOff: true, note: demo('Closed after replacement; monitoring for a week') })
+    c = await post('admin', `/complaints/${c.complaintId}/close`, { hdValidation: true, frSignOff: true, note: demo('Closed after replacement; monitoring for a week') })
     return c.status
   })
   await step('preventive maintenance task created + marked done (ops)', async () => {
@@ -584,8 +584,8 @@ async function complaintsFlow() {
   await step('NOC logs a critical network complaint received 30 h ago (ops)', async () => {
     e = await byTitle(CMP_ESC)
     if (e) throw new Already(`${e.complaintId} L${e.escalationLevel}`)
-    e = await post('ops', '/complaints', { atmOrSite: ATM, category: 'Network', subcategory: 'Network offline', priority: 'Critical', title: CMP_ESC, details: demo('Airtel 4G router not reachable from NOC; ATM out of service'), reportingAuthority: 'Internal monitoring (NOC)', impact: 'Down', receivedAt: hoursAgoIso(30) })
-    await post('ops', `/complaints/${e.complaintId}/assign`, { employeeId: 'EMP-014', note: demo('Router swap needed') })
+    e = await post('ops', '/complaints', { atmOrSite: ATM, category: 'Network', subcategory: 'Network Issue', priority: 'Critical', title: CMP_ESC, details: demo('Airtel 4G router not reachable from NOC; ATM out of service'), reportingAuthority: 'Internal monitoring (NOC)', impact: 'Down', receivedAt: hoursAgoIso(30) })
+    await post('admin', `/complaints/${e.complaintId}/assign`, { employeeId: 'EMP-014', note: demo('Router swap needed') })
     e = await get('ops', `/complaints/${e.complaintId}`)
     return e.complaintId
   })

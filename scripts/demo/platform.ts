@@ -248,9 +248,11 @@ export const flows: Flows = {
       if (s.accountHistory?.length) throw new Already(`${s.accountHistory.length} previous mapping(s) kept`)
       if (s.account?.approval === 'Pending' && s.account?.mappedBy) throw new Skip('a pending mapping by someone else is open')
       ok(await as('finance', 'PUT', `/sites/${SITE.account}/account`, { type: 'HDFC', bank: 'HDFC Bank', holder: 'Deccan ATM Services', accountNo: '50100481234567', ifsc: 'HDFC0001234', branch: 'Hyderabad Banjara Hills' }))
-      const d = ok(await as('admin', 'POST', `/sites/${SITE.account}/account/decision`, { decision: 'Approved', remark: demo('Cancelled cheque matches the new account') }))
+      // 09.12.2026: the Master Data account approval was removed (Finance › Settlement account approves); older APIs still have it
+      const r = await as('admin', 'POST', `/sites/${SITE.account}/account/decision`, { decision: 'Approved', remark: demo('Cancelled cheque matches the new account') })
+      const d = r.status === 404 ? await getSite(SITE.account) : ok(r)
       return `account ${d.account?.approval ?? 'Approved'}, settlement ${d.account?.settlement ?? ''}`
-    })
+    }, { soft: true })
     await step(`${SITE.account}: settlement → Stopped approved, → Active rejected (settlementHistory)`, async () => {
       const s = await getSite(SITE.account)
       if ((s.settlementHistory?.length ?? 0) >= 2) throw new Already(`${s.settlementHistory.length} decisions in history`)

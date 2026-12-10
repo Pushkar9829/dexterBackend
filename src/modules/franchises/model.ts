@@ -3,7 +3,7 @@ import mongoose, { Schema } from 'mongoose'
 export const TIERS = ['Super Master', 'Master', 'Franchise'] as const
 export type Tier = (typeof TIERS)[number]
 export const TIER_CODE: Record<Tier, string> = { 'Super Master': 'SMF', Master: 'MF', Franchise: 'FR' }
-export const ENTITY_TYPES = ['Individual', 'Partnership', 'Private Limited', 'Firm'] as const
+export const ENTITY_TYPES = ['Individual', 'Partnership', 'Private Limited', 'Firm', 'Proprietorship', 'LLP', 'Public Limited'] as const
 export type EntityType = (typeof ENTITY_TYPES)[number]
 export const PARENT_KINDS = ['SMF', 'MF', 'Company', 'Team Leader'] as const
 export type ParentKind = (typeof PARENT_KINDS)[number]
@@ -22,7 +22,7 @@ export const DOSSIER_KEYS = [
   'nameOnCheque', 'alternateNumber', 'branchName',
   'shopStatus', 'totalArea', 'offeredArea', 'carpetArea', 'depth', 'width', 'height', 'totalFrontage', 'frontageOffered', 'signageWidth', 'signageHeight',
   'lSignage', 'vsat', 'acOdu', 'shutter', 'powerAvailable', 'powerHours',
-  'craCoverage', 'craAgency', 'proposedBranch', 'branchManager', 'branchManagerNumber', 'solIfsc', 'branchDistance',
+  'craCoverage', 'craAgency', 'wlaBankName', 'proposedBranch', 'branchManager', 'branchManagerNumber', 'solIfsc', 'branchDistance',
   'proposedOperationalTerritory', 'applicantType', 'dexterErpUserId',
   // WLA Franchise Application Form items Sumit's dossier also shows (sections.tsx): the site's own State / City and
   // Circle / Zone, 19 Correspondence Address (+ Landmark / District / State / Pin), Shop Owner Name / Number,
@@ -36,7 +36,7 @@ export type DossierKey = (typeof DOSSIER_KEYS)[number]
 /** Master / Super Master franchises keep only the master-form fields. */
 export const MASTER_DOSSIER_KEYS = ['proposedOperationalTerritory', 'applicantType', 'dexterErpUserId'] as const satisfies readonly DossierKey[]
 /** Structured dossier fields (validated in dossier.ts): applicant photograph, 47 / 48 ATM tables, Franchise Signature,
- * the 8-document checklist and the 15 PPT images. Files are references to /files ({ name, size, fileId }). */
+ * the 8-document checklist and the 10 PPT images. Files are references to /files ({ name, size, fileId }). */
 export const DOSSIER_STRUCT_KEYS = ['applicantPhoto', 'nearestAtms', 'hitachiAtms', 'signature', 'documents', 'images'] as const
 export type DossierStructKey = (typeof DOSSIER_STRUCT_KEYS)[number]
 export type DossierFileRef = { name: string; size: number; fileId?: string }

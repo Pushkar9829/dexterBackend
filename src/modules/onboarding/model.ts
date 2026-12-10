@@ -29,7 +29,7 @@ export type ApplicationDoc = {
    * GST certificate, which may come after registration (no hard validation): Pending (none yet) → Uploaded → Verified
    * by an Admin (or back to Pending with a reason). Mirrors the form's GST / MSME document when one was uploaded.
    */
-  gst?: { status: GstStatus; fileId?: string; name?: string; gstin?: string; uploadedAt?: Date; uploadedBy?: string; uploadedByUserId?: string; verifiedAt?: Date; verifiedBy?: string; reason?: string }
+  gst?: { status: GstStatus; fileId?: string; name?: string; gstin?: string; uploadedAt?: Date; uploadedBy?: string; uploadedByUserId?: string; verifiedAt?: Date; verifiedBy?: string; reason?: string; /** set when it was not checked on its own: approved together with the KYC case */ via?: string }
   /** Network records created when the application was approved (idempotent: never created twice). */
   network?: { frId: string; siteIds: string[]; skipped: { reason: string }[]; at: Date; by: string; /** form copied into the franchise dossier (approval / startup backfill) */ dossierCopied?: boolean; /** set when site installation started before final approval */ installation?: { siteId: string; atmId: string; installId?: string; at: Date; by: string; /** UAT 08.12 LOI gate: staff picked at start, the record opens once the LOI is verified */ pending?: { executive: string; crmExecutive: string; targetDate: string }; openedAt?: Date } }
   history: AppHistory[]
@@ -64,7 +64,13 @@ ApplicationSchema.plugin(softDeletePlugin)
 export const OnboardingApplication = mongoose.model<ApplicationDoc & SoftDeleteFields>('OnboardingApplication', ApplicationSchema, 'onboarding_applications')
 
 // ── KYC verification cases ──
-export const KYC_DOCS = ['PAN Card', 'Aadhaar', 'Rent Agreement'] as const
+/** Client 08.12.2026: six KYC documents, each verified or rejected (with a reason) on its own. */
+export const KYC_DOCS = ['PAN Card', 'Aadhaar', 'GST', 'MSME', 'Rent Agreement', 'EB Bill'] as const
+export type KycDocType = (typeof KYC_DOCS)[number]
+/** Needed before KYC can be approved; GST and MSME are optional but, once uploaded, must be verified too. */
+export const KYC_REQUIRED_DOCS: KycDocType[] = ['PAN Card', 'Aadhaar', 'Rent Agreement', 'EB Bill']
+export const KYC_DOC_REVIEW = ['Pending', 'Verified', 'Rejected'] as const
+export type KycDocReview = { status: (typeof KYC_DOC_REVIEW)[number]; reason?: string; by?: string; byUserId?: string; at?: Date; method?: 'Manual' | 'API' }
 // 'Awaiting admin approval': opened at submission so the record shows in KYC at once; no verification until the
 // application is admin-approved (UAT 06.12.2026 §17–18).
 export const KYC_CASE_STATUSES = ['Awaiting admin approval', 'Under Verification', 'Approved', 'Resubmission requested'] as const
@@ -78,7 +84,7 @@ export type KycCaseDoc = {
   loi: string
   region: string
   status: KycCaseStatus
-  docs: { type: (typeof KYC_DOCS)[number]; versions: KycDocVersion[]; checked: boolean }[]
+  docs: { type: KycDocType; versions: KycDocVersion[]; checked: boolean; review?: KycDocReview }[]
   /** Aadhaar is never stored in full (last 4 digits only — DPDP data minimisation). */
   fields: { pan: string; entityType: string; nameOnPan: string; fatherName?: string; dob: string; aadhaarLast4: string; address: string }
   note: string
@@ -100,7 +106,7 @@ const KycCaseSchema = new Schema<KycCaseDoc>(
     loi: String,
     region: String,
     status: { type: String, enum: KYC_CASE_STATUSES, default: 'Under Verification', index: true },
-    docs: [{ _id: false, type: { type: String, enum: KYC_DOCS }, checked: Boolean, versions: [{ _id: false, v: Number, fileId: String, file: String, at: Date, by: String }] }],
+    docs: [{ _id: false, type: { type: String, enum: KYC_DOCS }, checked: Boolean, versions: [{ _id: false, v: Number, fileId: String, file: String, at: Date, by: String }], review: new Schema({ status: { type: String, enum: KYC_DOC_REVIEW }, reason: String, by: String, byUserId: String, at: Date, method: { type: String, enum: ['Manual', 'API'] } }, { _id: false }) }],
     fields: { pan: String, entityType: String, nameOnPan: String, fatherName: String, dob: String, aadhaarLast4: String, address: String },
     note: { type: String, default: '' },
     checklist: { panActive: Boolean, aadhaarConsent: Boolean, addressLegible: Boolean, rentValid: Boolean },

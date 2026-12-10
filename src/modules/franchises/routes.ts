@@ -25,7 +25,7 @@ async function gstOfFranchises(frIds: string[]): Promise<Map<string, AppGst>> {
   return new Map(
     apps.map((a) => {
       const g = a.gst
-      return [a.network!.frId, { appId: a.appId, status: g?.status ?? 'Pending', gstin: g?.gstin ?? (a.form as { gstin?: string } | undefined)?.gstin, name: g?.name, fileId: g?.fileId, uploadedAt: g?.uploadedAt, verifiedAt: g?.verifiedAt, verifiedBy: g?.verifiedBy }]
+      return [a.network!.frId, { appId: a.appId, status: g?.status ?? 'Pending', gstin: g?.gstin ?? (a.form as { gstin?: string } | undefined)?.gstin, name: g?.name, fileId: g?.fileId, uploadedAt: g?.uploadedAt, verifiedAt: g?.verifiedAt, verifiedBy: g?.verifiedBy, via: g?.via }]
     }),
   )
 }
@@ -110,6 +110,11 @@ franchisesRouter.get('/:frId', requireRight('Franchise', 'View'), async (req, re
   const creator = f.createdBy ? await User.findOne({ userId: f.createdBy }, { name: 1 }).lean<{ name?: string }>() : null
   // createdBy holds the user id; the record shows the person's name
   res.json({ ...viewFranchise(f, req.auth!.role), createdByName: creator?.name, appGst: (await gstOfFranchises([f.frId])).get(f.frId) })
+})
+// 09.12: full read-only report of the franchise — every site / ATM with each step up to handover + merged status history
+franchisesRouter.get('/:frId/report', requireRight('Franchise', 'View'), async (req, res) => {
+  const { franchiseReport } = await import('../onboarding/report.js')
+  res.json(await franchiseReport(String(req.params.frId)))
 })
 franchisesRouter.get('/:frId/children', requireRight('Franchise', 'View'), async (req, res) => {
   res.json({ items: await svc.childrenOf(String(req.params.frId)) })
