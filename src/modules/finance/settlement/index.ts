@@ -91,7 +91,8 @@ export const settlementMappings = financeModule({
       }
       await requireFiles(d.documentFileIds)
       const fr = site ? await requireFranchise(site.frId) : null
-      return { ...d, franchiseeName: fr?.name ?? d.franchiseeName }
+      // Axis Indent / ICICI: FR Name is typed on the form (Sumit's form); WLA takes the franchise's name
+      return { ...d, franchiseeName: d.mappingType !== 'WLA' && d.franchiseeName?.trim() ? d.franchiseeName.trim() : fr?.name ?? d.franchiseeName }
     },
     /**
      * Approved mapping → Site Master account (sites service setAccount: the previous mapping moves to accountHistory
