@@ -39,8 +39,8 @@ const mappingBody = z.object({
   mappingType: z.enum(MAPPING_TYPES),
   hpyCode: zText(40).optional(),
   franchiseeName: zText(120).optional(),
-  // UAT 07.12.2026 design: WLA = bank account details; Axis Indent = HPY code + Axis branch (SOL-ID, address, IFSC) +
-  // vendor KYC, no account number. Account fields are required in prepare() for WLA / ICICI only.
+  // UAT 07.12.2026 design, ICICI aligned with Sumit's form 12.12.2026: WLA = bank account details; Axis Indent and ICICI =
+  // HPY code + bank branch (SOL-ID, address, IFSC) + vendor KYC, no account number. Account fields are required for WLA only.
   contact: zMobile.optional(),
   emailId: z.string().email().optional(), // asked on the WLA form only (required in prepare)
   location: zText(160).optional(),
@@ -76,12 +76,12 @@ export const settlementMappings = financeModule({
   unique: [{ fields: ['mappingType', 'accountNumber', 'effectiveDate'], message: 'This account is already mapped for this type from that date' }],
   hooks: {
     async prepare(d0, { site }) {
-      const axis = d0.mappingType === 'Axis Indent'
+      const indent = d0.mappingType !== 'WLA'
       const need = (keys: (keyof typeof d0)[], code: string, what: string) => {
         const miss = keys.filter((k) => d0[k] === undefined || d0[k] === null || d0[k] === '')
         if (miss.length) throw badRequest(`${what}: ${miss.join(', ')}`, { fields: miss }, code)
       }
-      if (axis) need(['hpyCode', 'branchSolId', 'ifscCode'], 'AXIS_BRANCH_REQUIRED', 'Axis Indent needs the HPY code, Axis SOL-ID and IFSC')
+      if (indent) need(['hpyCode', 'branchSolId', 'ifscCode'], 'AXIS_BRANCH_REQUIRED', `${d0.mappingType} needs the HPY code, SOL-ID and IFSC`)
       else need(['nameAsPerBank', 'bankName', 'accountNumber', 'ifscCode'], 'ACCOUNT_REQUIRED', 'Enter the bank account details')
       if (d0.mappingType === 'WLA') need(['aadhaarLinkedMobile', 'emailId'], 'MOBILE_REQUIRED', 'Enter the mobile number linked with Aadhaar and the email ID')
       const d = {
@@ -89,7 +89,6 @@ export const settlementMappings = financeModule({
         contact: d0.contact ?? d0.aadhaarLinkedMobile,
         vendorKyc: (d0.vendorKyc ?? []).filter((k) => k.vendorName?.trim() || k.docRefNo?.trim()),
       }
-      if (d.mappingType === 'ICICI' && !d.panNo) throw badRequest('PAN is required for an ICICI settlement mapping', undefined, 'PAN_REQUIRED')
       await requireFiles(d.documentFileIds)
       const fr = site ? await requireFranchise(site.frId) : null
       return { ...d, franchiseeName: fr?.name ?? d.franchiseeName }
@@ -101,7 +100,7 @@ export const settlementMappings = financeModule({
     async onApprove(rec) {
       if (!rec.siteId) return
       const d = rec.data
-      if (!d.accountNumber) return { siteSync: 'Axis Indent branch mapping recorded — the Site Master account is unchanged' }
+      if (!d.accountNumber) return { siteSync: `${d.mappingType} branch mapping recorded — the Site Master account is unchanged` }
       const site = await Site.findOne({ siteId: rec.siteId }, { account: 1 }, sess()).lean()
       if (site?.account && site.account.accountNo === d.accountNumber && site.account.ifsc === d.ifscCode && site.account.approval !== 'Rejected')
         return { siteSync: 'Site Master already holds this account — unchanged' }
