@@ -49,6 +49,7 @@ export const accountOpenings = financeModule({
 const particulars = z.object({ nameAsPerBank: zText(160), bankName: zText(80), accountNumber: zAcc, ifscCode: zIfsc, nameOnPan: zText(160).optional(), panNo: zPan.optional(), aadhaarLinkedMobile: zMobile.optional(), emailId: z.string().email().optional(), reasonForChange: zText(300).optional() })
 const changeBody = z.object({
   franchiseeName: zText(120).optional(),
+  hpyCode: zText(40).optional(), // Sumit's A/C change request header (client 12.12.2026)
   mobileNo: zMobile,
   emailId: z.string().email().optional(),
   requestDate: zDate,
@@ -76,13 +77,13 @@ export const acChangeRequests = financeModule({
       if (d.hasPayoutChange && !d.payoutNew) throw badRequest('New payout account particulars are required', undefined, 'PAYOUT_REQUIRED')
       if (!d.hasSettlementChange && !d.hasPayoutChange) throw badRequest('Nothing to change — select the settlement and / or payout account')
       if (d.hasSettlementChange && d.settlementNew && d.settlementExisting?.accountNumber === d.settlementNew.accountNumber) throw badRequest('The new settlement account equals the existing one', undefined, 'SAME_ACCOUNT')
-      if (!d.documentFileIds.length) throw badRequest('Attach the supporting documents (cancelled cheque / request letter)', undefined, 'DOCUMENTS_REQUIRED')
+      // Sumit's form: documents are optional (client 12.12.2026)
       await requireFiles(d.documentFileIds)
       const fr = site ? await requireFranchise(site.frId) : null
-      // existing particulars come from the Site Master, not the client
+      // existing particulars come from the Site Master, not the client; the franchisee name is editable as in Sumit's form
       return {
         ...d,
-        franchiseeName: fr?.name ?? d.franchiseeName,
+        franchiseeName: d.franchiseeName?.trim() || fr?.name,
         settlementExisting: site?.account ? { nameAsPerBank: site.account.holder, bankName: site.account.bank, accountNumber: site.account.accountNo, ifscCode: site.account.ifsc } : d.settlementExisting,
         payoutExisting: site?.payout ? { bankName: site.payout.bank, accountNumber: site.payout.accountNo, ifscCode: site.payout.ifsc } : d.payoutExisting,
       }

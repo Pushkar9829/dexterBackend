@@ -81,7 +81,7 @@ export const settlementMappings = financeModule({
         const miss = keys.filter((k) => d0[k] === undefined || d0[k] === null || d0[k] === '')
         if (miss.length) throw badRequest(`${what}: ${miss.join(', ')}`, { fields: miss }, code)
       }
-      if (indent) need(['hpyCode', 'branchSolId', 'ifscCode'], 'AXIS_BRANCH_REQUIRED', `${d0.mappingType} needs the HPY code, SOL-ID and IFSC`)
+      if (indent) need(['branchSolId', 'ifscCode'], 'AXIS_BRANCH_REQUIRED', `${d0.mappingType} needs the SOL-ID and IFSC`)
       else need(['nameAsPerBank', 'bankName', 'accountNumber', 'ifscCode'], 'ACCOUNT_REQUIRED', 'Enter the bank account details')
       if (d0.mappingType === 'WLA') need(['aadhaarLinkedMobile', 'emailId'], 'MOBILE_REQUIRED', 'Enter the mobile number linked with Aadhaar and the email ID')
       const d = {

@@ -199,7 +199,8 @@ describe('module specifics', () => {
   })
   it('A/C change request: existing particulars come from the Site Master; approval syncs payout + settlement mapping', async () => {
     const body = { atmId: site.atmId, mobileNo: '9876543210', requestDate: '2026-11-10', hasSettlementChange: true, settlementNew: { nameAsPerBank: 'New Owner', bankName: 'Axis Bank', accountNumber: '917020099887766', ifscCode: 'UTIB0000123' }, hasPayoutChange: true, payoutNew: { nameAsPerBank: 'New Owner', bankName: 'Axis Bank', accountNumber: '917020099887766', ifscCode: 'UTIB0000123' } }
-    expect((await api().post(`${P}/finance/ac-change-requests`).set(auth(fin)).send(body)).body.error.code).toBe('DOCUMENTS_REQUIRED')
+    // client 12.12.2026 (Sumit's form): documents are optional — a request without them is accepted as a draft
+    expect((await api().post(`${P}/finance/ac-change-requests`).set(auth(fin)).send(body)).status).toBe(201)
     const c = await api().post(`${P}/finance/ac-change-requests`).set(auth(fin)).send({ ...body, documentFileIds: ['FILE-T-0001'], submit: true })
     expect(c.status).toBe(201)
     const ap = await api().post(`${P}/finance/ac-change-requests/${c.body.recordId}/approve`).set(auth(adm)).send({})
