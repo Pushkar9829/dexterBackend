@@ -10,7 +10,7 @@ import { financeModel, financeModule, type FinRecord } from '../engine.js'
 import { queueDispatch } from './dispatch.js'
 import { statusFor } from './payments.js'
 import { getCompanySettings } from '../../settings/service.js'
-import { DEXTER_GSTIN, requireFiles, zFy, zMobile, zPan, zText, zUtr } from '../shared.js'
+import { DEXTER_GSTIN, requireFiles, zAcc, zFy, zIfsc, zMobile, zPan, zText, zUtr } from '../shared.js'
 
 // ── franchise GST mapping ────────────────────────────────────────────────
 export const REGISTRATION_TYPES = ['Regular Taxpayer', 'Composition Scheme', 'SEZ Unit / Developer', 'Consumer / Unregistered'] as const
@@ -41,6 +41,36 @@ const mappingBody = z.object({
   gstRatePct: z.union([z.literal(0), z.literal(5), z.literal(12), z.literal(18), z.literal(28)]).default(18),
   /** Why a new mapping version replaces the previous one (GST registration change). */
   changeReason: zText(300).optional(),
+  // client UAT 13.12.2026: Site ID in Franchise Details; place of supply, SGST / IGST rates, HSN / SAC and services;
+  // Part B (invoice recipient / TO) with the same details; FR bank account the GST amount is credited to
+  siteId: zText(40).optional(),
+  placeOfSupply: zText(80).optional(),
+  sgstRatePct: z.number().min(0).max(28).optional(),
+  igstRatePct: z.number().min(0).max(28).optional(),
+  hsnSac: zText(20).optional(),
+  serviceDescription: zText(300).optional(),
+  recipient: z
+    .object({
+      legalBusinessName: zText(160).optional(),
+      address: zText(300).optional(),
+      gstin: z.string().trim().toUpperCase().regex(GSTIN_RE, 'GSTIN format 22AAAAA0000A1Z5').optional(),
+      panNumber: zPan.optional(),
+      stateCode: z.string().regex(/^\d{2}$/).optional(),
+      placeOfSupply: zText(80).optional(),
+      registrationType: z.enum(REGISTRATION_TYPES).optional(),
+      filingFrequency: z.enum(['Monthly (GSTR-1 & 3B)', 'Quarterly (QRMP Scheme)']).optional(),
+      gstRatePct: z.number().min(0).max(28).optional(),
+      sgstRatePct: z.number().min(0).max(28).optional(),
+      igstRatePct: z.number().min(0).max(28).optional(),
+      hsnSac: zText(20).optional(),
+      serviceDescription: zText(300).optional(),
+      email: z.string().trim().email().optional(),
+    })
+    .optional(),
+  bankName: zText(80).optional(),
+  accountNumber: zAcc.optional(),
+  ifscCode: zIfsc.optional(),
+  branchName: zText(120).optional(),
 })
 export const gstMappings = financeModule({
   key: 'gst-mappings',

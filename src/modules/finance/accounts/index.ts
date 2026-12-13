@@ -5,21 +5,31 @@ import { badRequest } from '../../../lib/errors.js'
 import { requireFranchise, zDate } from '../../payout/common.js'
 import { setAccount, setPayout } from '../../sites/service.js'
 import { financeModule } from '../engine.js'
-import { requireFiles, zAcc, zIfsc, zMobile, zPan, zText } from '../shared.js'
+import { requireFiles, zAcc, zEmail, zFileIds, zIfsc, zMobile, zPan, zText } from '../shared.js'
 
 // ── account opening ──────────────────────────────────────────────────────
+// client UAT 13.12.2026: Franchise Details (application date set by the system, account type + account opening name),
+// Bank Details (branch), Documents Upload. KYC / stage / account fields stay: approval depends on them.
 const openingBody = z.object({
   franchiseeName: zText(120).optional(),
-  mobileNo: zMobile,
+  mobileNo: zMobile.optional(),
+  emailId: zEmail.optional(),
+  accountType: zText(40), // 'Individual Current Account' | 'Firm Name' (older records: Nodal / Escrow / Current / Virtual Pool)
+  accountOpeningName: zText(160).optional(),
+  applicationDate: zDate.optional(),
   bankName: zText(80).min(2),
-  accountType: z.enum(['Nodal', 'Escrow', 'Current', 'Virtual Pool']),
-  applicationDate: zDate,
+  branchName: zText(120).optional(),
+  ifscCode: zIfsc.optional(),
+  solId: zText(20).optional(),
+  branchAddress: zText(300).optional(),
+  branchManagerName: zText(120).optional(),
+  branchManagerMobile: zMobile.optional(),
+  branchEmailId: zEmail.optional(),
   kycStatus: z.enum(['Verified', 'Pending KYC', 'Rejected']),
   stage: z.enum(['Documents Pending', 'Bank Processing', 'Account Created', 'Rejected']),
   accountNumber: zAcc.optional(),
-  ifscCode: zIfsc.optional(),
   cifNumber: zText(30).optional(),
-  authorizedSignatory: zText(120),
+  authorizedSignatory: zText(120).optional(),
   accountStatus: z.enum(['Active', 'In Process', 'On Hold']).default('In Process'),
   documentFileIds: z.array(z.string()).max(20).default([]),
 })
@@ -29,14 +39,17 @@ export const accountOpenings = financeModule({
   prefix: 'AO',
   site: 'required',
   body: openingBody,
-  searchFields: ['franchiseeName', 'bankName', 'accountNumber', 'cifNumber'],
+  computed: ['applicationDate'],
+  searchFields: ['franchiseeName', 'accountOpeningName', 'bankName', 'accountNumber', 'cifNumber'],
   filterFields: ['stage', 'kycStatus', 'accountStatus', 'accountType'],
   hooks: {
-    async prepare(d, { site }) {
+    async prepare(d, { site, existing }) {
       if (d.stage === 'Account Created' && (!d.accountNumber || !d.ifscCode)) throw badRequest('Account number and IFSC are required once the account is created', undefined, 'ACCOUNT_REQUIRED')
       await requireFiles(d.documentFileIds)
       const fr = site ? await requireFranchise(site.frId) : null
-      return { ...d, franchiseeName: fr?.name ?? d.franchiseeName }
+      // application date: set by the system on the first save and kept after that
+      const applicationDate = existing?.data.applicationDate ?? new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10)
+      return { ...d, franchiseeName: d.franchiseeName?.trim() || fr?.name, applicationDate }
     },
     beforeApprove(rec) {
       if (rec.data.stage !== 'Account Created' || rec.data.kycStatus !== 'Verified') throw badRequest('Approve only after the account is created and KYC is verified', undefined, 'NOT_READY')
@@ -106,17 +119,25 @@ export const acChangeRequests = financeModule({
 })
 
 // ── payout account mapping (Finance › Payout records) ────────────────────
+// client UAT 13.12.2026: Franchise Details | Beneficiary Details | Documents; effective date set by the system
 const payoutBody = z.object({
-  loiCode: zText(40).min(2),
-  panName: zText(160).min(2),
-  panNo: zPan,
+  frName: zText(160).optional(),
+  mobileNo: zMobile.optional(),
+  emailId: zEmail.optional(),
+  bankName: zText(80).min(2),
   accName: zText(160).min(2),
   accNo: zAcc,
-  bankName: zText(80).min(2),
   ifsc: zIfsc,
+  accountType: z.enum(['Savings', 'Current']).optional(),
+  panName: zText(160).min(2),
+  panNo: zPan,
+  effectiveFrom: zText(10).optional(),
+  documentFileIds: zFileIds,
+  // older records (Sumit's payout record) — kept readable
+  loiCode: zText(40).optional(),
   emailSubject: zText(200).optional(),
-  payoutStatus: z.enum(['Active', 'Pending verification', 'Inactive']).default('Pending verification'),
   documentFileId: z.string().optional(),
+  payoutStatus: z.enum(['Active', 'Pending verification', 'Inactive']).default('Pending verification'),
 })
 export const payoutAccounts = financeModule({
   key: 'payout-accounts',
@@ -124,12 +145,15 @@ export const payoutAccounts = financeModule({
   prefix: 'PAY',
   site: 'required',
   body: payoutBody,
-  searchFields: ['loiCode', 'panName', 'accName', 'accNo'],
+  computed: ['effectiveFrom'],
+  searchFields: ['frName', 'mobileNo', 'panName', 'accName', 'accNo', 'loiCode'],
   filterFields: ['payoutStatus'],
   hooks: {
-    async prepare(d) {
-      await requireFiles([d.documentFileId])
-      return d
+    async prepare(d, { site }) {
+      await requireFiles([...d.documentFileIds, d.documentFileId])
+      const fr = site ? await requireFranchise(site.frId) : null
+      // effective date: the system sets it (today, IST) — not typed by the user
+      return { ...d, frName: d.frName?.trim() || fr?.name, effectiveFrom: new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10) }
     },
     approvedData: (d) => ({ ...d, payoutStatus: 'Active' as const }),
     async onApprove(rec) {
