@@ -15,16 +15,19 @@ import { DEXTER_GSTIN, requireFiles, zAcc, zFy, zIfsc, zMobile, zPan, zText, zUt
 // ── franchise GST mapping ────────────────────────────────────────────────
 export const REGISTRATION_TYPES = ['Regular Taxpayer', 'Composition Scheme', 'SEZ Unit / Developer', 'Consumer / Unregistered'] as const
 const mappingBody = z.object({
+  // client 13.12.2026: GST Applicable / Not Applicable; Not Applicable keeps only franchise + bank details
+  gstStatus: z.enum(['Applicable', 'Not Applicable']).default('Applicable'),
+  atmId: zText(40).optional(),
   franchiseId: z.string().trim().min(3).max(40),
   franchiseeName: zText(120).optional(),
-  legalBusinessName: zText(160).min(2),
+  legalBusinessName: zText(160).optional(),
   tradeName: zText(160).default(''),
   gstin: z.string().trim().toUpperCase().regex(GSTIN_RE, 'GSTIN format 22AAAAA0000A1Z5').optional(),
-  panNumber: zPan,
-  state: zText(60).min(2),
-  stateCode: z.string().regex(/^\d{2}$/),
-  registrationType: z.enum(REGISTRATION_TYPES),
-  filingFrequency: z.enum(['Monthly (GSTR-1 & 3B)', 'Quarterly (QRMP Scheme)']),
+  panNumber: zPan.optional(),
+  state: zText(60).optional(),
+  stateCode: z.string().regex(/^\d{2}$/).optional(),
+  registrationType: z.enum(REGISTRATION_TYPES).default('Regular Taxpayer'),
+  filingFrequency: z.enum(['Monthly (GSTR-1 & 3B)', 'Quarterly (QRMP Scheme)']).optional(),
   reverseChargeApplicable: z.enum(['Yes', 'No']).default('No'),
   contactPerson: zText(120).default(''),
   contactPhone: zMobile.optional(),
@@ -45,6 +48,7 @@ const mappingBody = z.object({
   // Part B (invoice recipient / TO) with the same details; FR bank account the GST amount is credited to
   siteId: zText(40).optional(),
   placeOfSupply: zText(80).optional(),
+  cgstRatePct: z.number().min(0).max(28).optional(),
   sgstRatePct: z.number().min(0).max(28).optional(),
   igstRatePct: z.number().min(0).max(28).optional(),
   hsnSac: zText(20).optional(),
@@ -60,6 +64,7 @@ const mappingBody = z.object({
       registrationType: z.enum(REGISTRATION_TYPES).optional(),
       filingFrequency: z.enum(['Monthly (GSTR-1 & 3B)', 'Quarterly (QRMP Scheme)']).optional(),
       gstRatePct: z.number().min(0).max(28).optional(),
+      cgstRatePct: z.number().min(0).max(28).optional(),
       sgstRatePct: z.number().min(0).max(28).optional(),
       igstRatePct: z.number().min(0).max(28).optional(),
       hsnSac: zText(20).optional(),
@@ -84,16 +89,22 @@ export const gstMappings = financeModule({
   hooks: {
     async prepare(d) {
       const fr = await requireFranchise(d.franchiseId)
+      if (d.gstStatus === 'Not Applicable') {
+        // no GST registration: kept as unregistered so the monthly run raises no tax on it
+        return { ...d, registrationType: 'Consumer / Unregistered' as const, gstin: undefined, franchiseeName: fr.name }
+      }
+      for (const [k, label] of [['legalBusinessName', 'Legal business name'], ['panNumber', 'PAN'], ['state', 'State'], ['stateCode', 'State code'], ['filingFrequency', 'GST filing frequency']] as const)
+        if (!d[k]) throw badRequest(`${label} is required when GST is applicable`, { field: k }, 'GST_FIELD_REQUIRED')
       if (d.registrationType !== 'Consumer / Unregistered') {
         if (!d.gstin) throw badRequest('GSTIN is required for a registered taxpayer', undefined, 'GSTIN_REQUIRED')
         if (d.gstin.slice(0, 2) !== d.stateCode) throw badRequest(`GSTIN state code ${d.gstin.slice(0, 2)} does not match state code ${d.stateCode}`, undefined, 'GSTIN_STATE_MISMATCH')
-        if (d.gstin.slice(2, 12) !== d.panNumber) throw badRequest('GSTIN does not contain the PAN number', undefined, 'GSTIN_PAN_MISMATCH')
+        if (d.gstin.slice(2, 12) !== d.panNumber!) throw badRequest('GSTIN does not contain the PAN number', undefined, 'GSTIN_PAN_MISMATCH')
       }
       await requireFiles([d.certificateFileId])
       return { ...d, franchiseeName: fr.name }
     },
     beforeApprove(rec) {
-      if (rec.data.registrationType !== 'Consumer / Unregistered' && rec.data.verificationStatus !== 'Verified') throw badRequest('Verify the GST certificate (verificationStatus = Verified) before approving', undefined, 'NOT_VERIFIED')
+      if (rec.data.gstStatus !== 'Not Applicable' && rec.data.registrationType !== 'Consumer / Unregistered' && rec.data.verificationStatus !== 'Verified') throw badRequest('Verify the GST certificate (verificationStatus = Verified) before approving', undefined, 'NOT_VERIFIED')
     },
   },
 })
@@ -139,6 +150,10 @@ const invoiceBody = z.object({
   paymentStatus: z.enum(['Pending', 'Unpaid', 'Partially paid', 'Paid']).default('Unpaid'),
   remark: zText(500).default(''),
   invoiceFileId: z.string().optional(),
+  // client 13.12.2026: dispatch of the signed invoice
+  dispatchDate: zDate.optional(),
+  podNumber: zText(60).optional(),
+  dispatchedBy: zText(120).optional(),
   // server-computed
   /** System default billing serial, unique per financial year (DX/<FY>/<seq>). */
   billingSerial: z.string().optional(),

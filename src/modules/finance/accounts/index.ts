@@ -25,8 +25,9 @@ const openingBody = z.object({
   branchManagerName: zText(120).optional(),
   branchManagerMobile: zMobile.optional(),
   branchEmailId: zEmail.optional(),
-  kycStatus: z.enum(['Verified', 'Pending KYC', 'Rejected']),
-  stage: z.enum(['Documents Pending', 'Bank Processing', 'Account Created', 'Rejected']),
+  // client 13.12.2026: KYC status and stage are no longer on the form (older records keep them)
+  kycStatus: z.enum(['Verified', 'Pending KYC', 'Rejected']).optional(),
+  stage: z.enum(['Documents Pending', 'Bank Processing', 'Account Created', 'Rejected']).optional(),
   accountNumber: zAcc.optional(),
   cifNumber: zText(30).optional(),
   authorizedSignatory: zText(120).optional(),
@@ -44,7 +45,6 @@ export const accountOpenings = financeModule({
   filterFields: ['stage', 'kycStatus', 'accountStatus', 'accountType'],
   hooks: {
     async prepare(d, { site, existing }) {
-      if (d.stage === 'Account Created' && (!d.accountNumber || !d.ifscCode)) throw badRequest('Account number and IFSC are required once the account is created', undefined, 'ACCOUNT_REQUIRED')
       await requireFiles(d.documentFileIds)
       const fr = site ? await requireFranchise(site.frId) : null
       // application date: set by the system on the first save and kept after that
@@ -52,7 +52,8 @@ export const accountOpenings = financeModule({
       return { ...d, franchiseeName: d.franchiseeName?.trim() || fr?.name, applicationDate }
     },
     beforeApprove(rec) {
-      if (rec.data.stage !== 'Account Created' || rec.data.kycStatus !== 'Verified') throw badRequest('Approve only after the account is created and KYC is verified', undefined, 'NOT_READY')
+      // client 13.12.2026: approve once the bank has opened the account (generated account no. + IFSC)
+      if (!rec.data.accountNumber || !rec.data.ifscCode) throw badRequest('Enter the generated account number and IFSC before approving', undefined, 'NOT_READY')
     },
     approvedData: (d) => ({ ...d, accountStatus: 'Active' as const }),
   },
