@@ -178,16 +178,26 @@ for (const [kind, sites5] of [['MFA', demoSites.slice(0, 2)], ['SMFA', demoSites
     await n.save()
     counts.noticeFields = (counts.noticeFields ?? 0) + 1
   }
-  if (notices.length < 2 && demoSites[4]) {
-    const s = demoSites[4]
+  // Notice tab (client 14.12.2026, 4:07 pm): at least 6 notices of different types and states
+  const NOTICES = [
+    { docTitle: 'Show cause – cash shortage at ATM', auth: 'Dexter India Legal', type: 'Show Cause Notice', issued: 6, recv: 4, reply: -9, status: 'Pending Review' },
+    { docTitle: 'Demand – outstanding ALF recovery', auth: 'Dexter India Accounts', type: 'Demand Notice', issued: 20, recv: 18, reply: 5, status: 'Action Required' },
+    { docTitle: 'Termination – repeated SLA breach', auth: 'Dexter India Operations', type: 'Termination Notice', issued: 25, recv: 23, reply: 10, status: 'Pending Review' },
+    { docTitle: 'Legal notice – rent dispute with landlord', auth: 'Advocate Deepak Upadhyay', type: 'Legal Notice', issued: 40, recv: 37, reply: 26, status: 'Verified' },
+    { docTitle: 'Demand – unpaid electricity dues', auth: 'Bank Compliance Cell', type: 'Demand Notice', issued: 45, recv: 43, reply: 30, status: 'Verified' },
+  ] as const
+  for (const [i, nt] of NOTICES.slice(0, Math.max(0, 6 - notices.length)).entries()) {
+    const s = demoSites[(4 + i) % Math.max(1, demoSites.length)]
+    if (!s) break
     const fr = frs.get(s.frId)
     const otherId = await bizId('LEGOTH', 'ODC', 5)
     await LegalOtherDoc.create({
       otherId, siteId: s.siteId, atmId: s.atmId, frId: s.frId, franchiseeName: frName(s.frId), mobileNumber: fr?.contactMobile ?? '', model: s.siteType ?? '', email: emailOf(s.frId), category: 'Legal Notice',
-      docTitle: 'Show cause – cash shortage at ATM', docRefNumber: `DX/NOT/2026/${otherId.slice(-3)}`, issuingAuthority: 'Dexter India Legal', noticeType: 'Show Cause Notice', issueDate: day(6 * D), receivedDate: day(4 * D), replyDueDate: day(-9 * D), expiryDate: '',
-      status: 'Pending Review', documents: [], remark: 'Reply with the cash reconciliation within 15 days (demo).', deleted: false, createdBy: 'USR-007',
+      docTitle: nt.docTitle, docRefNumber: `DX/NOT/2026/${otherId.slice(-3)}`, issuingAuthority: nt.auth, noticeType: nt.type, issueDate: day(nt.issued * D), receivedDate: day(nt.recv * D), replyDueDate: day(nt.reply * D), expiryDate: '',
+      status: nt.status, verifiedBy: nt.status === 'Verified' ? 'Kavita Rao' : undefined, verificationDate: nt.status === 'Verified' ? day((nt.reply + 2) * D) : undefined,
+      documents: [], remark: 'Demo notice.', deleted: false, createdBy: 'USR-007',
     })
-    counts.notices = 1
+    counts.notices = (counts.notices ?? 0) + 1
   }
 }
 if (!(await LegalPvc.exists({ deleted: false, personId: { $exists: true, $ne: '' }, siteId: '' }))) {
