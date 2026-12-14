@@ -122,7 +122,10 @@ const LegalEventSchema = new Schema<LegalEventDoc>(
 export const LegalEvent = mongoose.model<LegalEventDoc>('LegalEvent', LegalEventSchema, 'legal_events')
 
 // ── Cheques register (FM checks) ──
-export const CHEQUE_TYPES = ['Employee', 'SMF', 'MF', 'FR', 'Party Vendor'] as const
+/** client 13.12.2026: FR / SMF / MF / Employee / Vendor ('Party Vendor' kept for older records). */
+export const CHEQUE_TYPES = ['Employee', 'SMF', 'MF', 'FR', 'Vendor', 'Party Vendor'] as const
+/** client 13.12.2026: cheques are dispatched to Hitachi, BOI or BOB. */
+export const CHEQUE_DISPATCH_TO = ['Hitachi', 'BOI', 'BOB'] as const
 export const CHEQUE_ACK = ['Acknowledged', 'Pending', 'Received', 'Rejected'] as const
 export const CHEQUE_ALLOTTED = ['Hitachi', 'Dexter', 'Bank', 'Both'] as const
 export type FileRef = { fileId?: string; name: string; sizeKb: number; type: string }
@@ -152,6 +155,9 @@ export type ChequeDoc = {
   /** Courier / Speed Post the franchisee sent the cheques with (frPod = its POD / docket no.) + receipt photo. */
   courierName?: string
   courierReceipt?: FileRef
+  /** client 13.12.2026: postal service the cheques were dispatched with (podToBank = its POD no.) and to whom. */
+  dispatchCourier?: string
+  dispatchedTo?: (typeof CHEQUE_DISPATCH_TO)[number] | ''
   chequeEntries: { sn: number; bankName: string; accountNumber: string; chequeNumber: string; allottedTo: (typeof CHEQUE_ALLOTTED)[number]; purpose?: string; amount?: number; source?: string }[]
   deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string
   createdBy: string
@@ -186,6 +192,8 @@ const ChequeSchema = new Schema<ChequeDoc>(
     remark: String,
     courierName: String,
     courierReceipt: FileRefSchema,
+    dispatchCourier: String,
+    dispatchedTo: { type: String, enum: [...CHEQUE_DISPATCH_TO, ''], default: '' },
     chequeEntries: [{ _id: false, sn: Number, bankName: String, accountNumber: String, chequeNumber: String, allottedTo: { type: String, enum: CHEQUE_ALLOTTED }, purpose: String, amount: Number, source: String }],
     deleted: { type: Boolean, default: false, index: true },
     deletedAt: Date,
@@ -240,7 +248,7 @@ const PvcSchema = new Schema<PvcDoc>(
 export const LegalPvc = mongoose.model<PvcDoc>('LegalPvc', PvcSchema, 'legal_pvc')
 
 // ── Other legal documents ──
-export const OTHER_CATEGORIES = ['Bank Mandate', 'Power of Attorney', 'NOC Clearance', 'Indemnity Bond', 'Rent Agreement', 'Board Resolution', 'Property Deed', 'Legal Notice', 'Other'] as const
+export const OTHER_CATEGORIES = ['Bank Mandate', 'Power of Attorney', 'NOC Clearance', 'Indemnity Bond', 'Rent Agreement', 'Board Resolution', 'Property Deed', 'Legal Notice', 'Other', 'MF Agreement', 'SMF Agreement'] as const
 /** 'Action Required' is shown as "Returned" in the UI. Archived = kept for the record, no longer in use. */
 export const OTHER_STATUSES = ['Verified', 'Pending Review', 'Action Required', 'Expired', 'Archived'] as const
 export type OtherStatus = (typeof OTHER_STATUSES)[number]
@@ -254,6 +262,8 @@ export type OtherDocDoc = {
   franchiseeName: string
   mobileNumber: string
   model: string
+  /** client 14.12.2026: Email (ATM ID → Site ID → FR name → mobile → model → email) */
+  email?: string
   category: (typeof OTHER_CATEGORIES)[number]
   docTitle: string
   docRefNumber: string
@@ -284,6 +294,7 @@ const OtherSchema = new Schema<OtherDocDoc>(
     franchiseeName: String,
     mobileNumber: String,
     model: String,
+    email: { type: String, default: '' },
     category: { type: String, enum: OTHER_CATEGORIES },
     docTitle: String,
     docRefNumber: String,
