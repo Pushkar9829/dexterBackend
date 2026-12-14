@@ -85,7 +85,11 @@ async function linkCourierExpenses() {
 }
 
 async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, number>> {
-  if (!opts.reset && (await TxnRecord.estimatedDocumentCount()) > 0) return {}
+  // resumable: a run that stopped part-way (AWS demo, 14.12.2026) fills only the collections that are still empty
+  if (!opts.reset && (await TxnRecord.estimatedDocumentCount()) > 0 && (await HampRow.estimatedDocumentCount()) > 0) return {}
+  const fresh = async <T>(model: { estimatedDocumentCount(): Promise<number>; insertMany(d: T[]): Promise<unknown> }, docs: T[]) => {
+    if (docs.length && (opts.reset || (await model.estimatedDocumentCount()) === 0)) await model.insertMany(docs)
+  }
   const all = await Site.find({ atmId: { $nin: [null, ""] } }, { siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1, operational: 1, monthlyTxns: 1, account: 1, state: 1, district: 1, address: 1, pin: 1 }).sort({ siteId: 1 }).lean()
   if (!all.length) return {}
   const frNames = new Map((await Franchise.find({ frId: { $in: [...new Set(all.map((s) => s.frId))] } }, { frId: 1, name: 1 }).lean()).map((f) => [f.frId, f.name]))
@@ -127,8 +131,8 @@ async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, numbe
       })
     })
   }
-  await TxnRecord.insertMany(txns)
-  await TxnImportBatch.insertMany(batches)
+  await fresh(TxnRecord, txns)
+  await fresh(TxnImportBatch, batches)
 
   // ── WLA statements ──
   const wlaPlan: [string, string][] = [['Processed', '2026-08'], ['Accepted', '2026-09'], ['Returned', '2026-10'], ['Pending Verification', '2026-10']]
@@ -150,7 +154,7 @@ async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, numbe
       processNote: status === 'Processed' ? 'Settlement reconciled' : undefined, history: [H('Uploaded', up)], access: [],
     }
   })
-  await WlaStatement.insertMany(wla)
+  await fresh(WlaStatement, wla)
 
   // ── TDS letters (FY 2026-27 Q1/Q2 + 2025-26 annual) ──
   const frIds = [...new Set(sites.map((s) => s.frId))].slice(0, 8)
@@ -161,7 +165,7 @@ async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, numbe
       uploaderRole: k ? 'Finance Team' : 'Sub-Admin', uploadedAt: at(`2026-${String(8 + k).padStart(2, '0')}-1${i % 9}`, '11:00'), status: 'Active', version: 1, history: [H('Uploaded', at(`2026-${String(8 + k).padStart(2, '0')}-1${i % 9}`, '11:00'))], access: [],
     })),
   )
-  await TdsDoc.insertMany(tds)
+  await fresh(TdsDoc, tds)
 
   // ── Postal & Courier ──
   const addresses = [
@@ -178,12 +182,12 @@ async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, numbe
     { dakId: 'DAK-IN-2026-0002', receivedAt: at('2026-11-22', '15:05'), mode: 'Speed Post', courierCompany: 'India Post', docketNo: 'EK123456789IN', sender: { name: 'Disputes Cell', organization: 'NPCI', address: 'BKC, Mumbai', phone: '' }, envelope: { number: '', type: 'Window envelope', identification: '' }, documentType: 'NPCI / Network notice', description: 'Chargeback notice copy', scans: [], receivedBy: 'Neha Sharma', department: 'Operations', owner: 'Kiran Rao', rack: '', register: 'INW/2026/1201', mapping: { legalRef: '', siteId: '', atmId: '', frId: '' }, tags: ['NPCI', 'Urgent'], status: 'Assigned', custodian: 'Kiran Rao', createdBy: CRM.userId, history: [{ at: at('2026-11-22', '15:05'), by: 'Neha Sharma', action: 'Received at dak desk' }] },
     { dakId: 'DAK-IN-2026-0003', receivedAt: at('2026-11-24', '10:40'), mode: 'Hand Delivery', courierCompany: 'By Hand', docketNo: '', sender: { name: 'Ranjeet Pal', organization: 'Awadh Banking Point', address: 'Lucknow', phone: '8126817131' }, envelope: { number: '', type: 'Folder / file', identification: '' }, documentType: 'Security cheque', description: 'Replacement security cheque', scans: [], receivedBy: 'Neha Sharma', department: '', owner: '', rack: '', register: '', mapping: { legalRef: '', siteId: '', atmId: '', frId: 'FR-UP-00305' }, tags: ['Cheque', 'Franchise'], status: 'Received', custodian: 'Neha Sharma', createdBy: CRM.userId, history: [{ at: at('2026-11-24', '10:40'), by: 'Neha Sharma', action: 'Received at dak desk' }] },
   ]
-  await InwardDak.insertMany(inward)
+  await fresh(InwardDak, inward)
   const outward = [
     { dakId: 'DAK-OUT-2026-0001', dispatchDate: '2026-11-19', recipientName: 'Disputes Cell', addressId: 'ADR-002', addressSnapshot: addressSnapshot(addresses[1]!), document: { name: 'Chargeback representment pack', type: 'NPCI / Network notice', reference: 'CBD-2026-0001' }, courierCompany: 'BlueDart', awb: 'BD-99120001', chargesPaise: 18_000, paidBy: { kind: 'Company', name: 'Dexter India' }, department: 'Operations', costCentre: 'Reconciliation', deliveryStatus: 'Delivered', deliveredAt: at('2026-11-21'), expense: { status: 'Pending HRMS', amountPaise: 18_000, at: at('2026-11-19') }, dispatchedBy: OPS.userId, dispatchedByName: OPS.name, approval: 'Approved', approvedBy: ADMIN.userId, approvedByName: ADMIN.name, approvedAt: at('2026-11-19', '16:00'), history: [{ at: at('2026-11-19'), by: OPS.name, action: 'Dispatched' }] },
     { dakId: 'DAK-OUT-2026-0002', dispatchDate: '2026-11-24', recipientName: 'Nodal Officer', addressId: 'ADR-001', addressSnapshot: addressSnapshot(addresses[0]!), document: { name: 'Account mapping letter', type: 'Bank letter', reference: s0.siteId }, courierCompany: 'DTDC', awb: 'D1002233', chargesPaise: 9_500, paidBy: { kind: 'Employee', name: 'Kiran Rao' }, department: 'Finance', costCentre: s0.siteId, mapping: { siteId: s0.siteId, atmId: s0.atmId, frId: s0.frId }, deliveryStatus: 'In Transit', expense: { status: 'Pending HRMS', amountPaise: 9_500, at: at('2026-11-24') }, dispatchedBy: OPS.userId, dispatchedByName: OPS.name, approval: 'Pending', history: [{ at: at('2026-11-24'), by: OPS.name, action: 'Dispatched' }] },
   ]
-  await OutwardDak.insertMany(outward)
+  await fresh(OutwardDak, outward)
 
   // ── Field / failed transaction disputes ──
   const ftdPlan: [string, string][] = [['Pending Verification', '2026-11-24'], ['Processed', '2026-11-22'], ['Sent to Bank', '2026-11-18'], ['Closed', '2026-11-05'], ['Returned for Correction', '2026-11-25']]
@@ -201,7 +205,7 @@ async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, numbe
       version: 1, versions: [], history: [H('Raised', created)],
     }
   })
-  await FailedTxnDispute.insertMany(ftd)
+  await fresh(FailedTxnDispute, ftd)
 
   // ── Chargebacks (FF + SF) ──
   const cbPlan: { status: string; received: Date }[] = [
@@ -227,7 +231,7 @@ async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, numbe
       history: [H('Draft created from NPCI file', p.received)],
     }
   })
-  await Chargeback.insertMany(cbs)
+  await fresh(Chargeback, cbs)
 
   // ── Complaints ──
   const cmpPlan: [string, string, Priority, string, number, string?][] = [
@@ -261,9 +265,9 @@ async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, numbe
       slaBreached: false, escalationLevel: 1, escalations: [], reopens: [], history: [H('Complaint logged', receivedAt)],
     }
   })
-  await Complaint.insertMany(complaints)
+  await fresh(Complaint, complaints)
   const m0 = persona[0] ?? sites[0]!
-  await MaintenanceTask.insertMany([{ maintenanceId: 'MNT-00001', atmId: m0.atmId, siteId: m0.siteId, frId: m0.frId, title: 'Replace UPS battery bank (recurring battery failures)', owner: 'EMP-014', ownerName: 'Ajay Chauhan', due: '2026-11-30', source: 'Complaint intelligence', complaintId: 'CMP-000001', status: 'Open', createdBy: OPS.userId, history: [H('Created', at('2026-11-24'))] }])
+  await fresh(MaintenanceTask, [{ maintenanceId: 'MNT-00001', atmId: m0.atmId, siteId: m0.siteId, frId: m0.frId, title: 'Replace UPS battery bank (recurring battery failures)', owner: 'EMP-014', ownerName: 'Ajay Chauhan', due: '2026-11-30', source: 'Complaint intelligence', complaintId: 'CMP-000001', status: 'Open', createdBy: OPS.userId, history: [H('Created', at('2026-11-24'))] }])
 
   // ── RP rolls + HAMP ──
   const couriers = ['DTDC', 'BlueDart', 'Trackon', 'Professional Couriers', 'Delhivery']
@@ -273,13 +277,13 @@ async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, numbe
     frAddressWithPin: `${s.address}, ${s.district}, ${s.state} ${s.pin}`, frNumber: '', state: s.state.toUpperCase(), pinCode: s.pin, despatchChallanNo: `DC/RP/2026/${410 + i}`, courierName: couriers[i % couriers.length]!,
     docketNo: `RP${7700100 + i * 13}`, rolls: 10 + (i % 3) * 5, dispatchDate: isoAdd(BASE, -(i + 2)), deliveryStatus: rpStatus[i]!, deliveryStatusDate: rpStatus[i] === 'Delivered' ? isoAdd(BASE, -i) : '', remarks: '', createdBy: OPS.userId, history: [H('Dispatch recorded', at(isoAdd(BASE, -(i + 2))))],
   }))
-  await RpRoll.insertMany(rp)
+  await fresh(RpRoll, rp)
   const hampStatus = ['Hamp Updated', 'HAMP Not Open', 'FR Wrong Feeding', 'Counter Not Received', 'Discussion Pending at FR End', '']
   const hamp = sites.slice(0, 8).map((s, i) => ({
     hampId: `HMP-${String(i + 1).padStart(5, '0')}`, type: s.machineType === 'CRM' ? 'CRM' : 'ATM', spoc: ['Kiran Rao', 'Sunil Yadav'][i % 2]!, atmId: s.atmId, siteId: s.siteId, frId: s.frId, franchiseeName: frName(s.frId),
     cbrDate: i % 3 ? '24.11.2026' : '', counterDate: i % 2 ? '24.11.2026' : '', status: hampStatus[i % hampStatus.length]!, remarks: '', date: isoAdd(BASE, -(i % 3)), history: [H('Created', at(isoAdd(BASE, -(i % 3))))],
   }))
-  await HampRow.insertMany(hamp)
+  await fresh(HampRow, hamp)
 
   // id sequences continue after the seeded ids
   await Promise.all([
