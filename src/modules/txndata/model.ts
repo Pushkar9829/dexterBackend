@@ -19,6 +19,12 @@ export type TxnRecordDoc = {
   depositCount: number
   nonFinancialCount: number
   amountPaise: number
+  /** client 13.12.2026: the rest of Sumit's 11 TXN particulars (paise, optional) */
+  depositAmountPaise?: number
+  issuedIndentPaise?: number
+  revisedIndentPaise?: number
+  withdrawalAmountPaise?: number
+  loadedAmountPaise?: number
   sourceRef: string
   importBatch?: string
   entryMode: 'Manual' | 'Import'
@@ -52,6 +58,11 @@ const TxnSchema = new Schema<TxnRecordDoc>(
     depositCount: { type: Number, default: 0, min: 0 },
     nonFinancialCount: { type: Number, default: 0, min: 0 },
     amountPaise: { type: Number, required: true, min: 0, validate: Number.isInteger },
+    depositAmountPaise: { type: Number, min: 0 },
+    issuedIndentPaise: { type: Number, min: 0 },
+    revisedIndentPaise: { type: Number, min: 0 },
+    withdrawalAmountPaise: { type: Number, min: 0 },
+    loadedAmountPaise: { type: Number, min: 0 },
     sourceRef: String,
     importBatch: { type: String, index: true },
     entryMode: { type: String, enum: ['Manual', 'Import'] },

@@ -88,6 +88,7 @@ txnRouter.post('/import', WRITE, tableUpload.single('file'), validate({ query: z
 const txnBody = z.object({
   atmOrSite: z.string().trim().min(1), txnDate: zIsoDate, txnCount: z.number().int().min(0), withdrawalCount: z.number().int().min(0).optional(), depositCount: z.number().int().min(0).optional(),
   nonFinancialCount: z.number().int().min(0).optional(), amountPaise: z.number().int().min(0), sourceRef: z.string().max(200).optional(),
+  depositAmountPaise: z.number().int().min(0).optional(), issuedIndentPaise: z.number().int().min(0).optional(), revisedIndentPaise: z.number().int().min(0).optional(), withdrawalAmountPaise: z.number().int().min(0).optional(), loadedAmountPaise: z.number().int().min(0).optional(),
 })
 txnRouter.post('/', WRITE, validate({ body: txnBody }), async (req, res) => {
   res.status(201).json(await createTxn(req.valid.body))
@@ -106,6 +107,7 @@ txnRouter.get('/:txnId', VIEW, async (req, res) => {
 const editBody = z.object({
   reason: z.string().trim().min(3).max(500), txnDate: zIsoDate.optional(), txnCount: z.number().int().min(0).optional(), withdrawalCount: z.number().int().min(0).optional(), depositCount: z.number().int().min(0).optional(),
   nonFinancialCount: z.number().int().min(0).optional(), amountPaise: z.number().int().min(0).optional(), sourceRef: z.string().max(200).optional(),
+  depositAmountPaise: z.number().int().min(0).optional(), issuedIndentPaise: z.number().int().min(0).optional(), revisedIndentPaise: z.number().int().min(0).optional(), withdrawalAmountPaise: z.number().int().min(0).optional(), loadedAmountPaise: z.number().int().min(0).optional(),
 })
 txnRouter.patch('/:txnId', WRITE, validate({ body: editBody }), async (req, res) => {
   const { reason, ...patch } = req.valid.body

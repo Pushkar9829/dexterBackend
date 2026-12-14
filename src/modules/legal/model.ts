@@ -203,7 +203,7 @@ export const LegalCheque = mongoose.model<ChequeDoc>('LegalCheque', ChequeSchema
 export const PVC_STATUSES = ['Active', 'Pending', 'Not Generated', 'Signature Pending', 'Expired'] as const
 export const PVC_LOCKED_STATUSES: readonly string[] = ['Active', 'Expired']
 export type PvcSnapshot = { pvcDate: string; expiryDate: string; status: string; fileId?: string; fileName?: string; fileSizeKb?: number; remark: string; at: Date; by: string; reason: string }
-export type PvcDoc = { pvcId: string; siteId: string; siteLoi: string; atmId: string; frId: string; franchiseName: string; mobileNumber: string; model: string; email: string; pvcDate: string; expiryDate: string; status: (typeof PVC_STATUSES)[number]; fileId?: string; fileName?: string; fileSizeKb?: number; remark: string; personId?: string; versions?: PvcSnapshot[]; modificationReason?: string; deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string; createdBy: string; updatedBy?: string; createdAt: Date; updatedAt: Date }
+export type PvcDoc = { pvcId: string; siteId: string; siteLoi: string; atmId: string; frId: string; franchiseName: string; mobileNumber: string; model: string; /** client 13.12.2026: FR / MF / SMF / Employee / Vendor */ type?: string; email: string; pvcDate: string; expiryDate: string; status: (typeof PVC_STATUSES)[number]; fileId?: string; fileName?: string; fileSizeKb?: number; remark: string; personId?: string; versions?: PvcSnapshot[]; modificationReason?: string; deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string; createdBy: string; updatedBy?: string; createdAt: Date; updatedAt: Date }
 const PvcSchema = new Schema<PvcDoc>(
   {
     pvcId: { type: String, required: true, unique: true },
@@ -214,6 +214,7 @@ const PvcSchema = new Schema<PvcDoc>(
     franchiseName: String,
     mobileNumber: String,
     model: String,
+    type: String,
     email: String,
     pvcDate: String,
     expiryDate: { type: String, index: true },

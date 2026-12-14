@@ -61,20 +61,20 @@ export async function seedPvcCompliance(): Promise<Record<string, number>> {
   }
 
   // ── employees / field staff ──
-  const manoj = person({ personType: 'Field Executive', name: 'Manoj Kumar', employeeId: 'EMP-013', userId: 'USR-010', email: 'manoj.kumar@dexterindia.in', mobile: '9877788899', managerEmployeeId: 'EMP-003' })
+  const manoj = person({ personType: 'Employee', name: 'Manoj Kumar', employeeId: 'EMP-013', userId: 'USR-010', email: 'manoj.kumar@dexterindia.in', mobile: '9877788899', managerEmployeeId: 'EMP-003' })
   const m1 = cert(manoj, -530, -165, 'Superseded')
   const m2 = cert(manoj, -170, 195, 'Approved', { replaces: m1 })
   certs.find((c) => c.certId === m1)!.supersededBy = m2
-  const ajay = person({ personType: 'Service Personnel', name: 'Ajay Chauhan', employeeId: 'EMP-014', userId: 'USR-011', email: 'ajay.chauhan@dexterindia.in', mobile: '9888899900', managerEmployeeId: 'EMP-013' })
+  const ajay = person({ personType: 'Vendor', name: 'Ajay Chauhan', employeeId: 'EMP-014', userId: 'USR-011', email: 'ajay.chauhan@dexterindia.in', mobile: '9888899900', managerEmployeeId: 'EMP-013' })
   const a1 = cert(ajay, -353, 12, 'Approved')
-  const kiran = person({ personType: 'Team Member', name: 'Kiran Rao', employeeId: 'EMP-005', email: 'kiran.rao@dexterindia.in', managerEmployeeId: 'EMP-004' })
+  const kiran = person({ personType: 'Employee', name: 'Kiran Rao', employeeId: 'EMP-005', email: 'kiran.rao@dexterindia.in', managerEmployeeId: 'EMP-004' })
   cert(kiran, -6, 359, 'Submitted')
-  const sunil = person({ personType: 'Team Member', name: 'Sunil Yadav', employeeId: 'EMP-006', email: 'sunil.yadav@dexterindia.in', managerEmployeeId: 'EMP-004' })
+  const sunil = person({ personType: 'Employee', name: 'Sunil Yadav', employeeId: 'EMP-006', email: 'sunil.yadav@dexterindia.in', managerEmployeeId: 'EMP-004' })
   cert(sunil, -9, 356, 'Verified')
   const neha = person({ personType: 'Employee', name: 'Neha Sharma', employeeId: 'EMP-012', email: 'neha.sharma@dexterindia.in', managerEmployeeId: 'EMP-002' })
   const n1 = cert(neha, -370, -5, 'Expired')
-  person({ personType: 'Consultant', name: 'Anil Kapoor', email: 'anil.kapoor@consult.example', mobile: '9811000456', mandatory: false })
-  const vijay = person({ personType: 'Field Executive', name: 'Vijay Singh', mobile: '9811000789', managerEmployeeId: 'EMP-013', exited: { on: -30, reason: 'Resigned' } })
+  person({ personType: 'Vendor', name: 'Anil Kapoor', email: 'anil.kapoor@consult.example', mobile: '9811000456', mandatory: false })
+  const vijay = person({ personType: 'Employee', name: 'Vijay Singh', mobile: '9811000789', managerEmployeeId: 'EMP-013', exited: { on: -30, reason: 'Resigned' } })
   cert(vijay, -400, -35, 'Expired')
 
   // ── franchise network ──
@@ -86,10 +86,10 @@ export async function seedPvcCompliance(): Promise<Record<string, number>> {
   let sonu: string | undefined
   if (home) {
     const fr = await User.findOne({ franchiseId: home.frId, role: 'Franchisee' }, { userId: 1, name: 1, email: 1 }).lean()
-    ranjeet = person({ personType: 'Franchisee', name: fr?.name ?? home.owner, userId: fr?.userId, email: fr?.email, frId: home.frId, franchiseName: home.name, masterFrId: mf(home), mobile: home.contactMobile })
+    ranjeet = person({ personType: 'FR', name: fr?.name ?? home.owner, userId: fr?.userId, email: fr?.email, frId: home.frId, franchiseName: home.name, masterFrId: mf(home), mobile: home.contactMobile })
     cert(ranjeet, -340, 25, 'Approved')
-    sonu = person({ personType: 'Franchise Staff', name: 'Sonu Verma', frId: home.frId, franchiseName: home.name, masterFrId: mf(home), mobile: '9721004455' })
-    const rakesh = person({ personType: 'Franchise Staff', name: 'Rakesh Yadav', frId: home.frId, franchiseName: home.name, masterFrId: mf(home), mobile: '9721004466' })
+    sonu = person({ personType: 'Employee', name: 'Sonu Verma', frId: home.frId, franchiseName: home.name, masterFrId: mf(home), mobile: '9721004455' })
+    const rakesh = person({ personType: 'Employee', name: 'Rakesh Yadav', frId: home.frId, franchiseName: home.name, masterFrId: mf(home), mobile: '9721004466' })
     cert(rakesh, -20, 345, 'Rejected', { rejectionReason: 'Certificate is not readable; the police station seal is cut off.' })
     await LegalPvc.updateMany({ frId: home.frId, deleted: false }, { personId: ranjeet })
   }
@@ -97,16 +97,16 @@ export async function seedPvcCompliance(): Promise<Record<string, number>> {
     [-200, 165, 'Approved'], [-310, 50, 'Approved'], [-360, 5, 'Approved'], [-377, -12, 'Expired'], [-100, 265, 'Modification required'], [0, 0, null],
   ]
   others.forEach((f, i) => {
-    const pid = person({ personType: 'Franchisee', name: f.owner || `${f.name} (owner)`, frId: f.frId, franchiseName: f.name, masterFrId: mf(f), mobile: f.contactMobile, email: f.contactEmail })
+    const pid = person({ personType: 'FR', name: f.owner || `${f.name} (owner)`, frId: f.frId, franchiseName: f.name, masterFrId: mf(f), mobile: f.contactMobile, email: f.contactEmail })
     const [iss, exp, stage] = plans[i % plans.length]!
     if (stage) cert(pid, iss, exp, stage, stage === 'Modification required' ? { modificationCode: 'INCORRECT_DETAILS', modificationReason: 'Name on the certificate does not match the KYC record.', modificationRequested: st(MEERA, -4) } : {})
     if (i < 2) {
-      const staff = person({ personType: 'Franchise Staff', name: ['Pooja Mishra', 'Imran Khan'][i]!, frId: f.frId, franchiseName: f.name, masterFrId: mf(f), mobile: `97210050${10 + i}` })
+      const staff = person({ personType: 'Employee', name: ['Pooja Mishra', 'Imran Khan'][i]!, frId: f.frId, franchiseName: f.name, masterFrId: mf(f), mobile: `97210050${10 + i}` })
       cert(staff, -150 - i * 40, 215 - i * 40, 'Approved')
     }
   })
   masters.forEach((m, i) => {
-    const pid = person({ personType: 'Master Franchisee', name: m.owner || `${m.name} (owner)`, frId: m.frId, franchiseName: m.name, mobile: m.contactMobile, email: m.contactEmail })
+    const pid = person({ personType: 'MF', name: m.owner || `${m.name} (owner)`, frId: m.frId, franchiseName: m.name, mobile: m.contactMobile, email: m.contactEmail })
     cert(pid, -300 + i * 20, 65 - i * 50, 'Approved')
   })
 

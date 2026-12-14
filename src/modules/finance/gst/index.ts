@@ -2,7 +2,7 @@
 // through the GSP provider on approval.
 import { z } from 'zod'
 import { sess } from '../../../db/transaction.js'
-import { AppError, badRequest } from '../../../lib/errors.js'
+import { AppError, badRequest, conflict } from '../../../lib/errors.js'
 import { GSTIN_RE, gsp } from '../../../providers/gsp.js'
 import { pctOf, requireFranchise, zDate, zPaise } from '../../payout/common.js'
 import { nextSeq } from '../../../db/counter.js'
@@ -11,6 +11,7 @@ import { queueDispatch } from './dispatch.js'
 import { statusFor } from './payments.js'
 import { getCompanySettings } from '../../settings/service.js'
 import { DEXTER_GSTIN, requireFiles, zAcc, zFy, zIfsc, zMobile, zPan, zText, zUtr } from '../shared.js'
+import { franchiseHasGstDocument } from './status.js'
 
 // ── franchise GST mapping ────────────────────────────────────────────────
 export const REGISTRATION_TYPES = ['Regular Taxpayer', 'Composition Scheme', 'SEZ Unit / Developer', 'Consumer / Unregistered'] as const
@@ -90,6 +91,8 @@ export const gstMappings = financeModule({
     async prepare(d) {
       const fr = await requireFranchise(d.franchiseId)
       if (d.gstStatus === 'Not Applicable') {
+        // client 13.12.2026: a franchise with a GST certificate on record cannot be Not Applicable
+        if (await franchiseHasGstDocument(fr.frId)) throw conflict('A GST certificate is uploaded for this franchise, so GST cannot be Not Applicable', 'GST_DOCUMENT_ON_RECORD')
         // no GST registration: kept as unregistered so the monthly run raises no tax on it
         return { ...d, registrationType: 'Consumer / Unregistered' as const, gstin: undefined, franchiseeName: fr.name }
       }

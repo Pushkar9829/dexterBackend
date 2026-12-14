@@ -20,6 +20,7 @@ import { startInstallation } from '../projects/service.js'
 import { recomputeForFranchise, recomputeSteps } from '../sites/flow.js'
 import { loiVerified } from '../sites/lifecycle.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
+import { assertGstUploadAllowed } from '../finance/gst/status.js'
 import { KYC_DOCS, KYC_REQUIRED_DOCS, KycCase, type KycDocType, OnboardingApplication, OnboardingEmployee, type AppStatus, type ApplicationDoc, type KycCaseDoc, type OnbEmployeeDoc } from './model.js'
 
 // ══════════════════════════════ Applications ══════════════════════════════
@@ -712,6 +713,7 @@ export async function addKycDocVersion(caseId: string, type: KycDocType, file: {
   return withTransaction(async () => {
     const k = await loadCase(caseId)
     if (k.status === 'Approved') throw conflict('KYC is approved and locked', 'LOCKED')
+    if (type === 'GST') await assertGstUploadAllowed(k.franchiseId)
     const d = k.docs.find((x) => x.type === type)
     if (!d) throw notFound('KYC document')
     const v = (d.versions[0]?.v ?? 0) + 1
@@ -1040,6 +1042,7 @@ export async function applicationDocuments(appId: string) {
 export async function uploadApplicationGst(appId: string, input: { fileId?: string; name: string; gstin?: string }) {
   return withTransaction(async () => {
     const app = await loadApp(appId)
+    await assertGstUploadAllowed(app.network?.frId)
     if (input.gstin && !GSTIN_RX.test(input.gstin.toUpperCase())) throw badRequest('Enter a valid 15-character GSTIN', undefined, 'GSTIN_INVALID')
     const a = currentActor()
     const before = app.toObject().gst

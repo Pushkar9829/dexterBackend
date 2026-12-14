@@ -200,7 +200,7 @@ myPvcRouter.get('/', async (req, res) => {
 myPvcRouter.post('/upload', validate({ body: certBody.omit({ sitePvcId: true }).extend({ personId: z.string().max(40).optional(), source: z.enum(['Self-service', 'Mobile app']).optional() }) }), async (req, res) => {
   res.status(201).json(await pvc.myUpload(me(req), req.valid.body))
 })
-myPvcRouter.post('/staff', validate({ body: z.object({ name: z.string().trim().min(2).max(200), mobile: z.string().trim().regex(/^[6-9]\d{9}$/, 'Mobile: 10 digits starting 6-9').optional(), personType: z.enum(['Franchise Staff', 'Team Member']).optional() }) }), async (req, res) => {
+myPvcRouter.post('/staff', validate({ body: z.object({ name: z.string().trim().min(2).max(200), mobile: z.string().trim().regex(/^[6-9]\d{9}$/, 'Mobile: 10 digits starting 6-9').optional(), personType: z.enum(['Employee', 'Vendor']).optional() }) }), async (req, res) => {
   res.status(201).json(await pvc.myAddStaff(me(req), req.valid.body))
 })
 myPvcRouter.post('/notifications/:id/acknowledge', validate({ body: z.object({ note: z.string().max(300).optional() }) }), async (req, res) => {

@@ -86,7 +86,7 @@ async function linkCourierExpenses() {
 
 async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, number>> {
   if (!opts.reset && (await TxnRecord.estimatedDocumentCount()) > 0) return {}
-  const all = await Site.find({}, { siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1, operational: 1, monthlyTxns: 1, account: 1, state: 1, district: 1, address: 1, pin: 1 }).sort({ siteId: 1 }).lean()
+  const all = await Site.find({ atmId: { $nin: [null, ""] } }, { siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1, operational: 1, monthlyTxns: 1, account: 1, state: 1, district: 1, address: 1, pin: 1 }).sort({ siteId: 1 }).lean()
   if (!all.length) return {}
   const frNames = new Map((await Franchise.find({ frId: { $in: [...new Set(all.map((s) => s.frId))] } }, { frId: 1, name: 1 }).lean()).map((f) => [f.frId, f.name]))
   const frName = (id: string) => frNames.get(id) ?? id
@@ -168,7 +168,9 @@ async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, numbe
     { addressId: 'ADR-002', name: 'Disputes Cell', organization: 'NPCI', line1: 'Bandra Kurla Complex', city: 'Mumbai', state: 'Maharashtra', pin: '400051', phone: '022-40000000', tags: ['NPCI'] },
     { addressId: 'ADR-003', name: 'Legal Head', organization: 'Dexter India – Head Office', line1: 'A-12, Sector 63', city: 'Noida', state: 'Uttar Pradesh', pin: '201309', phone: '0120-4111111', tags: ['Internal'] },
   ].map((a) => ({ ...a, active: true, history: [{ at: at('2026-10-01'), by: 'System', snapshot: addressSnapshot(a), reason: 'Seed' }] }))
-  await DakAddress.insertMany(addresses)
+  // the default addresses may already exist (ensureDefaults / an earlier run): insert only the missing ones
+  const haveAdr = new Set((await DakAddress.find({ addressId: { $in: addresses.map((a) => a.addressId) } }, { addressId: 1 }).lean()).map((a) => a.addressId))
+  await DakAddress.insertMany(addresses.filter((a) => !haveAdr.has(a.addressId)))
   const s0 = sites[0]!
   const inward = [
     { dakId: 'DAK-IN-2026-0001', receivedAt: at('2026-11-18', '11:20'), mode: 'Courier', courierCompany: 'BlueDart', docketNo: 'BD-88120344', sender: { name: 'Nodal Officer', organization: 'Axis Bank', address: 'Sector 18, Noida', phone: '0120-4000000' }, envelope: { number: 'ENV-2211', type: 'Sealed envelope', identification: 'Bank seal' }, documentType: 'Bank letter', description: 'Settlement account confirmation', scans: [], receivedBy: 'Neha Sharma', department: 'Finance', owner: 'Sanjay Gupta', rack: 'Rack A / Shelf 1', register: 'INW/2026/1184', mapping: { legalRef: '', siteId: s0.siteId, atmId: s0.atmId, frId: s0.frId }, tags: ['Bank'], status: 'Stored', custodian: 'Sanjay Gupta', createdBy: CRM.userId, history: [{ at: at('2026-11-18', '11:20'), by: 'Neha Sharma', action: 'Received at dak desk' }, { at: at('2026-11-18', '12:00'), by: 'Neha Sharma', action: 'Stored', location: 'Rack A / Shelf 1' }] },

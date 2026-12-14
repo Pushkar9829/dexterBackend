@@ -32,6 +32,9 @@ export type TdsDocDoc = {
   remarks?: string
   /** Sumit 8d8afe2 TDS letters register columns: Hitachi Code, CL Date, Action Taken. */
   hitachiCode?: string
+  /** client 13.12.2026: the ATM the letter was uploaded for (Sumit's TDS list is per ATM) */
+  atmId?: string
+  siteId?: string
   clDate?: string
   actionTaken?: (typeof TDS_ACTIONS)[number]
   withdrawnReason?: string
@@ -65,6 +68,8 @@ const TdsSchema = new Schema<TdsDocDoc>(
     supersededBy: String,
     remarks: String,
     hitachiCode: { type: String, index: true },
+    atmId: { type: String, index: true },
+    siteId: String,
     clDate: String,
     actionTaken: { type: String, enum: TDS_ACTIONS },
     withdrawnReason: String,

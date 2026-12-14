@@ -20,7 +20,7 @@ import { Notification, Task } from '../workflow/model.js'
 import { emitWorkflow } from '../workflow/service.js'
 import { LegalEvent, LegalPvc } from './model.js'
 import {
-  DEFAULT_PVC_POLICY, IN_FLIGHT, PvcCertificate, PvcNotification, PvcOverride, PvcPerson, PvcPolicy,
+  DEFAULT_PVC_POLICY, IN_FLIGHT, OWNER_TYPES, PvcCertificate, PvcNotification, PvcOverride, PvcPerson, PvcPolicy,
   type BlockLevel, type PersonType, type PvcCertDoc, type PvcNotificationDoc, type PvcNotificationType, type PvcOperation, type PvcOverrideDoc, type PvcPersonDoc, type PvcPolicyDoc, type Stamp,
 } from './pvcModel.js'
 import { logEvent } from './service.js'
@@ -193,9 +193,9 @@ export async function checkPvcCompliance(personRef: string): Promise<PvcComplian
   return evaluateDoc(person)
 }
 
-/** Franchise activation check: every PVC-mandatory Franchisee / Master Franchisee person of the franchise. */
+/** Franchise activation check: every PVC-mandatory owner (FR / MF / SMF) of the franchise. */
 export async function checkFranchisePvcCompliance(frId: string) {
-  const persons = await PvcPerson.find({ frId, personType: { $in: ['Franchisee', 'Master Franchisee'] } }).lean()
+  const persons = await PvcPerson.find({ frId, personType: { $in: [...OWNER_TYPES] } }).lean()
   const policy = await getPvcPolicy()
   const results = await Promise.all(persons.map((p) => evaluateDoc(p, policy)))
   const order: BlockLevel[] = ['None', 'Warning', 'Restricted', 'Hard block']
@@ -276,7 +276,7 @@ export async function createPerson(input: PersonInput) {
       if (!f) throw badRequest(`Franchise ${input.frId} not found`, undefined, 'FRANCHISE_NOT_FOUND')
       x.franchiseName = f.name
       if (!x.masterFrId && f.parent && (f.parent.kind === 'MF' || f.parent.kind === 'SMF')) x.masterFrId = f.parent.id
-      if (input.personType === 'Franchisee' && !x.userId) {
+      if (input.personType === 'FR' && !x.userId) {
         const u = (await User.findOne({ franchiseId: input.frId, role: 'Franchisee' }, { userId: 1 }, sess()).lean())?.userId
         if (u && !(await PvcPerson.exists({ userId: u }).session(sess().session ?? null))) x.userId = u
       }
@@ -825,7 +825,7 @@ export async function personDetail(personId: string) {
     PvcNotification.find({ personId }).sort('-scheduledAt').limit(100).lean(),
     LegalEvent.find({ ref: personId }).sort('-at').limit(300).lean(),
   ])
-  const sitePvc = await LegalPvc.find({ deleted: false, $or: [{ personId }, ...(p.frId && ['Franchisee', 'Master Franchisee'].includes(p.personType) ? [{ frId: p.frId }] : [])] }).sort('-createdAt').limit(50).lean()
+  const sitePvc = await LegalPvc.find({ deleted: false, $or: [{ personId }, ...(p.frId && OWNER_TYPES.includes(p.personType) ? [{ frId: p.frId }] : [])] }).sort('-createdAt').limit(50).lean()
   return {
     ...p,
     compliance: evaluate(p, certs, overrides, policy, today),
@@ -917,10 +917,10 @@ export async function myPerson(me: Me) {
     (me.role === 'Franchisee' && me.franchiseId ? await PvcPerson.findOne({ frId: me.franchiseId, personType: 'Franchisee' }).lean() : null)
   )
 }
-const typeForRole = (role: string): PersonType => (role === 'Franchisee' ? 'Franchisee' : role === 'Field Officer / Team Leader' ? 'Field Executive' : role === 'Engineer' ? 'Service Personnel' : 'Employee')
+const typeForRole = (role: string): PersonType => (role === 'Franchisee' ? 'FR' : 'Employee')
 /** Persons the caller may act for: self, plus (franchisee) the franchise's own staff. */
 async function myScope(me: Me, self: PvcPersonDoc | null) {
-  const team = me.role === 'Franchisee' && me.franchiseId ? await PvcPerson.find({ frId: me.franchiseId, personId: { $ne: self?.personId ?? '' }, personType: { $in: ['Franchise Staff', 'Team Member', 'Other'] } }).lean() : []
+  const team = me.role === 'Franchisee' && me.franchiseId ? await PvcPerson.find({ frId: me.franchiseId, personId: { $ne: self?.personId ?? '' }, personType: { $in: ['Employee', 'Vendor'] } }).lean() : []
   return { self, team }
 }
 export async function myPvc(me: Me) {
@@ -969,9 +969,9 @@ export async function myUpload(me: Me, input: CertInput & { personId?: string; s
   return submitCertificate(target.personId, cert, { submit: true, source: source ?? 'Self-service' })
 }
 /** Franchisee adds a staff member of the own franchise (then uploads the staff member's PVC). */
-export async function myAddStaff(me: Me, x: { name: string; mobile?: string; personType?: 'Franchise Staff' | 'Team Member' }) {
+export async function myAddStaff(me: Me, x: { name: string; mobile?: string; personType?: 'Employee' | 'Vendor' }) {
   if (me.role !== 'Franchisee' || !me.franchiseId) throw forbidden('Only franchise users add franchise staff', 'FRANCHISEE_ONLY')
-  return createPerson({ personType: x.personType ?? 'Franchise Staff', name: x.name, mobile: x.mobile, frId: me.franchiseId })
+  return createPerson({ personType: x.personType ?? 'Employee', name: x.name, mobile: x.mobile, frId: me.franchiseId })
 }
 export async function myAcknowledge(me: Me, notificationId: string, note?: string) {
   const self = await myPerson(me)

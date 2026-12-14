@@ -164,6 +164,35 @@ opsIntelRouter.post('/rp-rolls', RP_WRITE, validate({ body: rpBody }), async (re
   })
   res.status(201).json(out)
 })
+// client 13.12.2026 ("rp rolls include bulk upload"): one row per dispatch from the uploaded sheet. Each row is saved on its
+// own, so a bad row (unknown ATM, missing challan / docket, bad date) is reported and the good rows still go in.
+opsIntelRouter.post('/rp-rolls/bulk', RP_WRITE, validate({ body: z.object({ fileName: z.string().max(200).default('upload'), rows: z.array(z.record(z.string(), z.unknown())).min(1).max(1000) }) }), async (req, res) => {
+  const { fileName, rows } = req.valid.body
+  const created: string[] = []
+  const errors: { line: number; message: string }[] = []
+  for (const [i, raw] of rows.entries()) {
+    const line = i + 2
+    const parsed = rpBody.safeParse(raw)
+    if (!parsed.success) {
+      errors.push({ line, message: parsed.error.issues.map((x) => `${x.path.join('.') || 'row'}: ${x.message}`).join('; ') })
+      continue
+    }
+    const { atmOrSite, ...b } = parsed.data
+    try {
+      const rpId = await withTransaction(async () => {
+        const s = await resolveSite(atmOrSite)
+        const id = await nextId('RPR', 5)
+        const [r] = await RpRoll.create([{ ...b, rpId: id, atmId: s.atmId, siteId: s.siteId, frId: s.frId, franchiseeName: await franchiseName(s.frId), state: s.state, pinCode: s.pin, frAddressWithPin: b.frAddressWithPin || `${s.address}, ${s.district}, ${s.state} ${s.pin}`, createdBy: currentActor().userId, history: [hist(`Dispatch recorded (bulk upload ${fileName}, line ${line})`)] }], sess())
+        await audit({ entity: 'RpRoll', ref: id, action: 'RP rolls dispatch recorded (bulk upload)', after: r!.toObject() })
+        return id
+      })
+      created.push(rpId)
+    } catch (e) {
+      errors.push({ line, message: (e as Error).message })
+    }
+  }
+  res.status(created.length ? 201 : 200).json({ fileName, total: rows.length, created, errors })
+})
 opsIntelRouter.patch('/rp-rolls/:id', RP_WRITE, validate({ body: z.object({ deliveryStatus: z.enum(RP_DELIVERY_STATUSES).optional(), deliveryStatusDate: zIsoDate.optional(), remarks: z.string().optional(), docketNo: z.string().optional(), courierName: z.string().optional() }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await RpRoll.findOne({ rpId: String(req.params.id), deleted: { $ne: true } }, null, sess())

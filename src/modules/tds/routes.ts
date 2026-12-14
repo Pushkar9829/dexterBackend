@@ -10,6 +10,7 @@ import { providers } from '../../providers/index.js'
 import { audit } from '../audit/service.js'
 import { StoredFile } from '../files/model.js'
 import { Franchise } from '../franchises/model.js'
+import { Site } from '../sites/model.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { ocrForFile } from '../opsintel/ocr.js'
 import { inspectStoredFile } from '../opsintel/fileChecks.js'
@@ -31,6 +32,15 @@ const QUARTER_OF: Record<string, string> = { Q1: 'Q1 (Apr–Jun)', Q2: 'Q2 (Jul�
 
 /** Franchise users only see Active documents of their own franchise. */
 const scope = (req: Request) => (isFranchisee(req) ? { ...frScope(req), status: 'Active' } : {})
+
+/** client 13.12.2026: the ATM (when given) must belong to the letter's franchise. */
+async function siteOf(atmId: string | undefined, frId: string) {
+  if (!atmId) return {}
+  const s = await Site.findOne({ atmId }, { atmId: 1, siteId: 1, frId: 1 }, sess()).lean()
+  if (!s) throw badRequest(`ATM ${atmId} is not in the Site Master`, { field: 'atmId' }, 'ATM_NOT_FOUND')
+  if (s.frId !== frId) throw badRequest(`ATM ${atmId} belongs to ${s.frId}, not ${frId}`, { field: 'atmId' }, 'ATM_FRANCHISE_MISMATCH')
+  return { atmId: s.atmId, siteId: s.siteId }
+}
 
 const listQuery = paginationQuery.extend({ frId: z.string().optional(), fy: z.string().optional(), period: z.string().optional(), docType: z.string().optional(), status: z.enum(TDS_STATUSES).optional(), hitachiCode: z.string().max(40).optional() })
 const filterOf = (req: any) => ({ ...pickFilters(req.valid.query, ['frId', 'fy', 'period', 'docType', 'status', 'hitachiCode']), ...textFilter(req.valid.query.q, ['tdsId', 'franchiseName', 'frId']), ...scope(req) })
@@ -55,7 +65,7 @@ tdsRouter.post('/ocr-preview', UPLOAD, validate({ body: z.object({ fileId: z.str
 const uploadBody = z.object({
   frId: z.string().trim().min(1), fy: zFy, period: z.enum(TDS_PERIODS), docType: z.enum(TDS_DOC_TYPES), tdsAmountPaise: z.number().int().min(0).optional(), fileId: z.string().min(1),
   remarks: z.string().max(500).optional(), replacingId: z.string().optional(),
-  hitachiCode: z.string().trim().max(40).optional(), clDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD').optional(), actionTaken: z.enum(TDS_ACTIONS).optional(),
+  hitachiCode: z.string().trim().max(40).optional(), atmId: z.string().trim().max(40).optional(), clDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD').optional(), actionTaken: z.enum(TDS_ACTIONS).optional(),
 })
 /** Upload (CRM / Finance) → franchise + FY mapping → validation → master. A duplicate needs an explicit replacement (old version superseded). */
 tdsRouter.post('/', UPLOAD, validate({ body: uploadBody }), async (req, res) => {
@@ -94,7 +104,7 @@ tdsRouter.post('/', UPLOAD, validate({ body: uploadBody }), async (req, res) => 
         ],
         ocr: { provider: ocr.provider, fields: ocr.fields, confidence: ocr.confidence, confirmedBy: actor.name, confirmedAt: now, mismatches },
         uploadedBy: actor.userId, uploadedByName: actor.name, uploaderRole: actor.role, uploadedAt: now, status: 'Active', version: prev ? prev.version + 1 : 1, replaces: prev?.tdsId,
-        remarks: b.remarks?.trim() || undefined, hitachiCode: b.hitachiCode?.trim() || undefined, clDate: b.clDate, actionTaken: b.actionTaken,
+        remarks: b.remarks?.trim() || undefined, hitachiCode: b.hitachiCode?.trim() || undefined, ...(await siteOf(b.atmId, b.frId)), clDate: b.clDate, actionTaken: b.actionTaken,
         history: [hist(prev ? `Uploaded as replacement of ${prev.tdsId}` : 'Uploaded')], access: [],
       }],
       sess(),

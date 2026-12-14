@@ -12,6 +12,7 @@ import {
 } from './model.js'
 import * as svc from './service.js'
 import { pvcComplianceRouter } from './pvcRoutes.js'
+import { PERSON_TYPES } from './pvcModel.js'
 
 /** Legal workspace (staff). Rights: right(Legal, …). */
 export const legalRouter = Router()
@@ -157,7 +158,7 @@ legalRouter.delete('/cheques/:id', softDeleter, deleteBody, async (req, res) => 
 })
 
 // ── PVC ──
-const pvcBase = z.object({ ...siteRef, siteLoi: z.string().max(60).optional(), franchiseName: z.string().max(150).optional(), mobileNumber: z.string().max(15).default(''), model: z.string().max(20).default(''), email: z.string().email().or(z.literal('')).default(''), pvcDate: z.string().max(10).default(''), expiryDate: z.string().max(10).default(''), status: z.enum(PVC_STATUSES).default('Pending'), fileId: z.string().max(40).optional(), fileName: z.string().max(200).optional(), fileSizeKb: z.number().int().min(0).optional(), remark: z.string().max(500).default(''), personId: z.string().max(40).optional() })
+const pvcBase = z.object({ ...siteRef, siteLoi: z.string().max(60).optional(), franchiseName: z.string().max(150).optional(), mobileNumber: z.string().max(15).default(''), model: z.string().max(20).default(''), type: z.enum(PERSON_TYPES).optional(), email: z.string().email().or(z.literal('')).default(''), pvcDate: z.string().max(10).default(''), expiryDate: z.string().max(10).default(''), status: z.enum(PVC_STATUSES).default('Pending'), fileId: z.string().max(40).optional(), fileName: z.string().max(200).optional(), fileSizeKb: z.number().int().min(0).optional(), remark: z.string().max(500).default(''), personId: z.string().max(40).optional() })
 /** Person-level PVC compliance (persons, versioned certificates, policy, overrides, reminders, reports). */
 legalRouter.use('/pvc-compliance', pvcComplianceRouter)
 legalRouter.get('/pvc', requireRight('Legal', 'View'), validate({ query: paginationQuery.extend({ siteId: z.string().optional(), status: z.enum(PVC_STATUSES).optional(), expiringBefore: zIsoDate.optional() }) }), async (req, res) => {

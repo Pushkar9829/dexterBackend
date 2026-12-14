@@ -8,7 +8,12 @@ import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { franchiseName, fundingOf, hist, isValidIsoDate, normDate, resolveSite, rupeesToPaise, todayIso } from '../opsintel/shared.js'
 import { TxnImportBatch, TxnRecord, type TxnRecordDoc } from './model.js'
 
-export type TxnInput = { atmOrSite: string; txnDate: string; txnCount: number; withdrawalCount?: number; depositCount?: number; nonFinancialCount?: number; amountPaise: number; sourceRef?: string }
+/** client 13.12.2026: Sumit's extra particulars (paise). */
+export const TXN_EXTRA = ['depositAmountPaise', 'issuedIndentPaise', 'revisedIndentPaise', 'withdrawalAmountPaise', 'loadedAmountPaise'] as const
+export type TxnExtra = Partial<Record<(typeof TXN_EXTRA)[number], number>>
+const extrasOf = (i: TxnExtra) => Object.fromEntries(TXN_EXTRA.filter((k) => i[k] !== undefined).map((k) => [k, i[k]]))
+
+export type TxnInput = TxnExtra & { atmOrSite: string; txnDate: string; txnCount: number; withdrawalCount?: number; depositCount?: number; nonFinancialCount?: number; amountPaise: number; sourceRef?: string }
 
 /** Field-level checks shared by manual entry and import (returns messages; empty = valid). */
 export function checkTxnValues(i: { txnDate: string; txnCount: number; withdrawalCount: number; depositCount: number; nonFinancialCount: number; amountPaise: number }): string[] {
@@ -35,7 +40,7 @@ export async function createTxn(input: TxnInput) {
     const [rec] = await TxnRecord.create(
       [{
         txnId: await nextId('TXN', 6), siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName: await franchiseName(site.frId), funding: fundingOf(site.siteType),
-        ...vals, month: input.txnDate.slice(0, 7), sourceRef: input.sourceRef?.trim() || 'Manual entry', entryMode: 'Manual', verification: 'Pending Verification',
+        ...vals, ...extrasOf(input), month: input.txnDate.slice(0, 7), sourceRef: input.sourceRef?.trim() || 'Manual entry', entryMode: 'Manual', verification: 'Pending Verification',
         createdBy: actor.userId, createdByName: actor.name, version: 1, versions: [], history: [hist('Created (manual entry)')],
       }],
       sess(),
@@ -46,7 +51,7 @@ export async function createTxn(input: TxnInput) {
   })
 }
 
-const EDITABLE = ['txnCount', 'withdrawalCount', 'depositCount', 'nonFinancialCount', 'amountPaise', 'sourceRef', 'txnDate'] as const
+const EDITABLE = ['txnCount', 'withdrawalCount', 'depositCount', 'nonFinancialCount', 'amountPaise', 'sourceRef', 'txnDate', ...TXN_EXTRA] as const
 
 /** Edit with a mandatory reason. Verified records are locked: the edit is a controlled correction (version history) and needs re-verification. */
 export async function editTxn(txnId: string, patch: Partial<Pick<TxnRecordDoc, (typeof EDITABLE)[number]>>, reason: string) {
@@ -138,7 +143,7 @@ export async function returnTxn(txnId: string, reason: string) {
 
 // ── Import ──────────────────────────────────────────────────────────────
 export const IMPORT_HEADERS = ['atm_id', 'txn_date', 'txn_count', 'amount', 'withdrawal_count', 'deposit_count', 'non_financial_count', 'source_ref']
-export type ImportRow = { line: number; atmId: string; siteId?: string; txnDate: string; txnCount: number; withdrawalCount: number; depositCount: number; nonFinancialCount: number; amountPaise: number; sourceRef: string; errors: string[] }
+export type ImportRow = TxnExtra & { line: number; atmId: string; siteId?: string; txnDate: string; txnCount: number; withdrawalCount: number; depositCount: number; nonFinancialCount: number; amountPaise: number; sourceRef: string; errors: string[] }
 
 const int = (v: string | undefined) => (v === undefined || v.trim() === '' ? 0 : /^\d+$/.test(v.trim().replace(/,/g, '')) ? Number(v.trim().replace(/,/g, '')) : Number.NaN)
 
@@ -153,7 +158,7 @@ export async function validateImport(rows: Record<string, string>[]): Promise<Im
     const amt = pick(r, 'amount', 'amount_inr', 'withdrawal_amount')
     return {
       line: i + 2, atmId: pick(r, 'atm_id', 'atm', 'site_id').toUpperCase(), txnDate: normDate(pick(r, 'txn_date', 'date')), txnCount: cnt, withdrawalCount: wd, depositCount: dep, nonFinancialCount: nf,
-      amountPaise: amt ? rupeesToPaise(amt) : 0, sourceRef: pick(r, 'source_ref', 'source'), errors: [] as string[], raw: pick(r, 'atm_id', 'atm', 'site_id'),
+      amountPaise: amt ? rupeesToPaise(amt) : 0, ...Object.fromEntries(([['depositAmountPaise', 'deposit_amount'], ['issuedIndentPaise', 'issued_indent'], ['revisedIndentPaise', 'revised_indent'], ['withdrawalAmountPaise', 'withdrawal_amt'], ['loadedAmountPaise', 'loaded_amount']] as const).filter(([, c]) => pick(r, c)).map(([k, c]) => [k, rupeesToPaise(pick(r, c))])), sourceRef: pick(r, 'source_ref', 'source'), errors: [] as string[], raw: pick(r, 'atm_id', 'atm', 'site_id'),
     }
   })
   const refs = [...new Set(parsed.map((p) => p.raw).filter(Boolean))]
@@ -200,7 +205,7 @@ export async function commitImport(fileName: string, rows: ImportRow[]) {
       const s = sMap.get(r.siteId!)!
       docs.push({
         txnId: await nextId('TXN', 6), siteId: r.siteId!, atmId: r.atmId, frId: s.frId, franchiseName: await franchiseName(s.frId), funding: fundingOf(s.siteType),
-        txnDate: r.txnDate, month: r.txnDate.slice(0, 7), txnCount: r.txnCount, withdrawalCount: r.withdrawalCount, depositCount: r.depositCount, nonFinancialCount: r.nonFinancialCount, amountPaise: r.amountPaise,
+        txnDate: r.txnDate, month: r.txnDate.slice(0, 7), txnCount: r.txnCount, withdrawalCount: r.withdrawalCount, depositCount: r.depositCount, nonFinancialCount: r.nonFinancialCount, amountPaise: r.amountPaise, ...extrasOf(r),
         sourceRef: r.sourceRef || fileName, importBatch: batchId, entryMode: 'Import' as const, verification: 'Pending Verification' as const, createdBy: actor.userId, createdByName: actor.name,
         version: 1, versions: [], history: [hist(`Imported from ${fileName} (${batchId}, line ${r.line})`)],
       })

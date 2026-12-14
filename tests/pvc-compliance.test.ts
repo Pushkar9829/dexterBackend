@@ -45,12 +45,12 @@ describe('seeded person-level PVC register', () => {
 describe('submit → verify → approve with maker-checker and lock', () => {
   let personId: string, v1: string
   it('enrols a person from the employee master (policy decides mandatory)', async () => {
-    const r = await api().post(`${B}/persons`).set(auth(sub)).send({ personType: 'Team Member', employeeId: 'EMP-008' })
+    const r = await api().post(`${B}/persons`).set(auth(sub)).send({ personType: 'Employee', employeeId: 'EMP-008' })
     expect(r.status).toBe(201)
     personId = r.body.personId
     expect(r.body).toMatchObject({ name: 'Sanjay Gupta', pvcMandatory: true, complianceStatus: 'NON_COMPLIANT', complianceReason: 'PVC_NOT_SUBMITTED' })
-    expect((await api().post(`${B}/persons`).set(auth(sub)).send({ personType: 'Team Member', employeeId: 'EMP-008' })).status).toBe(409)
-    expect((await api().post(`${B}/persons`).set(auth(mis)).send({ personType: 'Consultant', name: 'X Y' })).status).toBe(403)
+    expect((await api().post(`${B}/persons`).set(auth(sub)).send({ personType: 'Employee', employeeId: 'EMP-008' })).status).toBe(409)
+    expect((await api().post(`${B}/persons`).set(auth(mis)).send({ personType: 'Vendor', name: 'X Y' })).status).toBe(403)
   })
 
   it('runs the three-person workflow and locks the approved certificate', async () => {
@@ -83,7 +83,7 @@ describe('submit → verify → approve with maker-checker and lock', () => {
   })
 
   it('maker-checker: the submitter cannot verify and the verifier cannot approve', async () => {
-    const p = await api().post(`${B}/persons`).set(auth(legal)).send({ personType: 'Franchise Staff', name: 'Test Staff One', frId: 'FR-UP-00305' })
+    const p = await api().post(`${B}/persons`).set(auth(legal)).send({ personType: 'Employee', name: 'Test Staff One', frId: 'FR-UP-00305' })
     expect(p.status).toBe(201)
     const up = await api().post(`${B}/persons/${p.body.personId}/certificates`).set(auth(legal)).send({ ...cert, issueDate: addDays(T(), -3), expiryDate: addDays(T(), 362) })
     expect((await api().post(`${B}/certificates/${up.body.certId}/verify`).set(auth(legal)).send({ decision: 'Verified' })).body.error.code).toBe('MAKER_CHECKER')
@@ -162,7 +162,7 @@ describe('self-service My PVC (no Legal rights needed)', () => {
   it('field officer sees own compliant PVC; a locked PVC cannot be replaced early', async () => {
     const r = await api().get(`${P}/my/pvc`).set(auth(field))
     expect(r.status).toBe(200)
-    expect(r.body.person).toMatchObject({ name: 'Manoj Kumar', personType: 'Field Executive' })
+    expect(r.body.person).toMatchObject({ name: 'Manoj Kumar', personType: 'Employee' })
     expect(r.body.person.compliance.complianceStatus).toBe('COMPLIANT')
     expect(r.body.person.certificates.length).toBeGreaterThanOrEqual(2) // history kept
     expect(r.body.reports.some((x: any) => x.name === 'Ajay Chauhan')).toBe(true) // team view
@@ -188,17 +188,17 @@ describe('self-service My PVC (no Legal rights needed)', () => {
   it('franchisee sees own PVC and franchise staff, uploads for a staff member', async () => {
     const r = await api().get(`${P}/my/pvc`).set(auth(fr))
     expect(r.status).toBe(200)
-    expect(r.body.person.personType).toBe('Franchisee')
+    expect(r.body.person.personType).toBe('FR')
     const rakesh = r.body.team.find((t: any) => t.name === 'Rakesh Yadav')
     expect(rakesh.compliance.reason).toBe('PVC_REJECTED')
     const up = await api().post(`${P}/my/pvc/upload`).set(auth(fr)).send({ ...cert, personId: rakesh.personId, source: 'Mobile app', issueDate: addDays(T(), -4), expiryDate: addDays(T(), 361) })
     expect(up.status).toBe(201)
     expect(up.body.source).toBe('Mobile app')
-    const stranger = (await PvcPerson.findOne({ frId: { $ne: 'FR-UP-00305' }, personType: 'Franchise Staff' }).lean())!
+    const stranger = (await PvcPerson.findOne({ frId: { $ne: 'FR-UP-00305' }, personType: 'Employee' }).lean())!
     expect((await api().post(`${P}/my/pvc/upload`).set(auth(fr)).send({ ...cert, personId: stranger.personId, issueDate: addDays(T(), -4), expiryDate: addDays(T(), 361) })).status).toBe(404)
     const st = await api().post(`${P}/my/pvc/staff`).set(auth(fr)).send({ name: 'New Guard' })
     expect(st.status).toBe(201)
-    expect(st.body).toMatchObject({ frId: 'FR-UP-00305', personType: 'Franchise Staff', pvcMandatory: true })
+    expect(st.body).toMatchObject({ frId: 'FR-UP-00305', personType: 'Employee', pvcMandatory: true })
   })
   it('a staff user without a record is enrolled on first upload', async () => {
     const r = await api().get(`${P}/my/pvc`).set(auth(mis))
@@ -212,7 +212,7 @@ describe('self-service My PVC (no Legal rights needed)', () => {
 // last: the job runs with future dates and expires seeded certificates
 describe('daily job: expiry, reminders, acknowledgement, escalation, exit', () => {
   it('sends the 30-day reminder once, expires the certificate and escalates unacknowledged reminders', async () => {
-    const p = await api().post(`${B}/persons`).set(auth(sub)).send({ personType: 'Franchise Staff', frId: 'FR-UP-00305', name: 'Reminder Person', email: 'reminder.person@example.com', managerEmployeeId: 'EMP-009' })
+    const p = await api().post(`${B}/persons`).set(auth(sub)).send({ personType: 'Employee', frId: 'FR-UP-00305', name: 'Reminder Person', email: 'reminder.person@example.com', managerEmployeeId: 'EMP-009' })
     expect(p.status).toBe(201)
     const id = p.body.personId
     const certId = 'PVCC-T0001'

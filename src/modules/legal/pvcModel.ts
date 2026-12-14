@@ -6,7 +6,13 @@ import { ROLES, type Role } from '../../config/constants.js'
 // acknowledgement (pvc_notifications) → time-limited overrides (pvc_overrides), driven by one policy (pvc_policy).
 // The per-site PVC register (legal_pvc, model.ts) stays as it is; a site record may point at a person (personId).
 
-export const PERSON_TYPES = ['Master Franchisee', 'Franchisee', 'Franchise Staff', 'Employee', 'Team Member', 'Field Executive', 'Service Personnel', 'Consultant', 'Other'] as const
+// client 13.12.2026: police verification type FR / MF / SMF (super master franchisee) / Employee / Vendor.
+// Franchise staff are Employee with the franchise's frId. Old values: scripts/migrate-pvc-types.ts.
+export const PERSON_TYPES = ['FR', 'MF', 'SMF', 'Employee', 'Vendor'] as const
+/** Old person type → new (client 13.12.2026). */
+export const LEGACY_PERSON_TYPE: Record<string, PersonType> = { Franchisee: 'FR', 'Master Franchisee': 'MF', 'Franchise Staff': 'Employee', 'Team Member': 'Employee', 'Field Executive': 'Employee', 'Service Personnel': 'Vendor', Consultant: 'Vendor', Other: 'Vendor' }
+/** Owners of a franchise (their PVC counts for the franchise's sites). */
+export const OWNER_TYPES: readonly PersonType[] = ['FR', 'MF', 'SMF']
 export type PersonType = (typeof PERSON_TYPES)[number]
 export const PERSON_STATUSES = ['Active', 'Exited'] as const
 
@@ -54,7 +60,7 @@ export const DEFAULT_PVC_POLICY: Omit<PvcPolicyDoc, '_id'> = {
   name: 'Standard PVC compliance',
   active: true,
   mandatory: true,
-  applicablePersonTypes: ['Master Franchisee', 'Franchisee', 'Franchise Staff', 'Team Member', 'Field Executive', 'Service Personnel'],
+  applicablePersonTypes: ['FR', 'MF', 'SMF', 'Employee', 'Vendor'],
   reminders: { d30: true, d15: true, d7: true, daily: true, afterExpiry: true, notSubmitted: true },
   expiringSoonDays: 30,
   escalationEnabled: true,
