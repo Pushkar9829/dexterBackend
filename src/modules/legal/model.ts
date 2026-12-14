@@ -6,7 +6,8 @@ import type { LegalDocKey } from '../sites/model.js'
 export const LEGAL_STATUSES = ['Action Required', 'Under Review', 'Approved', 'Resubmission Required'] as const
 export type LegalStatus = (typeof LEGAL_STATUSES)[number]
 /** LOI → Affidavit → Agreement → KYC → PVC is the per-site sequence; Bank Mandate is optional and outside it. */
-export const DOC_KINDS = ['LOI', 'AFF', 'AGR', 'KYC', 'PVC', 'BNK'] as const
+/** client 14.12.2026: MF / SMF agreements follow the Franchise Agreement procedure (upload, link status, review) but sit outside the sequence. */
+export const DOC_KINDS = ['LOI', 'AFF', 'AGR', 'KYC', 'PVC', 'BNK', 'MFA', 'SMFA'] as const
 export type DocKind = (typeof DOC_KINDS)[number]
 export const DOC_SEQUENCE: DocKind[] = ['LOI', 'AFF', 'AGR', 'KYC', 'PVC']
 export const SITE_LEGAL_KEY: Partial<Record<DocKind, LegalDocKey>> = { LOI: 'LOI', AFF: 'Affidavit', AGR: 'Agreement', KYC: 'KYC', PVC: 'PVC' }
@@ -17,6 +18,8 @@ export const DOC_META: Record<DocKind, { title: string; short: string; pages: nu
   KYC: { title: 'KYC Documents', short: 'KYC', pages: 3, required: true, stem: 'KYC' },
   PVC: { title: 'Police Verification Certificate', short: 'PVC', pages: 1, required: true, stem: 'PVC' },
   BNK: { title: 'Bank Mandate', short: 'Bank Mandate', pages: 2, required: false, stem: 'BankMandate' },
+  MFA: { title: 'MF Agreement', short: 'MF Agreement', pages: 8, required: false, stem: 'MFAgreement' },
+  SMFA: { title: 'SMF Agreement', short: 'SMF Agreement', pages: 8, required: false, stem: 'SMFAgreement' },
 }
 export const AUDIT_SOURCES = ['Mobile app', 'Workspace'] as const
 export type AuditSource = (typeof AUDIT_SOURCES)[number]
@@ -215,7 +218,8 @@ export type PvcDoc = { pvcId: string; siteId: string; siteLoi: string; atmId: st
 const PvcSchema = new Schema<PvcDoc>(
   {
     pvcId: { type: String, required: true, unique: true },
-    siteId: { type: String, required: true, index: true },
+    /** client 14.12.2026: MF / SMF / Employee / Vendor PVCs belong to a PVC person (personId) and have no site. */
+    siteId: { type: String, required(this: { personId?: string }) { return !this.personId }, default: '', index: true },
     siteLoi: String,
     atmId: String,
     frId: { type: String, index: true },
@@ -250,6 +254,8 @@ export const LegalPvc = mongoose.model<PvcDoc>('LegalPvc', PvcSchema, 'legal_pvc
 // ── Other legal documents ──
 export const OTHER_CATEGORIES = ['Bank Mandate', 'Power of Attorney', 'NOC Clearance', 'Indemnity Bond', 'Rent Agreement', 'Board Resolution', 'Property Deed', 'Legal Notice', 'Other', 'MF Agreement', 'SMF Agreement'] as const
 /** 'Action Required' is shown as "Returned" in the UI. Archived = kept for the record, no longer in use. */
+/** client 14.12.2026: notice types (Notice upload). */
+export const NOTICE_TYPES = ['Legal Notice', 'Demand Notice', 'Show Cause Notice', 'Termination Notice', 'Other'] as const
 export const OTHER_STATUSES = ['Verified', 'Pending Review', 'Action Required', 'Expired', 'Archived'] as const
 export type OtherStatus = (typeof OTHER_STATUSES)[number]
 /** Statuses that need a reason when set by hand. */
@@ -264,6 +270,10 @@ export type OtherDocDoc = {
   model: string
   /** client 14.12.2026: Email (ATM ID → Site ID → FR name → mobile → model → email) */
   email?: string
+  /** Notice only (category Legal Notice): type, date received and reply due date (issueDate = notice date, expiryDate = validity). */
+  noticeType?: string
+  receivedDate?: string
+  replyDueDate?: string
   category: (typeof OTHER_CATEGORIES)[number]
   docTitle: string
   docRefNumber: string
@@ -295,6 +305,9 @@ const OtherSchema = new Schema<OtherDocDoc>(
     mobileNumber: String,
     model: String,
     email: { type: String, default: '' },
+    noticeType: String,
+    receivedDate: String,
+    replyDueDate: String,
     category: { type: String, enum: OTHER_CATEGORIES },
     docTitle: String,
     docRefNumber: String,

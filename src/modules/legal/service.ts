@@ -16,6 +16,7 @@ import { User } from '../users/model.js'
 import { Task } from '../workflow/model.js'
 import { emitWorkflow } from '../workflow/service.js'
 import { escapeRegex } from '../../lib/pagination.js'
+import { PvcPerson } from './pvcModel.js'
 import {
   DOC_META, DOC_SEQUENCE, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc, LegalSiteProfile, OTHER_REASON_STATUSES, PVC_LOCKED_STATUSES, SITE_LEGAL_KEY,
   type AuditSource, type ChequeDoc, type CourierEntry, type FileRef, type DocKind, type LegalDocDoc, type OtherDocDoc, type OtherStatus, type PvcDoc, type Signatory, type SignedUpload,
@@ -109,7 +110,7 @@ export async function workspaceUpload(input: UploadInput) {
     const m = DOC_META[input.kind]
     const now = new Date()
     let d = await LegalDocument.findOne({ siteId: site.siteId, kind: input.kind }, null, sess())
-    const note = input.kind === 'AGR' ? `${input.remarks ? `${input.remarks} ` : ''}(Status: ${input.linkStatus || 'Shared'})` : input.remarks
+    const note = input.kind === 'AGR' || input.kind === 'MFA' || input.kind === 'SMFA' ? `${input.remarks ? `${input.remarks} ` : ''}(Status: ${input.linkStatus || 'Shared'})` : input.remarks
     if (d) {
       if (d.status === 'Approved' || d.locked) throw conflict(`${m.short} is approved and locked. Share a revision to correct it.`, 'LOCKED')
       if (d.status === 'Under Review') throw conflict(`${m.short} is already under review — the file cannot be replaced during review`, 'INVALID_STATE')
@@ -541,6 +542,7 @@ export async function deletePvc(pvcId: string, reason: string) {
 export const deleteOtherDoc = (otherId: string, reason: string) => softDeleteLegal('other', otherId, reason)
 
 export async function createPvc(input: Omit<PvcDoc, 'pvcId' | 'siteId' | 'atmId' | 'frId' | 'deleted' | 'createdBy' | 'createdAt' | 'updatedAt' | 'siteLoi' | 'franchiseName'> & { siteId?: string; atmId?: string; siteLoi?: string; franchiseName?: string }) {
+  if (!input.siteId && !input.atmId && input.personId) return createPersonPvc(input as typeof input & { personId: string })
   return withTransaction(async () => {
     const { site: _s, ...sf } = await siteFields(input.siteId, input.atmId)
     const pvcId = await bizId('LEGPVC', 'PVC', 5)
@@ -548,6 +550,24 @@ export async function createPvc(input: Omit<PvcDoc, 'pvcId' | 'siteId' | 'atmId'
     await logEvent({ ref: pvcId, siteId: sf.siteId, event: 'Created', outcome: input.status, context: `PVC ${input.pvcDate || '—'} → ${input.expiryDate || '—'}` })
     await audit({ entity: 'LegalPvc', ref: pvcId, action: 'PVC record created', after: doc!.toObject() })
     await recomputeByRef({ siteId: doc!.siteId, atmId: doc!.atmId })
+    return doc!.toObject()
+  })
+}
+/** PVC of an MF / SMF / Employee / Vendor from the PVC person register (no site): name, mobile, email and type come from the person. */
+async function createPersonPvc(input: Partial<PvcDoc> & { personId: string; status: PvcDoc['status'] }) {
+  return withTransaction(async () => {
+    const person = await PvcPerson.findOne({ personId: input.personId }, null, sess()).lean()
+    if (!person) throw notFound('PVC person')
+    const pvcId = await bizId('LEGPVC', 'PVC', 5)
+    const [doc] = await LegalPvc.create(
+      [{
+        ...input, pvcId, siteId: '', siteLoi: '', atmId: '', frId: person.frId ?? '', franchiseName: person.name, mobileNumber: input.mobileNumber || person.mobile || '', email: input.email || person.email || '',
+        type: person.personType, model: input.model ?? '', deleted: false, createdBy: currentActor().userId,
+      }],
+      sess(),
+    )
+    await logEvent({ ref: pvcId, siteId: '', event: 'Created', outcome: input.status, context: `PVC ${person.personType} ${person.name} · ${input.pvcDate || '—'} → ${input.expiryDate || '—'}` })
+    await audit({ entity: 'LegalPvc', ref: pvcId, action: 'PVC record created (person)', after: doc!.toObject() })
     return doc!.toObject()
   })
 }

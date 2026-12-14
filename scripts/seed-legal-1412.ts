@@ -11,6 +11,7 @@ import { env, isProd } from '../src/config/env.js'
 import { connectDb, disconnectDb } from '../src/db/connection.js'
 import { Franchise } from '../src/modules/franchises/model.js'
 import { DOC_META, DOC_SEQUENCE, LegalCheque, LegalDocument, LegalOtherDoc, LegalPvc } from '../src/modules/legal/model.js'
+import { PvcPerson } from '../src/modules/legal/pvcModel.js'
 import { bizId } from '../src/modules/projects/common.js'
 import { Site } from '../src/modules/sites/model.js'
 
@@ -146,6 +147,72 @@ if (demoSites.length && (await LegalOtherDoc.countDocuments({ deleted: false, ca
       verifiedBy: ST[i] === 'Verified' ? 'Kavita Rao' : undefined, verificationDate: ST[i] === 'Verified' ? day((10 + i) * D) : undefined, documents: [], remark: '', deleted: false, createdBy: 'USR-007',
     })
     counts.otherDocs = (counts.otherDocs ?? 0) + 1
+  }
+}
+// 5. client 14.12.2026 (3:39–3:56 pm): MF / SMF agreements as agreement documents, notice fields, person PVCs
+for (const [kind, sites5] of [['MFA', demoSites.slice(0, 2)], ['SMFA', demoSites.slice(2, 4)]] as const) {
+  if (await LegalDocument.exists({ kind })) continue
+  const m = DOC_META[kind]
+  for (const [i, s] of sites5.entries()) {
+    const docId = `LEG-${kind}-${s.siteId}`
+    const created = at((12 + i * 3) * D)
+    const uploaded = new Date(created.getTime() + D)
+    const approved = i === 0
+    await LegalDocument.create({
+      docId, siteId: s.siteId, atmId: s.atmId, frId: s.frId, kind, status: approved ? 'Approved' : 'Under Review', version: 'v1.0', dueDate: day(3 * D), instructions: `${m.title} uploaded from workspace.`,
+      versions: [{ version: 'v1.0', file: `${m.stem}_${s.siteId}_v1.pdf`, pages: m.pages, createdAt: created, createdBy: 'Kavita Rao', sharedAt: created }],
+      uploads: [{ uploadId: `${docId}-S1`, version: 'v1.0', file: `${m.stem}_${s.siteId}_signed.pdf`, sizeKb: 1650, uploadedAt: uploaded, by: 'Arjun Sethi', byUserId: 'USR-007', source: 'Workspace', ...(approved ? { decision: 'Approved', reviewer: 'Kavita Rao', reviewerUserId: 'USR-005', reviewedAt: new Date(uploaded.getTime() + D) } : {}) }],
+      couriers: [], locked: approved, approvedAt: approved ? new Date(uploaded.getTime() + D) : undefined, approvedBy: approved ? 'USR-005' : undefined, createdBy: 'USR-005', createdAt: created, updatedAt: uploaded,
+    })
+    counts[kind] = (counts[kind] ?? 0) + 1
+  }
+}
+{
+  const plusDays = (iso: string, n: number) => (iso ? new Date(new Date(`${iso}T00:00:00Z`).getTime() + n * D).toISOString().slice(0, 10) : '')
+  const notices = await LegalOtherDoc.find({ category: 'Legal Notice', deleted: false }).sort('otherId')
+  for (const [i, n] of notices.entries()) {
+    if (n.noticeType) continue
+    n.noticeType = ['Legal Notice', 'Demand Notice', 'Show Cause Notice'][i % 3]
+    n.receivedDate = plusDays(n.issueDate ?? '', 2)
+    n.replyDueDate = plusDays(n.issueDate ?? '', 15)
+    await n.save()
+    counts.noticeFields = (counts.noticeFields ?? 0) + 1
+  }
+  if (notices.length < 2 && demoSites[4]) {
+    const s = demoSites[4]
+    const fr = frs.get(s.frId)
+    const otherId = await bizId('LEGOTH', 'ODC', 5)
+    await LegalOtherDoc.create({
+      otherId, siteId: s.siteId, atmId: s.atmId, frId: s.frId, franchiseeName: frName(s.frId), mobileNumber: fr?.contactMobile ?? '', model: s.siteType ?? '', email: emailOf(s.frId), category: 'Legal Notice',
+      docTitle: 'Show cause – cash shortage at ATM', docRefNumber: `DX/NOT/2026/${otherId.slice(-3)}`, issuingAuthority: 'Dexter India Legal', noticeType: 'Show Cause Notice', issueDate: day(6 * D), receivedDate: day(4 * D), replyDueDate: day(-9 * D), expiryDate: '',
+      status: 'Pending Review', documents: [], remark: 'Reply with the cash reconciliation within 15 days (demo).', deleted: false, createdBy: 'USR-007',
+    })
+    counts.notices = 1
+  }
+}
+if (!(await LegalPvc.exists({ deleted: false, personId: { $exists: true, $ne: '' }, siteId: '' }))) {
+  const DEMO: Record<string, { name: string; mobile: string }> = {
+    MF: { name: 'Rakesh Agarwal', mobile: '9811200341' },
+    SMF: { name: 'Sunita Verma', mobile: '9826411907' },
+    Employee: { name: 'Vikas Yadav', mobile: '9799012233' },
+    Vendor: { name: 'Shree Ganesh Security Services', mobile: '9414055120' },
+  }
+  for (const [i, type] of (['MF', 'SMF', 'Employee', 'Vendor'] as const).entries()) {
+    let p = await PvcPerson.findOne({ personType: type, status: 'Active' }).sort('personId').lean()
+    if (!p) {
+      const personId = await bizId('PVCPER', 'PER', 4)
+      const d = DEMO[type]!
+      await PvcPerson.create({ personId, personType: type, name: d.name, mobile: d.mobile, email: `${d.name.split(' ')[0]!.toLowerCase()}@example.com`, status: 'Active', pvcMandatory: true, complianceStatus: 'NON_COMPLIANT', reuploadAllowed: false, joinedAt: day(400 * D), createdBy: 'USR-005' })
+      p = await PvcPerson.findOne({ personId }).lean()
+      counts.pvcPersons = (counts.pvcPersons ?? 0) + 1
+    }
+    if (!p) continue
+    const st = (['Active', 'Active', 'Pending', 'Signature Pending'] as const)[i]
+    await LegalPvc.create({
+      pvcId: await bizId('LEGPVC', 'PVC', 5), siteId: '', siteLoi: '', atmId: '', frId: p.frId ?? '', franchiseName: p.name, mobileNumber: p.mobile ?? '', model: '', type, email: p.email ?? '', personId: p.personId,
+      pvcDate: st === 'Active' ? day((120 + i * 40) * D) : '', expiryDate: st === 'Active' ? day((120 + i * 40 - 730) * D) : '', status: st, remark: st === 'Active' ? 'Verified' : '', deleted: false, createdBy: 'USR-005',
+    })
+    counts.personPvc = (counts.personPvc ?? 0) + 1
   }
 }
 console.log(`legal registers added: ${JSON.stringify(counts)}`)

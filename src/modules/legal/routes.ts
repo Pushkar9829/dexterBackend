@@ -7,7 +7,7 @@ import { requireRight } from '../../middleware/rbac.js'
 import { canIn } from '../rbac/service.js'
 import { franchiseeOnly, requireAnyRight, sendCsv } from '../projects/common.js'
 import {
-  AUDIT_SOURCES, CHEQUE_ACK, CHEQUE_ALLOTTED, CHEQUE_DISPATCH_TO, CHEQUE_TYPES, COURIER_STATUSES, DOC_KINDS, DOC_META, LEGAL_STATUSES, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc,
+  AUDIT_SOURCES, NOTICE_TYPES, CHEQUE_ACK, CHEQUE_ALLOTTED, CHEQUE_DISPATCH_TO, CHEQUE_TYPES, COURIER_STATUSES, DOC_KINDS, DOC_META, LEGAL_STATUSES, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc,
   OTHER_CATEGORIES, OTHER_STATUSES, PVC_STATUSES,
 } from './model.js'
 import * as svc from './service.js'
@@ -173,7 +173,7 @@ legalRouter.get('/pvc/:id', requireRight('Legal', 'View'), async (req, res) => {
   if (!d) throw notFound('PVC record')
   res.json({ ...d, events: await LegalEvent.find({ ref: d.pvcId }).sort('-at').lean() })
 })
-legalRouter.post('/pvc', requireRight('Legal', 'Create'), validate({ body: pvcBase.refine(needSite, 'siteId or atmId is required') }), async (req, res) => {
+legalRouter.post('/pvc', requireRight('Legal', 'Create'), validate({ body: pvcBase.refine((o) => needSite(o) || !!o.personId, 'siteId, atmId or personId is required') }), async (req, res) => {
   res.status(201).json(await svc.createPvc(req.valid.body))
 })
 legalRouter.patch('/pvc/:id', requireRight('Legal', 'Edit'), validate({ body: pvcBase.omit({ siteId: true, atmId: true }).partial().strict() }), async (req, res) => {
@@ -190,7 +190,7 @@ legalRouter.post('/pvc/:id/request-modification', requireRight('Legal', 'Approve
 })
 
 // ── Other documents ──
-const otherBase = z.object({ ...siteRef, franchiseeName: z.string().max(150).optional(), mobileNumber: z.string().max(15).default(''), model: z.string().max(20).default(''), email: z.string().trim().max(120).default(''), category: z.enum(OTHER_CATEGORIES), docTitle: z.string().trim().min(2).max(150), docRefNumber: z.string().max(60).default(''), issuingAuthority: z.string().max(150).default(''), issueDate: z.string().max(10).default(''), expiryDate: z.string().max(10).default(''), documents: z.array(fileRef).max(20).default([]), remark: z.string().max(500).default('') })
+const otherBase = z.object({ ...siteRef, franchiseeName: z.string().max(150).optional(), mobileNumber: z.string().max(15).default(''), model: z.string().max(20).default(''), email: z.string().trim().max(120).default(''), noticeType: z.enum(NOTICE_TYPES).optional(), receivedDate: z.string().max(10).optional(), replyDueDate: z.string().max(10).optional(), category: z.enum(OTHER_CATEGORIES), docTitle: z.string().trim().min(2).max(150), docRefNumber: z.string().max(60).default(''), issuingAuthority: z.string().max(150).default(''), issueDate: z.string().max(10).default(''), expiryDate: z.string().max(10).default(''), documents: z.array(fileRef).max(20).default([]), remark: z.string().max(500).default('') })
 legalRouter.get('/other-docs', requireRight('Legal', 'View'), validate({ query: paginationQuery.extend({ siteId: z.string().optional(), category: z.enum(OTHER_CATEGORIES).optional(), status: z.enum(OTHER_STATUSES).optional() }) }), async (req, res) => {
   const q = req.valid.query
   res.json(await paginate(LegalOtherDoc, { deleted: false, ...pickFilters(q, ['siteId', 'category', 'status']), ...textFilter(q.q, ['otherId', 'siteId', 'atmId', 'docTitle', 'docRefNumber', 'franchiseeName']) }, q, { defaultSort: '-createdAt' }))
