@@ -92,7 +92,8 @@ async function seedOnce(opts: { reset?: boolean }): Promise<Record<string, numbe
   const frName = (id: string) => frNames.get(id) ?? id
   const persona = all.filter((s) => s.frId === 'FR-UP-00305')
   const others = all.filter((s) => s.operational && s.frId !== 'FR-UP-00305').slice(0, 36)
-  const sites = [...persona, ...others]
+  // a database without the persona franchise or operational flags (e.g. the AWS demo) still gets data on its first ATM sites
+  const sites = persona.length + others.length ? [...persona, ...others] : all.slice(0, 36)
   const ff = all.filter((s) => s.siteType === 'FFM')
   const sf = all.filter((s) => s.siteType === 'SF')
   const pick = <T>(list: T[], i: number, fallback: T[]) => (list.length ? list[i % list.length]! : fallback[i % fallback.length]!)
