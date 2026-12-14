@@ -2,7 +2,7 @@
 //   1. other documents: Email filled from the franchise contact where empty
 //   2. cheque records: collection / dispatch postal service names and "Dispatched to" (Hitachi / BOI / BOB) where empty
 //   3. one MF Agreement, one SMF Agreement and one Notice (other-documents register) for demo sites, when none exist yet
-//   4. Legal demo registers when a database has (almost) none: sequence documents, cheques, PVC, other documents.
+//   4. Legal demo registers when a database has (almost) none: sequence documents (per demo site without any), cheques, PVC, other documents.
 //      Ids come from the app's own counters (no clash with records made in the app); existing records are never touched.
 //
 //   npx tsx --env-file-if-exists=.env scripts/seed-legal-1412.ts      (server: node --env-file=.env dist/scripts/seed-legal-1412.js)
@@ -78,9 +78,12 @@ const at = (msAgo: number) => new Date(Date.now() - msAgo)
 const demoSites = await Site.find({ frId: { $exists: true, $ne: '' }, atmId: { $exists: true, $ne: '' } }, { siteId: 1, atmId: 1, frId: 1, siteType: 1 }).sort('siteId').limit(12).lean()
 const frName = (id: string) => frs.get(id)?.name ?? id
 const counts: Record<string, number> = {}
-if (demoSites.length && (await LegalDocument.countDocuments({})) === 0) {
+{
+  // sequence documents for demo sites that have none yet (sites that already have documents are left alone)
+  const withDocs = new Set((await LegalDocument.find({ siteId: { $in: demoSites.map((x) => x.siteId) } }, { siteId: 1 }).lean()).map((x) => x.siteId))
   const docs: Record<string, unknown>[] = []
   for (const [i, s] of demoSites.entries()) {
+    if (withDocs.has(s.siteId)) continue
     const approvedUpTo = i % 4 // 0–3 documents approved, then the next one waits
     for (const [k, kind] of DOC_SEQUENCE.entries()) {
       const status = k < approvedUpTo ? 'Approved' : i % 2 ? 'Under Review' : 'Action Required'
@@ -98,8 +101,8 @@ if (demoSites.length && (await LegalDocument.countDocuments({})) === 0) {
       if (status !== 'Approved') break // the sequence stops at the first document that is not approved
     }
   }
-  await LegalDocument.insertMany(docs)
-  counts.documents = docs.length
+  if (docs.length) await LegalDocument.insertMany(docs)
+  if (docs.length) counts.documents = docs.length
 }
 if (demoSites.length && (await LegalCheque.countDocuments({ deleted: false })) === 0) {
   const TYPES = ['FR', 'SMF', 'MF', 'Employee', 'Vendor'] as const
