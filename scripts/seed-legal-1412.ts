@@ -2,13 +2,15 @@
 //   1. other documents: Email filled from the franchise contact where empty
 //   2. cheque records: collection / dispatch postal service names and "Dispatched to" (Hitachi / BOI / BOB) where empty
 //   3. one MF Agreement, one SMF Agreement and one Notice (other-documents register) for demo sites, when none exist yet
+//   4. Legal demo registers when a database has (almost) none: sequence documents, cheques, PVC, other documents.
+//      Ids come from the app's own counters (no clash with records made in the app); existing records are never touched.
 //
 //   npx tsx --env-file-if-exists=.env scripts/seed-legal-1412.ts      (server: node --env-file=.env dist/scripts/seed-legal-1412.js)
 import mongoose from 'mongoose'
 import { env, isProd } from '../src/config/env.js'
 import { connectDb, disconnectDb } from '../src/db/connection.js'
 import { Franchise } from '../src/modules/franchises/model.js'
-import { LegalCheque, LegalOtherDoc } from '../src/modules/legal/model.js'
+import { DOC_META, DOC_SEQUENCE, LegalCheque, LegalDocument, LegalOtherDoc, LegalPvc } from '../src/modules/legal/model.js'
 import { bizId } from '../src/modules/projects/common.js'
 import { Site } from '../src/modules/sites/model.js'
 
@@ -68,6 +70,82 @@ for (const [i, p] of PLAN.entries()) {
   })
   added.push(`${p.category} (${s.siteId})`)
 }
+
+// 4. Legal demo registers on a database that has (almost) none
+const D = 86_400_000
+const day = (msAgo: number) => new Date(Date.now() - msAgo).toISOString().slice(0, 10)
+const at = (msAgo: number) => new Date(Date.now() - msAgo)
+const demoSites = await Site.find({ frId: { $exists: true, $ne: '' }, atmId: { $exists: true, $ne: '' } }, { siteId: 1, atmId: 1, frId: 1, siteType: 1 }).sort('siteId').limit(12).lean()
+const frName = (id: string) => frs.get(id)?.name ?? id
+const counts: Record<string, number> = {}
+if (demoSites.length && (await LegalDocument.countDocuments({})) === 0) {
+  const docs: Record<string, unknown>[] = []
+  for (const [i, s] of demoSites.entries()) {
+    const approvedUpTo = i % 4 // 0–3 documents approved, then the next one waits
+    for (const [k, kind] of DOC_SEQUENCE.entries()) {
+      const status = k < approvedUpTo ? 'Approved' : i % 2 ? 'Under Review' : 'Action Required'
+      const m = DOC_META[kind]
+      const created = at((60 - k * 7 + (i % 5)) * D)
+      const uploaded = new Date(created.getTime() + 2 * D)
+      const reviewed = new Date(created.getTime() + 3 * D)
+      const docId = `LEG-${kind}-${s.siteId}`
+      const uploads = status === 'Action Required' ? [] : [{ uploadId: `${docId}-S1`, version: 'v1.0', file: `${m.stem}_${s.siteId}_signed.pdf`, sizeKb: 420 + k * 60, uploadedAt: uploaded, by: 'Arjun Sethi', byUserId: 'USR-007', source: 'Workspace', ...(status === 'Approved' ? { decision: 'Approved', reviewer: 'Kavita Rao', reviewerUserId: 'USR-005', reviewedAt: reviewed } : {}) }]
+      docs.push({
+        docId, siteId: s.siteId, atmId: s.atmId, frId: s.frId, kind, status, version: 'v1.0', dueDate: day((50 - k * 7) * D - 10 * D), instructions: `Sign and upload the ${m.title}.`,
+        versions: [{ version: 'v1.0', file: `${m.stem}_${s.siteId}_v1.pdf`, pages: m.pages, createdAt: created, createdBy: 'Kavita Rao', sharedAt: created }], uploads, couriers: [],
+        locked: status === 'Approved', approvedAt: status === 'Approved' ? reviewed : undefined, approvedBy: status === 'Approved' ? 'USR-005' : undefined, createdBy: 'USR-005', createdAt: created, updatedAt: status === 'Approved' ? reviewed : status === 'Under Review' ? uploaded : created,
+      })
+      if (status !== 'Approved') break // the sequence stops at the first document that is not approved
+    }
+  }
+  await LegalDocument.insertMany(docs)
+  counts.documents = docs.length
+}
+if (demoSites.length && (await LegalCheque.countDocuments({ deleted: false })) === 0) {
+  const TYPES = ['FR', 'SMF', 'MF', 'Employee', 'Vendor'] as const
+  const ACK = ['Acknowledged', 'Received', 'Pending', 'Acknowledged'] as const
+  for (const [i, s] of demoSites.slice(0, 8).entries()) {
+    const fr = frs.get(s.frId)
+    await LegalCheque.create({
+      chequeId: await bizId('LEGCHQ', 'CHQ', 5), siteId: s.siteId, atmId: s.atmId, frId: s.frId, franchiseeName: frName(s.frId), mobileNumber: (fr?.contactMobile ?? '').replace(/\D/g, '').slice(-10) || `98${String(10000000 + i * 7919).padStart(8, '0')}`, model: s.siteType ?? '', type: TYPES[i % 5],
+      frBankName: ['HDFC Bank', 'ICICI Bank', 'State Bank of India', 'Axis Bank'][i % 4], frPod: `EU${858585 + i * 7}IN`, frPodDate: day((30 - i) * D), courierName: COLLECT[i % COLLECT.length], receivedBy: 'Harsh Pratap',
+      podToBank: i % 3 ? `ZU${12000 + i * 37}` : '', bankPodDate: i % 3 ? day((25 - i) * D) : '', dispatchCourier: i % 3 ? DISPATCH[i % DISPATCH.length] : '', dispatchedBy: 'Mukesh Singh', dispatchedTo: TO[i % 3],
+      hitachiChequeNumber: String(310200 + i * 5), dexterChequeNumber: String(520400 + i * 5), acknowledgement: ACK[i % 4], documentType: i % 2 ? 'Email Acknowledgment' : 'Cheque Scan PDF', documents: [], handoverStaff: 'Neha Sharma', remark: i % 4 === 2 ? 'Awaiting acknowledgement' : 'Verified',
+      chequeEntries: [1, 2, 3, 4, 5].map((sn) => ({ sn, bankName: ['HDFC Bank', 'ICICI Bank', 'State Bank of India', 'Axis Bank'][i % 4]!, accountNumber: String(50200012340000 + i * 97 + sn), chequeNumber: String(100100 + i * 10 + sn), allottedTo: (['Hitachi', 'Dexter', 'Bank', 'Both', 'Hitachi'] as const)[sn - 1]! })),
+      deleted: false, createdBy: 'USR-005', createdAt: at((30 - i) * D), updatedAt: at((20 - i) * D),
+    })
+    counts.cheques = (counts.cheques ?? 0) + 1
+  }
+}
+if (demoSites.length && (await LegalPvc.countDocuments({ deleted: false })) < 3) {
+  const have = new Set((await LegalPvc.find({ deleted: false }, { siteId: 1 }).lean()).map((x) => x.siteId))
+  const ST = ['Active', 'Active', 'Signature Pending', 'Pending', 'Not Generated'] as const
+  const PT = ['FR', 'MF', 'SMF', 'Employee', 'Vendor']
+  for (const [i, s] of demoSites.slice(0, 8).entries()) {
+    if (have.has(s.siteId)) continue
+    const st = ST[i % 5]
+    await LegalPvc.create({
+      pvcId: await bizId('LEGPVC', 'PVC', 5), siteId: s.siteId, siteLoi: '', atmId: s.atmId, frId: s.frId, franchiseName: frName(s.frId), mobileNumber: (frs.get(s.frId)?.contactMobile ?? '').replace(/\D/g, '').slice(-10), model: s.siteType ?? '', type: PT[i % 5], email: emailOf(s.frId),
+      pvcDate: st === 'Not Generated' ? '' : day((300 - i * 25) * D), expiryDate: st === 'Not Generated' ? '' : day((300 - i * 25 - 730) * D), status: st, remark: st === 'Active' ? 'Verified' : '', deleted: false, createdBy: 'USR-005',
+    })
+    counts.pvc = (counts.pvc ?? 0) + 1
+  }
+}
+if (demoSites.length && (await LegalOtherDoc.countDocuments({ deleted: false, category: { $in: ['NOC Clearance', 'Indemnity Bond', 'Rent Agreement', 'Property Deed', 'Other'] } })) === 0) {
+  const CATS = ['NOC Clearance', 'Indemnity Bond', 'Rent Agreement', 'Property Deed', 'Other'] as const
+  const ST = ['Verified', 'Pending Review', 'Action Required', 'Verified', 'Pending Review'] as const
+  for (const [i, s] of demoSites.slice(3, 8).entries()) {
+    const fr = frs.get(s.frId)
+    const id = await bizId('LEGOTH', 'ODC', 5)
+    await LegalOtherDoc.create({
+      otherId: id, siteId: s.siteId, atmId: s.atmId, frId: s.frId, franchiseeName: frName(s.frId), mobileNumber: fr?.contactMobile ?? '', model: s.siteType ?? '', email: emailOf(s.frId), category: CATS[i], docTitle: `${CATS[i]} — ${s.siteId}`,
+      docRefNumber: `REF/2026/${id.slice(-3)}`, issuingAuthority: i % 2 ? 'Sub-Registrar Office' : 'Municipal Corporation', issueDate: day((200 + i * 15) * D), expiryDate: i % 2 ? '' : day(-((300 + i * 30) * D)), status: ST[i],
+      verifiedBy: ST[i] === 'Verified' ? 'Kavita Rao' : undefined, verificationDate: ST[i] === 'Verified' ? day((10 + i) * D) : undefined, documents: [], remark: '', deleted: false, createdBy: 'USR-007',
+    })
+    counts.otherDocs = (counts.otherDocs ?? 0) + 1
+  }
+}
+console.log(`legal registers added: ${JSON.stringify(counts)}`)
 
 console.log(`other-doc emails filled ${emails} · cheques filled ${cheques} · added ${added.length ? added.join(', ') : 'none'}`)
 await disconnectDb()
