@@ -16,6 +16,8 @@ export type TdsDocDoc = {
   franchiseName: string
   fy: string
   period: (typeof TDS_PERIODS)[number]
+  /** client 14.12.2026: the letter's month (YYYY-MM); FY and quarter are derived from it. Older letters have none. */
+  month?: string
   docType: (typeof TDS_DOC_TYPES)[number]
   tdsAmountPaise?: number
   file: { fileId: string; name: string; size: number; mimeType: string }
@@ -53,6 +55,7 @@ const TdsSchema = new Schema<TdsDocDoc>(
     franchiseName: String,
     fy: { type: String, required: true, index: true },
     period: { type: String, enum: TDS_PERIODS },
+    month: { type: String, index: true },
     docType: { type: String, enum: TDS_DOC_TYPES },
     tdsAmountPaise: { type: Number, min: 0 },
     file: { fileId: String, name: String, size: Number, mimeType: String },

@@ -36,7 +36,7 @@ const resubmitBody = z.object({ slipFileId: z.string().min(1).max(40), slipNo: z
 const ncrBody = z.object({ atmId: z.string().trim().min(1).max(40), date: zDate, remarks: z.string().trim().max(500).optional() })
 const listQuery = paginationQuery.extend({ type: z.enum(EOD_TYPES).optional(), stage: z.enum(EOD_STAGES).optional(), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
 const histQuery = paginationQuery.extend({ ledger: z.enum(['CBR History', 'Cash Loading History']).optional(), atmId: z.string().max(40).optional(), frId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
-const monthQuery = paginationQuery.extend({ month: zMonth.default(() => todayIst().slice(0, 7)), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional() })
+const monthQuery = paginationQuery.extend({ month: zMonth.default(() => todayIst().slice(0, 7)), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional(), funding: z.enum(['Full Funding', 'Self Funding']).optional() })
 const monthParams = z.object({ site: z.string().min(1).max(40), month: zMonth })
 /** Monthly balance positions in integer paise (overage may be negative). */
 const zBal = z.number().int('Amounts are integer paise').min(-1e13).max(1e13).optional()
@@ -196,6 +196,10 @@ eodRouter.post(
     res.json(await m.saveBalances(req.valid.params.site, req.valid.params.month, req.valid.body))
   },
 )
+// client 14.12.2026 (Sumit's FFM / SF Monthly EOD): "Delete Record" clears the month's balance positions (days stay)
+eodRouter.delete('/monthly/:site/:month/balances', requireOps('Monthly EOD', 'Verify', 'Reconcile'), validate({ params: monthParams }), async (req, res) => {
+  res.json(await m.clearBalances(req.valid.params.site, req.valid.params.month))
+})
 eodRouter.post('/monthly/:site/:month/verify', requireOps('Monthly EOD', 'Verify'), validate({ params: monthParams }), async (req, res) => {
   res.json(await m.verifyMonthly(req.valid.params.site, req.valid.params.month))
 })

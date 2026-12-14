@@ -29,6 +29,15 @@ const fyValid = (fy: string) => {
   return /^20\d{2}-\d{2}$/.test(fy) && Number(fy.slice(5)) === (y + 1) % 100 && y <= new Date().getFullYear() + 1
 }
 const QUARTER_OF: Record<string, string> = { Q1: 'Q1 (Apr–Jun)', Q2: 'Q2 (Jul–Sep)', Q3: 'Q3 (Oct–Dec)', Q4: 'Q4 (Jan–Mar)', Annual: 'Annual' }
+const zMonth = z.string().regex(/^20\d{2}-(0[1-9]|1[0-2])$/, 'Expected YYYY-MM')
+/** client 14.12.2026: FY (Apr–Mar) and quarter of a YYYY-MM month, e.g. 2026-10 → 2026-27 · Q3 (Oct–Dec). */
+export function fyQuarterOf(month: string): { fy: string; period: (typeof TDS_PERIODS)[number] } {
+  const y = Number(month.slice(0, 4))
+  const m = Number(month.slice(5, 7))
+  const start = m >= 4 ? y : y - 1
+  const period = m >= 4 && m <= 6 ? TDS_PERIODS[0] : m >= 7 && m <= 9 ? TDS_PERIODS[1] : m >= 10 ? TDS_PERIODS[2] : TDS_PERIODS[3]
+  return { fy: `${start}-${String((start + 1) % 100).padStart(2, '0')}`, period }
+}
 
 /** Franchise users only see Active documents of their own franchise. */
 const scope = (req: Request) => (isFranchisee(req) ? { ...frScope(req), status: 'Active' } : {})
@@ -42,8 +51,8 @@ async function siteOf(atmId: string | undefined, frId: string) {
   return { atmId: s.atmId, siteId: s.siteId }
 }
 
-const listQuery = paginationQuery.extend({ frId: z.string().optional(), fy: z.string().optional(), period: z.string().optional(), docType: z.string().optional(), status: z.enum(TDS_STATUSES).optional(), hitachiCode: z.string().max(40).optional() })
-const filterOf = (req: any) => ({ ...pickFilters(req.valid.query, ['frId', 'fy', 'period', 'docType', 'status', 'hitachiCode']), ...textFilter(req.valid.query.q, ['tdsId', 'franchiseName', 'frId']), ...scope(req) })
+const listQuery = paginationQuery.extend({ frId: z.string().optional(), fy: z.string().optional(), period: z.string().optional(), month: z.string().max(7).optional(), atmId: z.string().max(40).optional(), docType: z.string().optional(), status: z.enum(TDS_STATUSES).optional(), hitachiCode: z.string().max(40).optional() })
+const filterOf = (req: any) => ({ ...pickFilters(req.valid.query, ['frId', 'fy', 'period', 'month', 'atmId', 'docType', 'status', 'hitachiCode']), ...textFilter(req.valid.query.q, ['tdsId', 'franchiseName', 'frId']), ...scope(req) })
 
 tdsRouter.get('/', VIEW, validate({ query: listQuery }), async (req, res) => {
   res.json(await paginate(TdsDoc, filterOf(req), req.valid.query, { defaultSort: '-uploadedAt', projection: { ...HIDE, access: 0, ...(isFranchisee(req) ? { checks: 0, ocr: 0, history: 0 } : {}) } }))
@@ -53,7 +62,7 @@ tdsRouter.get('/export.csv', opsGuard('TDS Letter', ['View', 'Upload']), validat
   if (isFranchisee(req)) throw notFound('Report')
   const rows = await TdsDoc.find(filterOf(req), HIDE).sort('-uploadedAt').limit(20_000).lean()
   sendCsv(res, 'tds-document-master', [
-    { key: 'tdsId', label: 'Document ID' }, { key: 'frId', label: 'Franchise ID' }, { key: 'franchiseName', label: 'Franchise' }, { key: 'fy', label: 'FY' }, { key: 'period', label: 'Period' }, { key: 'docType', label: 'Type' },
+    { key: 'tdsId', label: 'Document ID' }, { key: 'frId', label: 'Franchise ID' }, { key: 'franchiseName', label: 'Franchise' }, { key: 'fy', label: 'FY' }, { key: 'period', label: 'Period' }, { key: 'month', label: 'Month' }, { key: 'atmId', label: 'ATM ID' }, { key: 'docType', label: 'Type' },
     { key: 'tdsAmount', label: 'TDS amount (INR)' }, { key: 'fileName', label: 'File' }, { key: 'version', label: 'Version' }, { key: 'status', label: 'Status' }, { key: 'uploadedByName', label: 'Uploaded by' }, { key: 'uploadedAt', label: 'Uploaded at' }, { key: 'views', label: 'Franchise views' },
   ], rows.map((r) => ({ ...r, tdsAmount: r.tdsAmountPaise !== undefined ? (r.tdsAmountPaise / 100).toFixed(2) : '', fileName: r.file?.name, views: r.access.filter((a) => a.frId).length })))
 })
@@ -62,14 +71,26 @@ tdsRouter.post('/ocr-preview', UPLOAD, validate({ body: z.object({ fileId: z.str
   res.json(await ocrForFile(req.valid.body.fileId, 'tds', req))
 })
 
+// client 14.12.2026: the form asks for the Month only (no Quarter); FY and quarter are derived from it. Older clients
+// still send fy + period (both required when no month is given).
 const uploadBody = z.object({
-  frId: z.string().trim().min(1), fy: zFy, period: z.enum(TDS_PERIODS), docType: z.enum(TDS_DOC_TYPES), tdsAmountPaise: z.number().int().min(0).optional(), fileId: z.string().min(1),
+  frId: z.string().trim().min(1), month: zMonth.optional(), fy: zFy.optional(), period: z.enum(TDS_PERIODS).optional(), docType: z.enum(TDS_DOC_TYPES), tdsAmountPaise: z.number().int().min(0).optional(), fileId: z.string().min(1),
   remarks: z.string().max(500).optional(), replacingId: z.string().optional(),
   hitachiCode: z.string().trim().max(40).optional(), atmId: z.string().trim().max(40).optional(), clDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD').optional(), actionTaken: z.enum(TDS_ACTIONS).optional(),
+}).superRefine((b, ctx) => {
+  if (b.month) {
+    const d = fyQuarterOf(b.month)
+    if (b.fy && b.fy !== d.fy) ctx.addIssue({ code: 'custom', path: ['fy'], message: `${b.month} falls in FY ${d.fy}` })
+    if (b.period && b.period !== d.period) ctx.addIssue({ code: 'custom', path: ['period'], message: `${b.month} falls in ${d.period}` })
+  } else {
+    if (!b.fy) ctx.addIssue({ code: 'custom', path: ['fy'], message: 'Financial year (or month) is required' })
+    if (!b.period) ctx.addIssue({ code: 'custom', path: ['period'], message: 'Period (or month) is required' })
+  }
 })
 /** Upload (CRM / Finance) → franchise + FY mapping → validation → master. A duplicate needs an explicit replacement (old version superseded). */
 tdsRouter.post('/', UPLOAD, validate({ body: uploadBody }), async (req, res) => {
-  const b = req.valid.body
+  const raw = req.valid.body
+  const b = { ...raw, ...(raw.month ? fyQuarterOf(raw.month) : { fy: raw.fy!, period: raw.period! }) }
   const out = await withTransaction(async () => {
     const fr = await Franchise.findOne({ frId: b.frId }, { frId: 1, name: 1, tier: 1, status: 1 }, sess()).lean()
     if (!fr || fr.tier !== 'Franchise') throw badRequest(`Franchise ${b.frId} not found (TDS letters map to a Franchise-tier partner)`, undefined, 'FRANCHISE_NOT_FOUND')
@@ -77,8 +98,10 @@ tdsRouter.post('/', UPLOAD, validate({ body: uploadBody }), async (req, res) => 
     const file0 = await inspectStoredFile(b.fileId, ['application/pdf'])
     if (!file0.typeOk) throw badRequest(`TDS letters must be PDF files — ${file0.typeNote}`, { mimeType: file0.mimeType }, 'PDF_REQUIRED')
     if (!file0.readable) throw badRequest(`The TDS document cannot be read: ${file0.readNote}`, undefined, 'FILE_UNREADABLE')
-    const dup = await TdsDoc.findOne({ frId: b.frId, fy: b.fy, period: b.period, docType: b.docType, status: 'Active' }, null, sess())
-    if (dup && dup.tdsId !== b.replacingId) throw conflict(`An active ${b.docType} for ${b.fy} ${b.period} already exists (${dup.tdsId}) — upload it as a replacement`, 'DUPLICATE_TDS', { existing: dup.tdsId })
+    // monthly letters (client 14.12.2026) are unique per franchise + ATM + month; older quarterly ones per FY + quarter
+    const dupKey = b.month ? { month: b.month, ...(b.atmId ? { atmId: b.atmId } : {}) } : { fy: b.fy, period: b.period, month: { $exists: false } }
+    const dup = await TdsDoc.findOne({ frId: b.frId, docType: b.docType, status: 'Active', ...dupKey }, null, sess())
+    if (dup && dup.tdsId !== b.replacingId) throw conflict(`An active ${b.docType} for ${b.month ?? `${b.fy} ${b.period}`} already exists (${dup.tdsId}) — upload it as a replacement`, 'DUPLICATE_TDS', { existing: dup.tdsId })
     const prev = b.replacingId ? dup : null
     if (b.replacingId && !prev) throw notFound('Active document to replace')
     const ocr = await ocrForFile(b.fileId, 'tds', req)
@@ -92,11 +115,11 @@ tdsRouter.post('/', UPLOAD, validate({ body: uploadBody }), async (req, res) => 
     const now = new Date()
     const [doc] = await TdsDoc.create(
       [{
-        tdsId, frId: b.frId, franchiseName: fr.name, fy: b.fy, period: b.period, docType: b.docType, tdsAmountPaise: b.tdsAmountPaise, file,
+        tdsId, frId: b.frId, franchiseName: fr.name, fy: b.fy, period: b.period, month: b.month, docType: b.docType, tdsAmountPaise: b.tdsAmountPaise, file,
         checks: [
           { label: 'Franchise exists and is a Franchise-tier partner', ok: fr.tier === 'Franchise', note: `${fr.frId} · ${fr.tier}` },
           { label: 'Financial year / period valid', ok: fyValid(b.fy) && (TDS_PERIODS as readonly string[]).includes(b.period), note: `${b.fy} · ${b.period}` },
-          { label: 'No other active document for this franchise, FY, period and type', ok: !dup || dup.tdsId === prev?.tdsId, note: prev ? `Replaces ${prev.tdsId}` : undefined },
+          { label: b.month ? 'No other active document for this franchise, ATM, month and type' : 'No other active document for this franchise, FY, period and type', ok: !dup || dup.tdsId === prev?.tdsId, note: prev ? `Replaces ${prev.tdsId}` : undefined },
           { label: 'File is a readable PDF', ok: file0.typeOk && file0.readable && !file0.truncated, note: file0.readNote ?? `${file0.name ?? ''} (${file0.size ?? 0} bytes)` },
           { label: 'PDF is not password protected (franchise can open it)', ok: !file0.encrypted, note: file0.encrypted ? 'Encrypted PDF' : undefined },
           { label: 'OCR suggestion matches the confirmed values', ok: !mismatches.length, note: mismatches.join('; ') || undefined },

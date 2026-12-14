@@ -145,14 +145,17 @@ async function load(id: string, req?: Request) {
 const LOCKED = (r: ChargebackDoc) => ['Approved', 'Submitted to Bank', 'Closed'].includes(r.status)
 
 /** "Charge Back Dispute Details" extras + "Communication & Remarks" (Sumit's franchise app / CRM web form). */
-const COMMS_KEYS = ['natureOfIncident', 'adjustedAmountPaise', 'hitachiEmailDate', 'emailResponseDate', 'frRemark', 'wlaoRemark'] as const
+const COMMS_KEYS = ['natureOfIncident', 'adjustedAmountPaise', 'hitachiEmailDate', 'emailResponseDate', 'frRemark', 'wlaoRemark', 'sendStatus'] as const
 const commsBody = z.object({
-  natureOfIncident: z.enum([...NATURES_OF_INCIDENT, SF_NATURE_OF_INCIDENT]).optional(),
+  // client 14.12.2026: "+ Add Option" adds a nature of incident, so any short text is accepted (the list is the default set)
+  natureOfIncident: z.string().trim().min(2).max(120).optional(),
   adjustedAmountPaise: z.number().int().min(0).optional(),
   hitachiEmailDate: z.string().trim().max(20).optional(),
   emailResponseDate: z.string().trim().max(20).optional(),
   frRemark: z.string().trim().max(500).optional(),
   wlaoRemark: z.string().trim().max(500).optional(),
+  sendStatus: z.enum(['Send', 'DONE', 'Pending']).optional(),
+  documents: z.array(z.object({ fileId: z.string().max(60), name: z.string().trim().min(1).max(200) })).max(20).optional(),
 })
 type CommsBody = z.infer<typeof commsBody>
 /** Applies the given communication fields; returns the field diff (empty when nothing changed). */
@@ -161,6 +164,15 @@ function applyComms(r: InstanceType<typeof Chargeback>, b: CommsBody) {
   const keys = COMMS_KEYS.filter((k) => b[k] !== undefined && b[k] !== (r as any)[k])
   const diff = keys.map((k) => ({ field: k, from: (r as any)[k], to: b[k] }))
   for (const k of keys) (r as any)[k] = b[k]
+  if (b.documents?.length) {
+    const a = currentActor()
+    const have = new Set((r.documents ?? []).map((d) => d.fileId))
+    const add = b.documents.filter((d) => !have.has(d.fileId)).map((d) => ({ fileId: d.fileId, name: d.name, kind: 'Document', at: new Date(), by: a.name }))
+    if (add.length) {
+      r.documents = [...(r.documents ?? []), ...add]
+      ;(diff as { field: string; from: unknown; to: unknown }[]).push({ field: 'documents', from: undefined, to: add.map((d) => d.name).join(', ') })
+    }
+  }
   return diff
 }
 

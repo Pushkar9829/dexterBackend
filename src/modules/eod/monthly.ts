@@ -161,8 +161,9 @@ export async function monthlyMasterJob() {
   return [await refreshMonthlyMaster(prev), await refreshMonthlyMaster(cur)]
 }
 
-export async function listMonthly(q: { month: string; frId?: string; atmId?: string; page: number; limit: number }) {
-  const f: Record<string, unknown> = { machineType: 'CRM', siteType: { $in: ['FFM', 'SF'] } }
+export async function listMonthly(q: { month: string; frId?: string; atmId?: string; funding?: 'Full Funding' | 'Self Funding'; page: number; limit: number }) {
+  // `funding` (optional): only Full Funding (FFM) or only Self Funding (SF) sites — Sumit's two Monthly EOD tabs
+  const f: Record<string, unknown> = { machineType: 'CRM', siteType: q.funding ? (q.funding === 'Full Funding' ? 'FFM' : 'SF') : { $in: ['FFM', 'SF'] } }
   if (q.frId) f.frId = q.frId
   if (q.atmId) f.atmId = q.atmId.toUpperCase()
   const [sites, total] = await Promise.all([Site.find(f, { siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1 }).sort('atmId').skip((q.page - 1) * q.limit).limit(q.limit).lean(), Site.countDocuments(f)])
@@ -243,6 +244,16 @@ export function saveBalances(siteRef: string, month: string, b: Omit<MonthlyBala
     m.balances = { ...b, at: new Date(), by: a.userId, byName: a.name }
     return 'Monthly balances saved'
   }, 'Monthly EOD balances saved')
+}
+
+/** Remove the month's balance positions ("Delete Record"); the day-wise EOD data and reviews stay. Locked once verified. */
+export function clearBalances(siteRef: string, month: string) {
+  return mutate(siteRef, month, (m) => {
+    lockedGuard(m)
+    if (!m.balances) throw notFound('Monthly EOD record')
+    ;(m as unknown as { balances?: MonthlyBalances }).balances = undefined
+    return 'Monthly balances deleted'
+  }, 'Monthly EOD balances deleted')
 }
 
 export function verifyMonthly(siteRef: string, month: string) {
