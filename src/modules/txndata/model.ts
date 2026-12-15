@@ -25,6 +25,20 @@ export type TxnRecordDoc = {
   revisedIndentPaise?: number
   withdrawalAmountPaise?: number
   loadedAmountPaise?: number
+  /**
+   * client UAT 15.12.2026: card / UPI breakdown entered by the franchise (mobile app) or a CRM Executive. When present,
+   * the totals above are computed from it server-side: withdrawalCount = card + UPI cash count, depositCount = card + UPI
+   * deposit count, amountPaise = card + UPI dispensed, depositAmountPaise = card + UPI deposit amount,
+   * txnCount = withdrawals + deposits + non-cash. Older records keep only the totals (breakdown absent).
+   */
+  cardWithdrawalCount?: number
+  cardWithdrawalAmountPaise?: number
+  cardDepositCount?: number
+  cardDepositAmountPaise?: number
+  upiWithdrawalCount?: number
+  upiWithdrawalAmountPaise?: number
+  upiDepositCount?: number
+  upiDepositAmountPaise?: number
   sourceRef: string
   importBatch?: string
   entryMode: 'Manual' | 'Import'
@@ -63,6 +77,14 @@ const TxnSchema = new Schema<TxnRecordDoc>(
     revisedIndentPaise: { type: Number, min: 0 },
     withdrawalAmountPaise: { type: Number, min: 0 },
     loadedAmountPaise: { type: Number, min: 0 },
+    cardWithdrawalCount: { type: Number, min: 0 },
+    cardWithdrawalAmountPaise: { type: Number, min: 0 },
+    cardDepositCount: { type: Number, min: 0 },
+    cardDepositAmountPaise: { type: Number, min: 0 },
+    upiWithdrawalCount: { type: Number, min: 0 },
+    upiWithdrawalAmountPaise: { type: Number, min: 0 },
+    upiDepositCount: { type: Number, min: 0 },
+    upiDepositAmountPaise: { type: Number, min: 0 },
     sourceRef: String,
     importBatch: { type: String, index: true },
     entryMode: { type: String, enum: ['Manual', 'Import'] },

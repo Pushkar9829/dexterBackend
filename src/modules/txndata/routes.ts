@@ -3,13 +3,21 @@ import { z } from 'zod'
 import { badRequest, notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
-import { assertVisible, frScope, opsGuard, parseTable, sendCsv, tableUpload } from '../opsintel/shared.js'
+import { assertVisible, frScope, isFranchisee, opsGuard, parseTable, sendCsv, tableUpload } from '../opsintel/shared.js'
 import { TxnImportBatch, TxnRecord, TXN_VERIFICATION } from './model.js'
-import { commitImport, createTxn, editTxn, IMPORT_HEADERS, returnTxn, validateImport, verifyTxns } from './service.js'
+import { commitImport, createTxn, editTxn, hasSplit, IMPORT_HEADERS, returnTxn, TXN_SPLIT, validateImport, verifyTxns } from './service.js'
 
 export const txnRouter = Router()
 const VIEW = opsGuard('Transaction Data', ['View', 'View Own'])
 const WRITE = opsGuard('Transaction Data', ['Create']) // CRM Executive / Admin; Finance & Operations view only
+/**
+ * client UAT 15.12.2026 ("both can entry – Mobile app franchise & CRM Executive"): the day's TXN data is entered by the
+ * franchise in the mobile app (own mapped sites only, enforced in createTxn) or by a CRM Executive on its behalf.
+ * A franchise user needs Create or View Own on Transaction Data; everyone else needs Create. Edit / verify / return /
+ * import stay CRM / Admin.
+ */
+const FR_ENTRY = opsGuard('Transaction Data', ['Create', 'View Own'])
+const ENTRY = (req: any, res: any, next: any) => (isFranchisee(req) ? FR_ENTRY(req, res, next) : WRITE(req, res, next))
 
 const listQuery = paginationQuery.extend({
   atmId: z.string().trim().toUpperCase().optional(), siteId: z.string().trim().optional(), frId: z.string().trim().optional(), month: z.string().regex(/^\d{4}-\d{2}$/).optional(),
@@ -32,8 +40,18 @@ txnRouter.get('/export.csv', opsGuard('Transaction Data', ['View', 'Control']), 
   sendCsv(res, 'transaction-data', [
     { key: 'txnId', label: 'Record ID' }, { key: 'siteId', label: 'Site ID' }, { key: 'atmId', label: 'ATM ID' }, { key: 'franchiseName', label: 'Franchise' }, { key: 'funding', label: 'Funding Model' },
     { key: 'txnDate', label: 'Date' }, { key: 'txnCount', label: 'Txn count' }, { key: 'withdrawalCount', label: 'Withdrawals' }, { key: 'depositCount', label: 'Deposits' }, { key: 'nonFinancialCount', label: 'Non-financial' },
-    { key: 'amount', label: 'Amount (INR)' }, { key: 'sourceRef', label: 'Source' }, { key: 'importBatch', label: 'Batch' }, { key: 'entryMode', label: 'Mode' }, { key: 'verification', label: 'Verification' }, { key: 'verifiedByName', label: 'Verified by' }, { key: 'createdByName', label: 'Created by' },
-  ], rows.map((r) => ({ ...r, amount: (r.amountPaise / 100).toFixed(2) })))
+    { key: 'amount', label: 'Amount (INR)' }, { key: 'depositAmount', label: 'Deposit amount (INR)' },
+    { key: 'cardWithdrawalCount', label: 'Card withdrawal cash count' }, { key: 'cardWithdrawalAmount', label: 'Card withdrawal dispense amount (INR)' }, { key: 'cardDepositCount', label: 'Card deposit count' }, { key: 'cardDepositAmount', label: 'Card deposit amount (INR)' },
+    { key: 'upiWithdrawalCount', label: 'UPI withdrawal cash count' }, { key: 'upiWithdrawalAmount', label: 'UPI withdrawal dispense amount (INR)' }, { key: 'upiDepositCount', label: 'UPI deposit count' }, { key: 'upiDepositAmount', label: 'UPI deposit amount (INR)' },
+    { key: 'issuedIndent', label: 'Issued indent / settlement (INR)' }, { key: 'revisedIndent', label: 'Revised indent (INR)' }, { key: 'withdrawalAmount', label: 'Withdrawal amount (INR)' }, { key: 'loadedAmount', label: 'Loaded amount (INR)' },
+    { key: 'sourceRef', label: 'Source' }, { key: 'importBatch', label: 'Batch' }, { key: 'entryMode', label: 'Mode' }, { key: 'verification', label: 'Verification' }, { key: 'verifiedByName', label: 'Verified by' }, { key: 'createdByName', label: 'Created by' },
+  ], rows.map((r) => {
+    const rs = (p?: number) => (p == null ? '' : (p / 100).toFixed(2))
+    return {
+      ...r, amount: rs(r.amountPaise), depositAmount: rs(r.depositAmountPaise), cardWithdrawalAmount: rs(r.cardWithdrawalAmountPaise), cardDepositAmount: rs(r.cardDepositAmountPaise),
+      upiWithdrawalAmount: rs(r.upiWithdrawalAmountPaise), upiDepositAmount: rs(r.upiDepositAmountPaise), issuedIndent: rs(r.issuedIndentPaise), revisedIndent: rs(r.revisedIndentPaise), withdrawalAmount: rs(r.withdrawalAmountPaise), loadedAmount: rs(r.loadedAmountPaise),
+    }
+  }))
 })
 
 /** Per-ATM totals for one day (frontend TxnDataDaily). */
@@ -53,11 +71,12 @@ txnRouter.get('/monthly', VIEW, validate({ query: z.object({ month: z.string().r
       $group: {
         _id: '$atmId', siteId: { $first: '$siteId' }, frId: { $first: '$frId' }, franchiseName: { $first: '$franchiseName' }, funding: { $first: '$funding' }, days: { $sum: 1 },
         txnCount: { $sum: '$txnCount' }, withdrawalCount: { $sum: '$withdrawalCount' }, depositCount: { $sum: '$depositCount' }, nonFinancialCount: { $sum: '$nonFinancialCount' }, amountPaise: { $sum: '$amountPaise' },
+        depositAmountPaise: { $sum: { $ifNull: ['$depositAmountPaise', 0] } },
         verifiedDays: { $sum: { $cond: [{ $eq: ['$verification', 'Verified'] }, 1, 0] } },
       },
     },
     { $sort: { _id: 1 } },
-    { $project: { _id: 0, atmId: '$_id', siteId: 1, frId: 1, franchiseName: 1, funding: 1, days: 1, txnCount: 1, withdrawalCount: 1, depositCount: 1, nonFinancialCount: 1, amountPaise: 1, verifiedDays: 1 } },
+    { $project: { _id: 0, atmId: '$_id', siteId: 1, frId: 1, franchiseName: 1, funding: 1, days: 1, txnCount: 1, withdrawalCount: 1, depositCount: 1, nonFinancialCount: 1, amountPaise: 1, depositAmountPaise: 1, verifiedDays: 1 } },
   ])
   res.json({ month: req.valid.query.month, items })
 })
@@ -85,13 +104,17 @@ txnRouter.post('/import', WRITE, tableUpload.single('file'), validate({ query: z
   res.status(201).json({ batch, summary })
 })
 
+const cnt = z.number().int().min(0)
+const splitShape = Object.fromEntries(TXN_SPLIT.map((k) => [k, cnt.optional()])) as Record<(typeof TXN_SPLIT)[number], z.ZodOptional<typeof cnt>>
 const txnBody = z.object({
-  atmOrSite: z.string().trim().min(1), txnDate: zIsoDate, txnCount: z.number().int().min(0), withdrawalCount: z.number().int().min(0).optional(), depositCount: z.number().int().min(0).optional(),
-  nonFinancialCount: z.number().int().min(0).optional(), amountPaise: z.number().int().min(0), sourceRef: z.string().max(200).optional(),
+  ...splitShape,
+  atmOrSite: z.string().trim().min(1), txnDate: zIsoDate, txnCount: z.number().int().min(0).optional(), withdrawalCount: z.number().int().min(0).optional(), depositCount: z.number().int().min(0).optional(),
+  nonFinancialCount: z.number().int().min(0).optional(), amountPaise: z.number().int().min(0).optional(), sourceRef: z.string().max(200).optional(),
   depositAmountPaise: z.number().int().min(0).optional(), issuedIndentPaise: z.number().int().min(0).optional(), revisedIndentPaise: z.number().int().min(0).optional(), withdrawalAmountPaise: z.number().int().min(0).optional(), loadedAmountPaise: z.number().int().min(0).optional(),
-})
-txnRouter.post('/', WRITE, validate({ body: txnBody }), async (req, res) => {
-  res.status(201).json(await createTxn(req.valid.body))
+}).refine((b) => hasSplit(b) || (b.txnCount !== undefined && b.amountPaise !== undefined), { message: 'Enter the card / UPI breakdown, or the total transaction count and amount', path: ['txnCount'] })
+txnRouter.post('/', ENTRY, validate({ body: txnBody }), async (req, res) => {
+  const fr = isFranchisee(req)
+  res.status(201).json(await createTxn(req.valid.body, fr ? { frId: req.auth!.franchiseId ?? '__no_franchise__', channel: 'franchise app' } : { channel: 'web' }))
 })
 
 txnRouter.post('/verify', WRITE, validate({ body: z.object({ ids: z.array(z.string()).min(1).max(1000) }) }), async (req, res) => {
@@ -105,6 +128,7 @@ txnRouter.get('/:txnId', VIEW, async (req, res) => {
 })
 
 const editBody = z.object({
+  ...splitShape,
   reason: z.string().trim().min(3).max(500), txnDate: zIsoDate.optional(), txnCount: z.number().int().min(0).optional(), withdrawalCount: z.number().int().min(0).optional(), depositCount: z.number().int().min(0).optional(),
   nonFinancialCount: z.number().int().min(0).optional(), amountPaise: z.number().int().min(0).optional(), sourceRef: z.string().max(200).optional(),
   depositAmountPaise: z.number().int().min(0).optional(), issuedIndentPaise: z.number().int().min(0).optional(), revisedIndentPaise: z.number().int().min(0).optional(), withdrawalAmountPaise: z.number().int().min(0).optional(), loadedAmountPaise: z.number().int().min(0).optional(),

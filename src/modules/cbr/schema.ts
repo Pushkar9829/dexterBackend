@@ -40,6 +40,10 @@ export type VersionEntry = { version: number; at: Date; by: string; byName: stri
 export type StatusLog = { at: Date; by: string; status: string; note?: string }
 export type DocHistory = { at: Date; by: string; name: string; fileId: string; action: 'Uploaded' | 'Replaced' | 'Deleted'; reason?: string }
 
+/** UAT 15.12.2026: upper box of the daily form. */
+export const BOX_TYPES = ['Axis Indent', 'WLA Account'] as const
+export type BoxType = (typeof BOX_TYPES)[number]
+
 export type CashRecordDoc = SiteSnapshot & {
   recordId: string
   kind: CashKind
@@ -59,6 +63,12 @@ export type CashRecordDoc = SiteSnapshot & {
   lastDayTxnAmountPaise?: number
   withdrawalIndent?: string
   cashDetails?: CashDetails
+  // UAT 15.12.2026 upper box type: Axis Indent Based (default) or WLA Account Based (opening balance, given
+  // settlement, closing balance — the closing balance is the ATM's next-day opening balance)
+  boxType?: BoxType
+  boxOpeningBalancePaise?: number
+  givenSettlementPaise?: number
+  closingBalancePaise?: number
   documents: DocRef[]
   docHistory: DocHistory[]
   status: CashStatus
@@ -96,6 +106,10 @@ export function cashRecordSchema() {
       lastDayTxnAmountPaise: Number,
       withdrawalIndent: String,
       cashDetails: Schema.Types.Mixed,
+      boxType: { type: String, enum: BOX_TYPES },
+      boxOpeningBalancePaise: Number,
+      givenSettlementPaise: Number,
+      closingBalancePaise: Number,
       documents: [new Schema(DocSchemaDef, { _id: false })],
       docHistory: [{ _id: false, at: Date, by: String, name: String, fileId: String, action: String, reason: String }],
       status: { type: String, enum: CASH_STATUSES, default: 'Draft', index: true },

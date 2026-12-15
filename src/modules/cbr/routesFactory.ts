@@ -5,7 +5,7 @@ import { paginationQuery } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { blockFranchisee } from '../../middleware/rbac.js'
 import { assertOps, hasOps, requireOps } from '../opsperm/middleware.js'
-import { CASH_DETAIL_KEYS, CASH_DETAIL_TYPES, CASH_STATUSES, DENOS } from './schema.js'
+import { BOX_TYPES, CASH_DETAIL_KEYS, CASH_DETAIL_TYPES, CASH_STATUSES, DENOS } from './schema.js'
 import { CORRECTABLE, type CashEngine } from './engine.js'
 import { ACK_TEXT, ACK_VERSION, checkSiteFor, zAck, zDate, zPaise } from './shared.js'
 
@@ -27,6 +27,11 @@ const baseInput = {
   lastDayTxnAmountPaise: zPaise.nullable().optional(),
   withdrawalIndent: z.string().trim().max(60).optional(),
   cashDetails: z.record(z.enum(CASH_DETAIL_KEYS), z.array(z.number().int().nonnegative().max(1_000_000).nullable()).length(CASH_DETAIL_TYPES.length)).optional(),
+  // UAT 15.12.2026 upper box: Axis Indent Based | WLA Account Based (opening balance, given settlement, closing balance)
+  boxType: z.enum(BOX_TYPES).optional(),
+  boxOpeningBalancePaise: zPaise.nullable().optional(),
+  givenSettlementPaise: zPaise.nullable().optional(),
+  closingBalancePaise: zPaise.nullable().optional(),
   fileIds: z.array(z.string().min(1).max(40)).max(20).optional(),
 }
 const createBody = z.object({ atmId: z.string().trim().min(1).max(40), ...baseInput, onBehalfOfFranchise: z.boolean().optional() }).strict()
@@ -40,6 +45,7 @@ const listQuery = paginationQuery.extend({
   to: zDate.optional(),
   locked: z.enum(['true', 'false']).transform((v) => v === 'true').optional(),
 })
+const openingQuery = z.object({ atmId: z.string().trim().min(1).max(40), date: zDate })
 const reason = z.object({ reason: z.string().trim().min(3).max(500) })
 const remark = z.object({ remark: z.string().trim().max(500).optional() })
 const idParam = z.object({ id: z.string().min(3).max(40) })
@@ -59,6 +65,10 @@ export function makeCashStaffRouter(eng: CashEngine) {
   r.get('/check-site', requireOps(mod, 'View'), validate({ query: z.object({ atmId: z.string().trim().min(1).max(40) }) }), async (req, res) => {
     const { snap } = await checkSiteFor(mod, req.valid.query.atmId)
     res.json({ ok: true, site: snap })
+  })
+  // UAT 15.12.2026: next-day opening balance auto-fetch (previous entry's closing balance) + the site's default box type
+  r.get('/opening-balance', requireOps(mod, 'View'), validate({ query: openingQuery }), async (req, res) => {
+    res.json(await eng.openingFor(req.valid.query.atmId, req.valid.query.date))
   })
   r.get('/records', requireOps(mod, 'View'), validate({ query: listQuery }), async (req, res) => {
     res.json(await eng.list(req.valid.query, {}))
@@ -138,6 +148,9 @@ export function makeCashSelfRouter(eng: CashEngine) {
   })
   r.get('/records/:id', requireOps(mod, 'View Own'), validate({ params: idParam }), async (req, res) => {
     res.json(await eng.get(req.valid.params.id, own(req)))
+  })
+  r.get('/opening-balance', requireOps(mod, 'Create'), validate({ query: openingQuery }), async (req, res) => {
+    res.json(await eng.openingFor(req.valid.query.atmId, req.valid.query.date, own(req)))
   })
   r.get('/check-site', requireOps(mod, 'Create'), validate({ query: z.object({ atmId: z.string().trim().min(1).max(40) }) }), async (req, res) => {
     const { snap } = await checkSiteFor(mod, req.valid.query.atmId)

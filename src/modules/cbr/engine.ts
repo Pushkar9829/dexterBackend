@@ -13,7 +13,7 @@ import { plain } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
 import type { WfModule } from '../workflow/model.js'
 import { assertIndependentApprover, assertNotOwnRecord, emitWorkflow, getConfig } from '../workflow/service.js'
-import { CASH_STATUSES, denominationsPaise, type CashChannel, type CashDetails, type CashRecordDoc, type CashStatus, type Denomination } from './schema.js'
+import { CASH_STATUSES, denominationsPaise, type BoxType, type CashChannel, type CashDetails, type CashRecordDoc, type CashStatus, type Denomination } from './schema.js'
 import { findCashSubmission, markSubmissionUsed } from './indentSubmissions.js'
 import { checkSiteFor, docRefs, KIND_META, makeAck, type AckLang, type CashKind } from './shared.js'
 
@@ -35,9 +35,13 @@ export type CashInput = {
   lastDayTxnAmountPaise?: number | null
   withdrawalIndent?: string
   cashDetails?: CashDetails
+  boxType?: BoxType
+  boxOpeningBalancePaise?: number | null
+  givenSettlementPaise?: number | null
+  closingBalancePaise?: number | null
 }
 /** Optional web-form fields (Sumit's build); null clears a number. */
-const EXTRA_KEYS = ['eodTime', 'craName', 'lastDayTxnCount', 'lastDayTxnAmountPaise', 'withdrawalIndent', 'cashDetails'] as const
+const EXTRA_KEYS = ['eodTime', 'craName', 'lastDayTxnCount', 'lastDayTxnAmountPaise', 'withdrawalIndent', 'cashDetails', 'boxType', 'boxOpeningBalancePaise', 'givenSettlementPaise', 'closingBalancePaise'] as const
 const extrasOf = (input: Partial<CashInput>) => Object.fromEntries(EXTRA_KEYS.filter((k) => input[k] !== undefined).map((k) => [k, input[k] ?? undefined]))
 export type CorrectableKey = 'date' | 'lastDate' | 'amountPaise' | 'dailyIndentPaise' | 'cashWithdrawalPaise' | 'openingBalancePaise' | 'remarks' | 'formName'
 export const CORRECTABLE: { key: CorrectableKey; label: string; num?: boolean; kinds?: CashKind[] }[] = [
@@ -54,8 +58,11 @@ const editable = (s: CashStatus) => s === 'Draft' || s === 'Returned for Correct
 const ACTIVE_FOR_DUP: CashStatus[] = ['Pending Verification', 'Returned for Correction', 'Pending Approval', 'Approved']
 
 /** Fields captured in a version snapshot (controlled-correction history). */
-const SNAP_KEYS = ['formName', 'date', 'lastDate', 'amountPaise', 'denominations', 'dailyIndentPaise', 'cashWithdrawalPaise', 'openingBalancePaise', 'remarks', 'eodTime', 'craName', 'lastDayTxnCount', 'lastDayTxnAmountPaise', 'withdrawalIndent', 'cashDetails', 'documents'] as const
+const SNAP_KEYS = ['formName', 'date', 'lastDate', 'amountPaise', 'denominations', 'dailyIndentPaise', 'cashWithdrawalPaise', 'openingBalancePaise', 'remarks', 'eodTime', 'craName', 'lastDayTxnCount', 'lastDayTxnAmountPaise', 'withdrawalIndent', 'cashDetails', 'boxType', 'boxOpeningBalancePaise', 'givenSettlementPaise', 'closingBalancePaise', 'documents'] as const
 const snapshot = (r: CashRecordDoc) => plain(Object.fromEntries(SNAP_KEYS.map((k) => [k, (r as any)[k]])))
+
+/** UAT 15.12.2026: default upper box type of a site — WLA account mapping → WLA Account Based, else Axis Indent Based. */
+export const boxTypeOfSite = (site: { account?: { type?: string } | null }): BoxType => (String(site.account?.type ?? '').toUpperCase() === 'WLA' ? 'WLA Account' : 'Axis Indent')
 
 export type ListQuery = PaginationQuery & { status?: string; frId?: string; atmId?: string; siteId?: string; from?: string; to?: string; locked?: boolean }
 
@@ -92,8 +99,10 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
   async function createDraft(input: CashInput, opts: { channel: CashChannel; franchiseId?: string }) {
     return withTransaction(async () => {
       const actor = currentActor()
-      const { snap } = await checkSiteFor(kind, input.atmId, label)
+      const { snap, site } = await checkSiteFor(kind, input.atmId, label)
       if (opts.franchiseId && snap.frId !== opts.franchiseId) throw forbidden('This ATM belongs to another franchise.', 'NOT_OWN_FRANCHISE')
+      // UAT 15.12.2026: the upper box type defaults from the site's account mapping (WLA account → WLA Account Based)
+      if (!input.boxType) input = { ...input, boxType: boxTypeOfSite(site) }
       const year = input.date.slice(0, 4)
       const recordId = await nextId(`${meta.prefix}-${year}`, 4, 1000)
       const docs = await docRefs(input.fileIds ?? [], actor, `${kind.replace(/\s+/g, '')}Record`)
@@ -410,7 +419,23 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
     }
   }
 
-  return { kind, meta, model: M, load, createDraft, updateDraft, submit, verify, returnForCorrection, approve, reject, correct, docAction, list, get, summary, daily, consolidated }
+  /** UAT 15.12.2026 (WLA Account Based box): the ATM's opening balance for a date = the closing balance of its latest
+   *  earlier entry (any status except Rejected). Also returns the site's default box type for the form. */
+  async function openingFor(atmRef: string, date: string, scope: { frId?: string } = {}) {
+    const { site, snap } = await checkSiteFor(kind, atmRef, label)
+    if (scope.frId && snap.frId !== scope.frId) throw forbidden('This ATM belongs to another franchise.', 'NOT_OWN_FRANCHISE')
+    const prev = await M.findOne(
+      { atmId: snap.atmId, date: { $lt: date }, status: { $ne: 'Rejected' }, closingBalancePaise: { $type: 'number' } },
+      { recordId: 1, date: 1, closingBalancePaise: 1 },
+      sess(),
+    ).sort({ date: -1, createdAt: -1 }).lean()
+    return {
+      atmId: snap.atmId, date, boxType: boxTypeOfSite(site),
+      openingBalancePaise: prev?.closingBalancePaise ?? null, fromRecordId: prev?.recordId ?? null, fromDate: prev?.date ?? null,
+    }
+  }
+
+  return { openingFor, kind, meta, model: M, load, createDraft, updateDraft, submit, verify, returnForCorrection, approve, reject, correct, docAction, list, get, summary, daily, consolidated }
 }
 export type CashEngine = ReturnType<typeof makeCashEngine>
 export type { Actor }
