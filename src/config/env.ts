@@ -110,9 +110,13 @@ const EnvSchema = z
     /** Audit-log retention in days; 0 → use the security policy value (security_settings.auditRetentionDays). */
     AUDIT_RETENTION_DAYS: z.coerce.number().int().min(0).default(0),
     AUDIT_RETENTION_CRON: z.string().default('30 2 * * *'),
-    /** Reminders sent during a chargeback's 24-hour franchise response window (0 = off). */
-    CHARGEBACK_REMINDERS_FRANCHISE: z.coerce.number().int().min(0).max(24).default(3),
+    /** Reminders sent during a chargeback's 24-hour franchise response window (0 = off). 7 → one every 3 h (+3 h … +21 h). */
+    CHARGEBACK_REMINDERS_FRANCHISE: z.coerce.number().int().min(0).max(24).default(7),
     CHARGEBACK_REMINDERS_CRM: z.coerce.number().int().min(0).max(24).default(2),
+    /** Daily digest of approved CBR / Cash Loading entries to each franchise (+ CBR to the designated e-mail IDs), IST cron. */
+    CBR_DAILY_DIGEST_CRON: z.string().default('0 21 * * *'),
+    /** Seed of Setup › Notifications › "CBR daily digest" recipients (comma-separated e-mails); edited by Admin afterwards. */
+    CBR_DAILY_DIGEST_RECIPIENTS: z.string().default(''),
   })
   .superRefine((e, ctx) => {
     const issue = (path: string, message: string) => ctx.addIssue({ code: 'custom', path: [path], message })

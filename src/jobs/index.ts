@@ -19,6 +19,7 @@ import { monthlyMasterJob } from '../modules/eod/monthly.js'
 import { pollMailbox } from '../modules/disputes/mailbox.js'
 import { overLimitAlerts } from '../modules/finance/clfLimit.js'
 import { ticketOverdueJob } from '../modules/complaints/service.js'
+import { runCashDailyDigest } from '../modules/cbr/dailyDigest.js'
 
 /** Run a job body, logging (never throwing). */
 const safe = (name: string, fn: () => Promise<unknown>) => async () => {
@@ -93,8 +94,10 @@ export function startJobs() {
     cron.schedule('45 23 * * *', safe('eod.monthlyMaster', () => monthlyMasterJob()), { timezone: 'Asia/Kolkata' }),
     cron.schedule('*/15 * * * *', safe('disputes.pollMailbox', () => pollMailbox())),
     cron.schedule('*/15 * * * *', safe('complaints.ticketOverdue', () => ticketOverdueJob())), // no ticket no. 4 h after raising -> alert CRM
+    // UAT 14.12.2026: approved CBR / Cash Loading entries of the day e-mailed to each franchise (+ CBR to the designated IDs)
+    cron.schedule(env.CBR_DAILY_DIGEST_CRON, safe('cbr.dailyDigest', () => runCashDailyDigest()), { timezone: 'Asia/Kolkata' }),
   ]
-  logger.info({ escalation: env.ESCALATION_CRON }, 'background jobs started')
+  logger.info({ escalation: env.ESCALATION_CRON, cbrDailyDigest: env.CBR_DAILY_DIGEST_CRON }, 'background jobs started')
 }
 
 export async function stopJobs() {

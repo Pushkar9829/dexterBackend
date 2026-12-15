@@ -21,6 +21,7 @@ import { Chargeback, FailedTxnDispute } from '../disputes/model.js'
 import { HampRow, RpRoll } from '../opsintel/model.js'
 import { opsIntelRouter } from '../opsintel/routes.js'
 import { aiRunsRouter } from '../opsintel/aiRuns.js'
+import { rpSelfRouter } from '../opsintel/rpSelf.js'
 import { fundingOf, maskTail } from '../opsintel/shared.js'
 import { tdsRouter } from '../tds/routes.js'
 import { TdsDoc } from '../tds/model.js'
@@ -44,6 +45,7 @@ export function mount(api: Router): void {
   api.use('/courier', blockFranchisee, courierRouter)
   api.use('/ops-intel/ai-runs', blockFranchisee, aiRunsRouter) // §15.3 AI audit trail (AI Overview View)
   api.use('/ops-intel', blockFranchisee, opsIntelRouter)
+  api.use('/my/rp-rolls', rpSelfRouter) // franchise app: request RP rolls for own ATMs + follow status (the /my router limits /my/* to Franchisee)
   startOpsBJobs()
 }
 

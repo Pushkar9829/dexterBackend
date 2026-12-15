@@ -30,7 +30,7 @@ describe('setup config: read (seeded on first read)', () => {
     expect((await api().get(`${S}/escalation-contacts`).set(auth(mis))).body.total).toBe(9)
     expect((await api().get(`${S}/org-units`).set(auth(fin))).body.total).toBe(10)
     const sch = await api().get(`${S}/notification-schedules`).set(auth(ops))
-    expect(sch.body.items.map((s: any) => [s.key, s.perDay, s.times.length])).toEqual([['chargeback_crm', 2, 2], ['chargeback_franchise', 3, 3]])
+    expect(sch.body.items.map((s: any) => [s.key, s.perDay, s.times.length])).toEqual([['chargeback_crm', 2, 2], ['chargeback_franchise', 7, 7]])
     expect((await api().get(`${S}/meta`).set(auth(ops))).body.orgRoot).toBe('Dexter India Ltd')
     expect((await api().get(`${S}/sla-rules`).set(auth(frUser))).status).toBe(403)
     expect((await api().get(`${S}/sla-rules`)).status).toBe(401)
@@ -62,7 +62,7 @@ describe('setup config: read (seeded on first read)', () => {
     const c = await api().get(`${S}/escalation-contacts/export.csv`).query({ level: 4 }).set(auth(ops))
     expect(c.text).toContain('Level 4')
     expect(c.text).toContain('Direct Call; Priority Email; SMS')
-    expect((await api().get(`${S}/notification-schedules/export.csv`).set(auth(ops))).text).toContain('10:00 / 14:00 / 18:00')
+    expect((await api().get(`${S}/notification-schedules/export.csv`).set(auth(ops))).text).toContain('03:00 / 06:00 / 09:00 / 12:00 / 15:00 / 18:00 / 21:00')
   })
 })
 
@@ -232,7 +232,7 @@ describe('setup config: organisation units', () => {
 
 describe('setup config: notification schedules drive the chargeback reminder job', () => {
   it('validates and audits; the reminder job uses the stored per-day count', async () => {
-    expect(await storedReminderPlan()).toEqual({ franchise: 3, crm: 2 }) // seeded from env
+    expect(await storedReminderPlan()).toEqual({ franchise: 7, crm: 2 }) // seeded from env
     expect((await api().patch(`${S}/notification-schedules/chargeback_franchise`).set(auth(ops)).send({ perDay: 1, times: ['12:00'] })).status).toBe(403)
     expect((await api().patch(`${S}/notification-schedules/chargeback_franchise`).set(auth(admin)).send({ perDay: 2, times: ['12:00'] })).status).toBe(400)
     expect((await api().patch(`${S}/notification-schedules/chargeback_franchise`).set(auth(admin)).send({ perDay: 2, times: ['12:00', '12:00'] })).status).toBe(400)

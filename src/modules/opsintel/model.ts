@@ -24,6 +24,12 @@ export type RpRollDoc = {
   remarks: string
   documentFileId?: string
   createdBy: string
+  /** Who raised it: CRM dispatch entry on the web, or a franchise request from the app (client UAT sheet 14.12.2026). */
+  source?: 'CRM' | 'Franchise App'
+  /** Franchise request (source 'Franchise App'): date asked, by whom, and the franchise's note. */
+  requestedDate?: string
+  requestedBy?: string
+  requestNote?: string
   /** Soft delete (admin): kept for audit, hidden from lists. */
   deleted?: boolean
   deletedAt?: Date
@@ -53,6 +59,10 @@ const RpSchema = new Schema<RpRollDoc>(
     remarks: String,
     documentFileId: String,
     createdBy: String,
+    source: { type: String, enum: ['CRM', 'Franchise App'] },
+    requestedDate: String,
+    requestedBy: String,
+    requestNote: String,
     deleted: { type: Boolean, default: false, index: true },
     deletedAt: Date,
     deletedBy: String,

@@ -65,11 +65,16 @@ export function defaultTimes(n: number, preset: string[]): string[] {
 /** Keys the reminder job reads: chargeback_franchise → franchise reminders, chargeback_crm → CRM reminders. */
 export const SCHEDULE_KEYS = ['chargeback_franchise', 'chargeback_crm'] as const
 export type ScheduleKey = (typeof SCHEDULE_KEYS)[number]
+/** Franchise reference times for the default 7/day (one every 3 h, like the +3 h … +21 h slots of the 24 h window). */
+export const FRANCHISE_EVERY_3H_TIMES = ['03:00', '06:00', '09:00', '12:00', '15:00', '18:00', '21:00']
+/** The franchise schedule seeded before the every-3-hours default (ensureDefaults upgrades it if never edited). */
+export const LEGACY_FRANCHISE_SCHEDULE = { perDay: 3, times: ['10:00', '14:00', '18:00'] } as const
 export function defaultSchedules(): Omit<NotificationScheduleDoc, 'updatedBy'>[] {
   const fr = env.CHARGEBACK_REMINDERS_FRANCHISE
   const crm = env.CHARGEBACK_REMINDERS_CRM
+  const frPreset = fr === LEGACY_FRANCHISE_SCHEDULE.perDay ? [...LEGACY_FRANCHISE_SCHEDULE.times] : FRANCHISE_EVERY_3H_TIMES
   return [
-    { key: 'chargeback_franchise', label: 'Chargeback – Franchise response reminders (within 24 h)', perDay: fr, times: defaultTimes(fr, ['10:00', '14:00', '18:00']) },
+    { key: 'chargeback_franchise', label: 'Chargeback – Franchise response reminders (within 24 h)', perDay: fr, times: defaultTimes(fr, frPreset) },
     { key: 'chargeback_crm', label: 'Chargeback – CRM Operations verification reminders', perDay: crm, times: defaultTimes(crm, ['11:00', '17:00']) },
   ]
 }

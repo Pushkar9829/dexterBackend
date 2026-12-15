@@ -6,11 +6,12 @@ import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { escapeRegex } from '../../lib/pagination.js'
+import { env } from '../../config/env.js'
 import { audit } from '../audit/service.js'
 import type { WfModule } from '../workflow/model.js'
 import { DEFAULT_ESCALATION_CONTACTS, DEFAULT_ORG_UNITS, DEFAULT_SLA_RULES, defaultSchedules, type ScheduleKey } from './defaults.js'
 import {
-  EscalationContact, NotificationSchedule, ORG_ROOT, OrgUnit, SetupSeedMark, SlaRule,
+  EscalationContact, NotificationRecipients, NotificationSchedule, ORG_ROOT, OrgUnit, SetupSeedMark, SlaRule, type RecipientKey,
   type EscalationContactDoc, type NotificationScheduleDoc, type OrgUnitDoc, type SlaRuleDoc,
 } from './model.js'
 
@@ -267,4 +268,43 @@ export async function storedReminderPlan(): Promise<{ franchise: number; crm: nu
   const fallback = Object.fromEntries(defaultSchedules().map((s) => [s.key, s.perDay]))
   const of = (k: ScheduleKey) => rows.find((r) => r.key === k)?.perDay ?? fallback[k] ?? 0
   return { franchise: of('chargeback_franchise'), crm: of('chargeback_crm') }
+}
+
+// ── Notification recipients (designated e-mail IDs) ─────────────────────
+const RECIPIENT_LABELS: Record<RecipientKey, string> = {
+  cbr_daily_recipients: 'CBR (Full Funding) – daily approved digest: designated e-mail IDs (WLA operator / internal)',
+}
+const normEmails = (xs: string[]) => [...new Set(xs.map((x) => x.trim().toLowerCase()).filter(Boolean))]
+/** Rows exist from the first read on: inserted once with the env seed (CBR_DAILY_DIGEST_RECIPIENTS), then Admin-owned. */
+export async function readyRecipients() {
+  const seed: Record<RecipientKey, string[]> = { cbr_daily_recipients: normEmails(env.CBR_DAILY_DIGEST_RECIPIENTS.split(/[,;\s]+/)) }
+  for (const key of Object.keys(RECIPIENT_LABELS) as RecipientKey[])
+    await NotificationRecipients.updateOne({ key }, { $setOnInsert: { key, label: RECIPIENT_LABELS[key], emails: seed[key], updatedBy: 'System' } }, { upsert: true }).catch((err: any) => {
+      if (err?.code !== 11000) throw err // concurrent first reads: the other one inserted it
+    })
+}
+export async function listRecipients() {
+  await readyRecipients()
+  return NotificationRecipients.find({}, HIDE).sort('key').lean()
+}
+export async function updateRecipients(key: string, emails: string[]) {
+  await readyRecipients()
+  return withTransaction(async () => {
+    const doc = await NotificationRecipients.findOne({ key }, null, sess())
+    if (!doc) throw notFound('Notification recipients')
+    const next = normEmails(emails)
+    const bad = next.filter((e) => !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e))
+    if (bad.length) throw badRequest(`Invalid e-mail address: ${bad.join(', ')}`, { field: 'emails' }, 'INVALID_ADDRESS')
+    const before = doc.toObject()
+    doc.emails = next
+    doc.updatedBy = by()
+    await doc.save(sess())
+    await audit({ category: 'workflow', entity: 'NotificationRecipients', ref: key, action: 'Notification recipients updated', before, after: doc.toObject(), detail: `[${before.emails.join(', ')}] → [${next.join(', ')}]` })
+    return out(doc.toObject())
+  })
+}
+/** Designated e-mail IDs for a system-generated mail (read by the jobs). */
+export async function recipientsFor(key: RecipientKey): Promise<string[]> {
+  await readyRecipients()
+  return (await NotificationRecipients.findOne({ key }, { emails: 1 }).lean())?.emails ?? []
 }

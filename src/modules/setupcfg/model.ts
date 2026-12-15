@@ -146,6 +146,22 @@ const NotificationScheduleSchema = new Schema<NotificationScheduleDoc>(
 )
 export const NotificationSchedule = mongoose.model<NotificationScheduleDoc>('NotificationSchedule', NotificationScheduleSchema, 'setup_notification_schedules')
 
+// ── Notification recipients (designated e-mail IDs of system-generated mails, edited by Admin) ──
+/** cbr_daily_recipients → the daily approved-CBR digest (cbr/dailyDigest.ts) also goes to these addresses. */
+export const RECIPIENT_KEYS = ['cbr_daily_recipients'] as const
+export type RecipientKey = (typeof RECIPIENT_KEYS)[number]
+export type NotificationRecipientsDoc = { key: RecipientKey; label: string; emails: string[]; updatedBy?: string; updatedAt?: Date }
+const NotificationRecipientsSchema = new Schema<NotificationRecipientsDoc>(
+  {
+    key: { type: String, enum: RECIPIENT_KEYS, required: true, unique: true },
+    label: { type: String, required: true },
+    emails: { type: [String], default: [] },
+    updatedBy: String,
+  },
+  { versionKey: false, timestamps: true },
+)
+export const NotificationRecipients = mongoose.model<NotificationRecipientsDoc>('NotificationRecipients', NotificationRecipientsSchema, 'setup_notification_recipients')
+
 /** One marker per collection: defaults are inserted once (first read), never again after deletes. */
 const SeedMarkSchema = new Schema<{ _id: string; at: Date }>({ _id: String, at: Date }, { versionKey: false })
 export const SetupSeedMark = mongoose.model('SetupSeedMark', SeedMarkSchema, 'setup_seed_marks')

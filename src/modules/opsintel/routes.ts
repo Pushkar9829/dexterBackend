@@ -193,7 +193,8 @@ opsIntelRouter.post('/rp-rolls/bulk', RP_WRITE, validate({ body: z.object({ file
   }
   res.status(created.length ? 201 : 200).json({ fileName, total: rows.length, created, errors })
 })
-opsIntelRouter.patch('/rp-rolls/:id', RP_WRITE, validate({ body: z.object({ deliveryStatus: z.enum(RP_DELIVERY_STATUSES).optional(), deliveryStatusDate: zIsoDate.optional(), remarks: z.string().optional(), docketNo: z.string().optional(), courierName: z.string().optional() }) }), async (req, res) => {
+// despatchChallanNo / dispatchDate / hubLocation / rolls: the dak desk fulfils a franchise app request (rpSelf.ts) by filling them in
+opsIntelRouter.patch('/rp-rolls/:id', RP_WRITE, validate({ body: z.object({ deliveryStatus: z.enum(RP_DELIVERY_STATUSES).optional(), deliveryStatusDate: zIsoDate.optional(), remarks: z.string().optional(), docketNo: z.string().optional(), courierName: z.string().optional(), despatchChallanNo: z.string().trim().max(80).optional(), dispatchDate: zIsoDate.optional(), hubLocation: z.string().max(120).optional(), rolls: z.number().int().min(1).max(500).optional() }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await RpRoll.findOne({ rpId: String(req.params.id), deleted: { $ne: true } }, null, sess())
     if (!r) throw notFound('RP roll dispatch')

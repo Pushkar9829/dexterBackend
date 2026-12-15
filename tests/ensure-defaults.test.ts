@@ -6,7 +6,7 @@ import { SLA_HOURS } from '../src/modules/complaints/model.js'
 import { complaintSlaHours } from '../src/modules/complaints/sla.js'
 import { DEFAULT_CHECKLISTS, InstallChecklistConfig, LEGACY_CHECKLIST_STATUSES } from '../src/modules/projects/model.js'
 import { COMPLAINT_DEFAULT_HOURS, DEFAULT_COMPLAINT_SLA_RULES } from '../src/modules/setupcfg/defaults.js'
-import { COMPLAINT_SLA_CATEGORY, SetupSeedMark, SlaRule } from '../src/modules/setupcfg/model.js'
+import { COMPLAINT_SLA_CATEGORY, NotificationSchedule, SetupSeedMark, SlaRule } from '../src/modules/setupcfg/model.js'
 import { EmailTemplate } from '../src/modules/workflow/model.js'
 import { ensureDefaults } from '../src/seed/ensureDefaults.js'
 import { useSeededDb } from './helpers.js'
@@ -102,5 +102,20 @@ describe('ensure defaults', () => {
     await InstallChecklistConfig.updateOne({ _id: 'default' }, { $set: { 'readiness.0.statuses': ['Complete', 'Pending', 'N/A'] } })
     expect((await ensureDefaults()).updated).toBeUndefined()
     expect((await InstallChecklistConfig.findById('default').lean())!.readiness[0]!.statuses).toEqual(['Complete', 'Pending', 'N/A'])
+  })
+
+  it('moves the untouched old chargeback franchise schedule (3/day) to every 3 hours, once; an edited one is kept', async () => {
+    const legacy = { perDay: 3, times: ['10:00', '14:00', '18:00'] }
+    await NotificationSchedule.updateOne({ key: 'chargeback_franchise' }, { $set: { ...legacy, updatedBy: 'System' }, $setOnInsert: { label: 'Chargeback – Franchise response reminders (within 24 h)' } }, { upsert: true })
+    await SetupSeedMark.deleteMany({ _id: /^ensure:/ })
+    const r = await ensureDefaults()
+    expect(r.updated).toContain('notificationSchedule:chargeback_franchise')
+    expect((await NotificationSchedule.findOne({ key: 'chargeback_franchise' }).lean())!).toMatchObject({ perDay: 7, times: ['03:00', '06:00', '09:00', '12:00', '15:00', '18:00', '21:00'] })
+    // an admin who later sets 3/day back keeps it (marker), and an admin-edited old schedule is never touched
+    await NotificationSchedule.updateOne({ key: 'chargeback_franchise' }, { $set: { ...legacy, updatedBy: 'admin@dexter' } })
+    await ensureDefaults()
+    await SetupSeedMark.deleteMany({ _id: /^ensure:/ })
+    expect((await ensureDefaults()).updated ?? []).not.toContain('notificationSchedule:chargeback_franchise')
+    expect((await NotificationSchedule.findOne({ key: 'chargeback_franchise' }).lean())!).toMatchObject(legacy)
   })
 })

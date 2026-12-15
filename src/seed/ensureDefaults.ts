@@ -7,14 +7,16 @@
 //    rule keeps deciding the hours).
 //  - complaint type master (client Complaint_Type_Master.xlsx + the pre-master values as inactive legacy rows): a row
 //    is inserted only when its typeId and its category / type pair are both free.
-// One in-place update: the installation checklist (install_checklists "default") gets Sumit's per-item status lists
+// In-place update: the chargeback franchise reminder schedule (setup_notification_schedules "chargeback_franchise")
+// moves to the current default (every 3 hours) when it is still the old seeded 3/day [10:00, 14:00, 18:00] by System.
+// In-place update: the installation checklist (install_checklists "default") gets Sumit's per-item status lists
 // for the default items whose statuses still equal the old defaults exactly (admin-edited items are left alone).
 import { logger } from '../lib/logger.js'
 import { bumpCounter } from '../db/counter.js'
 import { CLIENT_TYPE_COUNT, ComplaintType, DEFAULT_COMPLAINT_TYPES } from '../modules/complaints/typeMaster.js'
 import { DEFAULT_CHECKLISTS, InstallChecklistConfig, LEGACY_CHECKLIST_STATUSES } from '../modules/projects/model.js'
-import { DEFAULT_COMPLAINT_SLA_RULES } from '../modules/setupcfg/defaults.js'
-import { COMPLAINT_SLA_CATEGORY, SetupSeedMark, SlaRule } from '../modules/setupcfg/model.js'
+import { DEFAULT_COMPLAINT_SLA_RULES, LEGACY_FRANCHISE_SCHEDULE, defaultSchedules } from '../modules/setupcfg/defaults.js'
+import { COMPLAINT_SLA_CATEGORY, NotificationSchedule, SetupSeedMark, SlaRule } from '../modules/setupcfg/model.js'
 import { EmailTemplate } from '../modules/workflow/model.js'
 import { seedTemplateList } from '../modules/workflow/templates.js'
 
@@ -70,6 +72,20 @@ export async function ensureDefaults(): Promise<EnsureResult> {
   }
   if (typesInserted) await bumpCounter('CT', CLIENT_TYPE_COUNT) // new rows from Setup continue at CT-0054
 
+  // Chargeback franchise reminders → current default (every 3 h), only if still the untouched old seed
+  const frMark = markId('notificationSchedule', 'chargeback_franchise:every3h')
+  if (!(await marked(frMark))) {
+    const def = defaultSchedules().find((x) => x.key === 'chargeback_franchise')!
+    if (def.perDay !== LEGACY_FRANCHISE_SCHEDULE.perDay) {
+      const r = await NotificationSchedule.updateOne(
+        { key: 'chargeback_franchise', updatedBy: 'System', perDay: LEGACY_FRANCHISE_SCHEDULE.perDay, times: [...LEGACY_FRANCHISE_SCHEDULE.times] },
+        { $set: { perDay: def.perDay, times: def.times } },
+      )
+      if (r.modifiedCount) (res.updated ??= []).push('notificationSchedule:chargeback_franchise')
+    }
+    await mark(frMark)
+  }
+
   // Installation checklist statuses → Sumit's lists (only items still on the exact old default statuses)
   const ckMark = markId('installChecklist', 'sumitStatuses')
   if (!(await marked(ckMark))) {
@@ -104,7 +120,7 @@ export async function ensureDefaultsOnStartup() {
   try {
     const r = await ensureDefaults()
     if (r.inserted.length) logger.info({ inserted: r.inserted }, 'ensure defaults: inserted missing records')
-    if (r.updated?.length) logger.info({ updated: r.updated }, 'ensure defaults: updated default installation checklist statuses')
+    if (r.updated?.length) logger.info({ updated: r.updated }, 'ensure defaults: updated untouched defaults in place')
   } catch (err) {
     logger.error({ err }, 'ensure defaults failed')
   }

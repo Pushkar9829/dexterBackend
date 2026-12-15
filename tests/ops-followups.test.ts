@@ -13,9 +13,10 @@ import { Chargeback } from '../src/modules/disputes/model.js'
 import { StoredFile } from '../src/modules/files/model.js'
 import { PayoutBatch, PayoutLine } from '../src/modules/payout/monthly/model.js'
 import { Site } from '../src/modules/sites/model.js'
-import { EmailLog } from '../src/modules/workflow/model.js'
+import { EmailLog, Notification } from '../src/modules/workflow/model.js'
 import { DevBankPayout, setBankPayout, signGenericWebhook } from '../src/providers/bankpayout.js'
 import { providers, setProviders } from '../src/providers/index.js'
+import { type ConsolePushProvider, pushProvider } from '../src/providers/push.js'
 import { S3Storage } from '../src/providers/storage.js'
 import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
 
@@ -33,10 +34,12 @@ describe('chargeback response-window reminders', () => {
     const W = 24 * HOUR
     expect([5, 6, 11.9, 12, 18, 23.9].map((h) => dueReminderSlot(0, W, 3, h * HOUR))).toEqual([0, 1, 1, 2, 3, 3])
     expect([7.9, 8, 16, 23].map((h) => dueReminderSlot(0, W, 2, h * HOUR))).toEqual([0, 1, 2, 2])
+    // 7/day = every 3 hours: +3 h, +6 h … +21 h
+    expect([2.9, 3, 5.9, 6, 9, 12, 15, 18, 21, 23.9].map((h) => dueReminderSlot(0, W, 7, h * HOUR))).toEqual([0, 1, 1, 2, 3, 4, 5, 6, 7, 7])
     expect(dueReminderSlot(0, W, 3, W)).toBe(0) // window closed → escalation takes over
     expect(dueReminderSlot(0, W, 0, 12 * HOUR)).toBe(0)
   })
-  it('default 3/day to the franchise and 2/day to CRM; each slot once; missed slots are not replayed', async () => {
+  it('default 7/day (every 3 h) to the franchise and 2/day to CRM; each slot once; missed slots are not replayed', async () => {
     const cb = (await Chargeback.findOne({ status: 'Awaiting Franchise Response' }).lean())!
     const end = cb.responseDueAt.getTime()
     const start = end - 24 * HOUR
@@ -45,25 +48,34 @@ describe('chargeback response-window reminders', () => {
 
     await sendChargebackReminders(at(1))
     expect(await mine()).toEqual([])
-    await sendChargebackReminders(at(6.5))
-    expect(await mine()).toEqual(['Franchise#1/3'])
+    await sendChargebackReminders(at(3.5))
+    expect(await mine()).toEqual(['Franchise#1/7'])
+    await sendChargebackReminders(at(6.2))
+    expect(await mine()).toEqual(['Franchise#1/7', 'Franchise#2/7'])
     await sendChargebackReminders(at(8.2))
-    await sendChargebackReminders(at(8.3)) // same slot again → nothing new
-    expect(await mine()).toEqual(['Franchise#1/3', 'CRM#1/2'])
-    await sendChargebackReminders(at(19)) // franchise slot 2 (12 h) was missed → only slot 3 goes out
-    expect(await mine()).toEqual(['Franchise#1/3', 'CRM#1/2', 'Franchise#3/3', 'CRM#2/2'])
+    await sendChargebackReminders(at(8.3)) // same slots again → nothing new
+    expect(await mine()).toEqual(['Franchise#1/7', 'Franchise#2/7', 'CRM#1/2'])
+    await sendChargebackReminders(at(19)) // franchise slots 3–5 (9/12/15 h) were missed → only slot 6 (18 h) goes out
+    expect(await mine()).toEqual(['Franchise#1/7', 'Franchise#2/7', 'CRM#1/2', 'Franchise#6/7', 'CRM#2/2'])
     await sendChargebackReminders(end + HOUR)
-    expect(await mine()).toHaveLength(4)
+    expect(await mine()).toHaveLength(5)
 
     const mails = await EmailLog.find({ refId: cb.cbId, event: 'Reminder' }).sort({ at: 1 }).lean()
-    expect(mails).toHaveLength(4)
+    expect(mails).toHaveLength(5)
     expect(mails[0]!.to).toContain('ranjeetpal@gmail.com') // franchise user of the case's franchise
-    expect(mails[0]!.subject).toMatch(/Reminder 1\/3: chargeback .* needs your evidence/)
-    expect(mails[1]!.to.length).toBe(1)
-    expect(mails[1]!.to).not.toContain('ranjeetpal@gmail.com') // CRM employee
+    expect(mails[0]!.subject).toMatch(/Reminder 1\/7: chargeback .* needs your evidence/)
+    expect(mails[2]!.to.length).toBe(1)
+    expect(mails[2]!.to).not.toContain('ranjeetpal@gmail.com') // CRM employee
     const doc = (await Chargeback.findOne({ cbId: cb.cbId }).lean())!
     expect(doc.reminders!.every((r) => r.emailId)).toBe(true)
-    expect(doc.history.some((h) => /Reminder 3\/3 sent to franchise/.test(h.text))).toBe(true)
+    expect(doc.history.some((h) => /Reminder 6\/7 sent to franchise/.test(h.text))).toBe(true)
+    // franchise app: each franchise reminder is an in-app notice (Bell feed) and a high-priority push to the franchise user
+    const notes = await Notification.find({ refId: cb.cbId, text: /^Reminder \d\/7: chargeback/ }).lean()
+    expect([...new Set(notes.map((n) => n.text.slice(0, 13)))].sort()).toEqual(['Reminder 1/7:', 'Reminder 2/7:', 'Reminder 6/7:'])
+    expect(notes.some((n) => n.to === 'ranjeetpal@gmail.com')).toBe(true)
+    const pushes = (pushProvider() as ConsolePushProvider).outbox.filter((m) => m.data?.refId === cb.cbId && m.data?.kind === 'CHARGEBACK_REMINDER')
+    expect(pushes).toHaveLength(3)
+    expect(pushes.every((m) => m.priority === 'high' && m.to.length > 0)).toBe(true)
   })
   it('a new window (evidence returned → due date reset) starts a new reminder cycle; plan 0/0 sends nothing', async () => {
     const cb = (await Chargeback.findOne({ status: 'Awaiting Franchise Response' }).lean())!
@@ -74,7 +86,7 @@ describe('chargeback response-window reminders', () => {
     const r = await sendChargebackReminders(start + 9 * HOUR)
     expect(r.sent).toBeGreaterThanOrEqual(2)
     const rem = (await Chargeback.findOne({ cbId: cb.cbId }).lean())!.reminders!.filter((x) => x.windowDueAt.getTime() === newDue.getTime())
-    expect(rem.map((x) => `${x.audience}#${x.seq}`)).toEqual(['Franchise#1', 'CRM#1'])
+    expect(rem.map((x) => `${x.audience}#${x.seq}`)).toEqual(['Franchise#3', 'CRM#1']) // 9 h in: franchise slot 3 (every 3 h), CRM slot 1 (8 h)
   })
 })
 

@@ -206,6 +206,15 @@ setupConfigRouter.patch('/notification-schedules/:key', WRITE, validate({ body: 
   res.json(await svc.updateSchedule(p(req.params.key), req.valid.body))
 })
 
+// ── Notification recipients (designated e-mail IDs of system mails, e.g. the daily approved-CBR digest) ──
+const recipientsBody = z.object({ emails: z.array(z.string().trim().toLowerCase().email('Enter valid e-mail addresses').max(200)).max(50) }).strict()
+setupConfigRouter.get('/notification-recipients', async (_req, res) => {
+  res.json({ items: await svc.listRecipients() })
+})
+setupConfigRouter.put('/notification-recipients/:key', WRITE, validate({ body: recipientsBody }), async (req, res) => {
+  res.json(await svc.updateRecipients(p(req.params.key), req.valid.body.emails))
+})
+
 // ── Complaint Type Master (client Complaint_Type_Master.xlsx) ───────────
 // Rows are activated / deactivated, never deleted: complaints keep the category / type text they were raised with.
 const ctBody = z

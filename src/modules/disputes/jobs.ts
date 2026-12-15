@@ -6,8 +6,10 @@ import { SYSTEM_ACTOR } from '../../lib/context.js'
 import { logger } from '../../lib/logger.js'
 import { HOUR } from '../../lib/misc.js'
 import { providers } from '../../providers/index.js'
+import { pushProvider } from '../../providers/push.js'
 import { audit } from '../audit/service.js'
 import { Franchise } from '../franchises/model.js'
+import { pushTargets } from '../devices/push.js'
 import { User } from '../users/model.js'
 import { Task } from '../workflow/model.js'
 import { activeEmployee, emitWorkflow, getConfig, queueEmail } from '../workflow/service.js'
@@ -30,10 +32,14 @@ export function dueReminderSlot(windowStartMs: number, windowEndMs: number, n: n
   return Math.min(n, Math.floor(((nowMs - windowStartMs) * (n + 1)) / w))
 }
 
-async function franchiseRecipients(frId: string): Promise<{ emails: string[]; mobile?: string }> {
+async function franchiseRecipients(frId: string): Promise<{ emails: string[]; mobile?: string; userIds: string[] }> {
   const fr = await Franchise.findOne({ frId }, { contactEmail: 1, contactMobile: 1 }).lean()
-  const users = await User.find({ role: 'Franchisee', franchiseId: frId, status: 'Active' }, { email: 1 }).lean()
-  return { emails: [...new Set([fr?.contactEmail, ...users.map((u) => u.email)].filter((e): e is string => !!e))], mobile: fr?.contactMobile }
+  const users = await User.find({ role: 'Franchisee', franchiseId: frId, status: 'Active' }, { email: 1, userId: 1 }).lean()
+  return {
+    emails: [...new Set([fr?.contactEmail, ...users.map((u) => u.email)].filter((e): e is string => !!e))],
+    mobile: fr?.contactMobile,
+    userIds: users.map((u) => u.userId),
+  }
 }
 
 /** CRM recipient: the employee owning the chargeback's open task, else the Reconciliation module owner, else the CRM desk (EMP-005). */
@@ -51,7 +57,8 @@ async function sendOne(cb: ChargebackDoc, audience: 'Franchise' | 'CRM', seq: nu
   let recipients: string[] = []
   let employee: Awaited<ReturnType<typeof crmRecipient>>
   let mobile: string | undefined
-  if (audience === 'Franchise') ({ emails: recipients, mobile } = await franchiseRecipients(cb.frId))
+  let appUsers: string[] = []
+  if (audience === 'Franchise') ({ emails: recipients, mobile, userIds: appUsers } = await franchiseRecipients(cb.frId))
   else {
     employee = await crmRecipient(cb.cbId)
     recipients = employee?.email ? [employee.email] : []
@@ -75,6 +82,20 @@ async function sendOne(cb: ChargebackDoc, audience: 'Franchise' | 'CRM', seq: nu
     if (!r.modifiedCount) return false
     const emailId = await queueEmail({ tpl: { code: 'CHARGEBACK_REMINDER', version: 1, cc: [], bcc: [] }, module: 'Reconciliation', refId: cb.cbId, event: 'Reminder', subject, body, recipients: employee ? [employee] : recipients })
     await Chargeback.updateOne({ cbId: cb.cbId }, { $set: { 'reminders.$[r].emailId': emailId } }, { ...sess(), arrayFilters: [{ 'r.audience': audience, 'r.seq': seq, 'r.windowDueAt': due }] })
+    // franchise app: the e-mail above already leaves an in-app notice (Bell feed → Charge-back); also push it to the
+    // franchise users' registered devices (or their user:<id> topic) so the phone rings / vibrates every 3 hours
+    if (audience === 'Franchise' && appUsers.length) {
+      const t = await pushTargets(appUsers)
+      const to = [...t.tokens, ...t.topics]
+      if (to.length)
+        await afterCommit(async () => {
+          try {
+            await pushProvider().send({ to, title: `Charge-back ${cb.cbId}: respond within ${hoursLeft} h`, body: `ATM ${cb.atmId} · RRN ${cb.rrn}. Upload the transaction confirmation and EOD details (reminder ${seq}/${of}).`, data: { module: 'Reconciliation', screen: 'chargeback', refId: cb.cbId, kind: 'CHARGEBACK_REMINDER' }, priority: 'high' })
+          } catch (err) {
+            logger.error({ err, cbId: cb.cbId }, 'chargeback reminder push failed')
+          }
+        })
+    }
     if (audience === 'Franchise' && mobile)
       await afterCommit(() => providers.sms.send({ to: mobile!, templateId: 'CHARGEBACK_REMINDER', text: `Dexter: chargeback ${cb.cbId} for ATM ${cb.atmId} needs your evidence within ${hoursLeft} h. Log in to respond.`, vars: { var1: cb.cbId, var2: cb.atmId, var3: String(hoursLeft) } }))
     return true

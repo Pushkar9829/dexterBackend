@@ -81,6 +81,9 @@ export type CashRecordDoc = SiteSnapshot & {
   versions: VersionEntry[]
   rejectReason?: string
   taskRefs: string[]
+  /** Daily approved digest (cbr/dailyDigest.ts): when / in which run the approved record was e-mailed (never twice). */
+  dailyMailAt?: Date
+  dailyMailRun?: string
   createdAt: Date
   updatedAt: Date
 }
@@ -130,6 +133,8 @@ export function cashRecordSchema() {
       versions: [{ _id: false, version: Number, at: Date, by: String, byName: String, reason: String, snapshot: Schema.Types.Mixed }],
       rejectReason: String,
       taskRefs: [String],
+      dailyMailAt: Date,
+      dailyMailRun: { type: String, index: true, sparse: true },
     },
     { versionKey: false, timestamps: true, minimize: false },
   )
