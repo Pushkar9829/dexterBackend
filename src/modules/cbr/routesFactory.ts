@@ -105,6 +105,10 @@ export function makeCashStaffRouter(eng: CashEngine) {
   r.post('/records/:id/return', requireOps(mod, 'Verify', 'Approve'), validate({ params: idParam, body: reason }), async (req, res) => {
     res.json(await eng.returnForCorrection(req.valid.params.id, req.valid.body.reason))
   })
+  // client 15.12.2026: Delete on the CBR / cash loading list (Draft, Returned or Rejected only; reason + audit)
+  r.delete('/records/:id', requireOps(mod, 'Control', 'Approve'), validate({ params: idParam, body: reason }), async (req, res) => {
+    res.json(await eng.remove(req.valid.params.id, req.valid.body.reason))
+  })
   r.post('/records/:id/approve', requireOps(mod, 'Approve'), validate({ params: idParam, body: remark }), async (req, res) => {
     res.json(await eng.approve(req.valid.params.id, req.valid.body.remark))
   })

@@ -20,6 +20,9 @@ const requestBody = z.object({
   slipAmountPaise: zPosPaise, declaredCashPaise: zPosPaise, ack: zAck,
   // CRM EOD docket fields (Sumit 8d8afe2): Mobile No., Remark, Counter (reading file), CBR - For Physical Cash Summary
   mobileNo: z.string().trim().max(20).optional(), remark: z.string().trim().max(500).optional(), counterFileId: z.string().min(1).max(40).optional(),
+  // client UAT 15.12.2026 (Sumit's "CBR - For Physical Cash Summary: Available & Attached"): the CBR (Full Funding) or cash
+  // loading (Self Funding) register entry of this ATM for the EOD date, attached to the request
+  cbrRecordId: z.string().trim().min(1).max(40).optional(),
   cbrSummary: z.object({
     matrix: z.record(z.enum(CBR_PARTICULARS), z.array(z.number().int().min(0).max(1_000_000)).length(4)),
     remarks: z.string().trim().max(500).optional(),

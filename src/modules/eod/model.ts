@@ -83,6 +83,8 @@ export type EodRecordDoc = {
   remark?: string
   counterFile?: { fileId: string; name: string; size: number }
   cbrSummary?: CbrSummary
+  /** UAT 15.12.2026: the CBR / cash loading register entry (same ATM + EOD date) attached as "Available & Attached". */
+  cbrRecord?: { recordId: string; ledger: 'CBR' | 'Cash Loading'; date: string; status: string }
   rule: { passed: boolean; message: string; checkedAt: Date; reviewedBy?: string; reviewedByName?: string; reviewedAt?: Date; decision?: 'Cleared' | 'Returned'; remark?: string }
   docket?: { no: string; at: Date; by: string; byName: string; emailId?: string }
   otcLinkToken?: string
@@ -132,6 +134,7 @@ const EodSchema = new Schema<EodRecordDoc>(
     remark: String,
     counterFile: new Schema({ fileId: String, name: String, size: Number }, { _id: false }),
     cbrSummary: new Schema({ matrix: Schema.Types.Mixed, remarks: String, physicalTotal: Number, replenishTotal: Number, dispensedTotal: Number, closingTotal: Number, submittedAt: Date }, { _id: false }),
+    cbrRecord: new Schema({ recordId: String, ledger: String, date: String, status: String }, { _id: false }),
     rule: { passed: Boolean, message: String, checkedAt: Date, reviewedBy: String, reviewedByName: String, reviewedAt: Date, decision: String, remark: String },
     docket: new Schema({ no: String, at: Date, by: String, byName: String, emailId: String }, { _id: false }),
     otcLinkToken: { type: String, index: true, sparse: true },

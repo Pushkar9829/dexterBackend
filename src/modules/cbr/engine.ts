@@ -268,6 +268,21 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
     })
   }
 
+  /**
+   * client 15.12.2026 (Sumit's CBR list has Delete): removes a record that never reached the books — Draft, Returned for
+   * Correction or Rejected only. Pending / approved records cannot be deleted. The whole record goes to the audit log.
+   */
+  async function remove(id: string, reason: string) {
+    return withTransaction(async () => {
+      const r = await load(id)
+      if (!['Draft', 'Returned for Correction', 'Rejected'].includes(r.status)) throw conflict(`A ${r.status} record cannot be deleted — only Draft, Returned or Rejected records.`, 'INVALID_STATE')
+      const before = r.toObject()
+      await M.deleteOne({ recordId: id }, sess())
+      await audit({ entity: kind, ref: id, action: `${kind} record deleted`, detail: reason, before, after: undefined })
+      return { ok: true as const, recordId: id }
+    })
+  }
+
   /** Admin-only controlled correction of an approved / locked record: reason + new version + history. */
   async function correct(id: string, field: CorrectableKey, value: string | number, reason: string) {
     return withTransaction(async () => {
@@ -435,7 +450,7 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
     }
   }
 
-  return { openingFor, kind, meta, model: M, load, createDraft, updateDraft, submit, verify, returnForCorrection, approve, reject, correct, docAction, list, get, summary, daily, consolidated }
+  return { remove, openingFor, kind, meta, model: M, load, createDraft, updateDraft, submit, verify, returnForCorrection, approve, reject, correct, docAction, list, get, summary, daily, consolidated }
 }
 export type CashEngine = ReturnType<typeof makeCashEngine>
 export type { Actor }

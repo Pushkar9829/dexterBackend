@@ -11,6 +11,8 @@ import { plain } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
 import { assertNotOwnRecord, emitWorkflow, getConfig, type RecordVars } from '../workflow/service.js'
 import { docRefs, findSite, franchiseNameOf, fundingOf, makeAck, todayIst, type AckLang } from '../cbr/shared.js'
+import { CashLoadingRecord } from '../cashloading/model.js'
+import { CbrRecord } from '../cbr/model.js'
 import { AUDIT_REASONS, CBR_DENOMS, CBR_PARTICULARS, EOD_CATEGORIES, EodHistory, EodRecord, ledgerOf, type EodFunding, type EodRecordDoc, type EodType } from './model.js'
 
 /**
@@ -65,6 +67,7 @@ export type EodRequestInput = {
   remark?: string
   counterFileId?: string
   cbrSummary?: { matrix: Partial<Record<(typeof CBR_PARTICULARS)[number], number[]>>; remarks?: string }
+  cbrRecordId?: string
 }
 
 /** Row total of the CBR physical cash summary: counts × ₹200 / ₹100 / ₹500 / ₹2,000 (in rupees, as in the source form). */
@@ -95,6 +98,15 @@ export async function createEodRequest(i: EodRequestInput, channel: EodRecordDoc
     if (channel === 'Web (CRM exceptional)' && !i.exceptionalReason?.trim()) errors.exceptionalReason = 'CRM-created EOD needs the exceptional reason'
     if (!errors.atmId && (await EodRecord.exists({ siteId: site.siteId, eodDate: i.eodDate, type: i.type, stage: { $ne: 'Rejected' } }).session(sess().session ?? null)))
       errors.eodDate = `A ${i.type} EOD already exists for this ATM on this date`
+    // UAT 15.12.2026: the attached CBR (Full Funding) / cash loading (Self Funding) entry must be this ATM's, for the EOD date
+    let cbrRecord: EodRecordDoc['cbrRecord']
+    if (i.cbrRecordId && funding) {
+      const Register = funding === 'Full Funding' ? CbrRecord : CashLoadingRecord
+      const c = await Register.findOne({ recordId: i.cbrRecordId }, { recordId: 1, atmId: 1, date: 1, status: 1 }).session(sess().session ?? null).lean()
+      if (!c || c.atmId !== site.atmId || c.date !== i.eodDate || c.status === 'Rejected')
+        errors.cbrRecordId = `${i.cbrRecordId} is not a ${funding === 'Full Funding' ? 'CBR' : 'cash loading'} entry of ${site.atmId} for ${i.eodDate}`
+      else cbrRecord = { recordId: c.recordId, ledger: funding === 'Full Funding' ? 'CBR' : 'Cash Loading', date: c.date, status: c.status }
+    }
     if (Object.keys(errors).length) throw badRequest('EOD request is incomplete', errors, 'EOD_VALIDATION')
     const [slip] = await docRefs([i.slipFileId], actor, 'EodRecord')
     const [counter] = i.counterFileId ? await docRefs([i.counterFileId], actor, 'EodRecord') : []
@@ -110,7 +122,7 @@ export async function createEodRequest(i: EodRequestInput, channel: EodRecordDoc
         counterSlip: { fileId: slip!.fileId, name: slip!.name, size: slip!.size, slipNo: i.slipNo.trim(), slipDate: i.slipDate, amountPaise: i.slipAmountPaise },
         declaredCashPaise: i.declaredCashPaise, rule: { ...rule, checkedAt: new Date() }, events: [],
         mobileNo: i.mobileNo?.trim() || undefined, remark: i.remark?.trim() || undefined,
-        counterFile: counter ? { fileId: counter.fileId, name: counter.name, size: counter.size } : undefined, cbrSummary: cbrSummaryOf(i.cbrSummary),
+        counterFile: counter ? { fileId: counter.fileId, name: counter.name, size: counter.size } : undefined, cbrSummary: cbrSummaryOf(i.cbrSummary), cbrRecord,
         stage: rule.passed ? 'Pending Verification' : 'Exception Review', status: rule.passed ? 'Pending Verification' : 'In Progress',
         trail: { createdBy: actor.userId, createdByName: actor.name, createdAt: new Date(), submittedBy: actor.userId, submittedByName: actor.name, submittedAt: new Date(), acknowledgement: ack },
         modifications: [], taskRefs: [],
