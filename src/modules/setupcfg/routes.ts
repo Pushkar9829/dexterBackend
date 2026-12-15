@@ -17,8 +17,8 @@ import {
   SLA_CATEGORIES, SLA_SEVERITIES, SlaRule,
 } from './model.js'
 import * as svc from './service.js'
-import { DEPARTMENTS } from '../complaints/model.js'
-import { ComplaintType, createComplaintType, ENGINEER_TYPES, updateComplaintType } from '../complaints/typeMaster.js'
+import { DEPARTMENTS, PRIORITIES } from '../complaints/model.js'
+import { ComplaintType, createComplaintType, defaultPriority, ENGINEER_TYPES, updateComplaintType } from '../complaints/typeMaster.js'
 
 export const setupConfigRouter = Router()
 const WRITE = requireSecurityAdmin
@@ -226,6 +226,8 @@ const ctBody = z
     sortOrder: z.number().int().min(0).max(1_000_000).optional(),
     department: z.enum(DEPARTMENTS).optional(),
     engineerType: z.enum(ENGINEER_TYPES).optional(),
+    /** UAT 15.12.2026: complaint priority "as per issue" (absent = the category default). */
+    priority: z.enum(PRIORITIES).optional(),
   })
   .strict()
 const ctPatch = ctBody.partial().extend({ typeId: z.string().optional() }).strict()
@@ -240,7 +242,9 @@ setupConfigRouter.get('/complaint-types', validate({ query: ctQ }), async (req, 
   const q = req.valid.query
   const page = await paginate(ComplaintType, ctFilter(q), q, { defaultSort: 'sortOrder', projection: HIDE })
   const categories = (await ComplaintType.distinct('category')).sort((a, b) => a.localeCompare(b))
-  res.json({ ...page, categories, departments: DEPARTMENTS, engineerTypes: ENGINEER_TYPES })
+  // priority: the stored value, else the category default (rows created before UAT 15.12.2026)
+  const items = page.items.map((d) => ({ ...d, priority: d.priority ?? defaultPriority(d.category), priorityDefaulted: !d.priority }))
+  res.json({ ...page, items, categories, departments: DEPARTMENTS, engineerTypes: ENGINEER_TYPES, priorities: PRIORITIES })
 })
 setupConfigRouter.get('/complaint-types/export.csv', validate({ query: ctQ }), async (req, res) => {
   const cols: Col[] = [{ key: 'n', label: 'S.N.' }, { key: 'typeId', label: 'ID' }, { key: 'category', label: 'Category' }, { key: 'type', label: 'Complaint Type' }, { key: 'flm', label: 'FLM Required' }, { key: 'department', label: 'Department' }, { key: 'engineerType', label: 'Engineer type' }, { key: 'status', label: 'Active' }]

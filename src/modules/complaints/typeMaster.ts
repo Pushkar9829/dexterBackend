@@ -10,7 +10,7 @@ import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { escapeRegex } from '../../lib/pagination.js'
 import { audit } from '../audit/service.js'
-import { CATEGORIES as LEGACY_CATEGORIES, DEPARTMENT_FOR as LEGACY_DEPARTMENT_FOR, DEPARTMENTS, type Department } from './model.js'
+import { CATEGORIES as LEGACY_CATEGORIES, DEPARTMENT_FOR as LEGACY_DEPARTMENT_FOR, DEPARTMENTS, PRIORITIES, type Department, type Priority } from './model.js'
 
 /** Engineer types as in Master Data › Engineer Type (site engineer mapping). */
 export const ENGINEER_TYPES = ['ATM', 'Network', 'UPS'] as const
@@ -25,6 +25,8 @@ export type ComplaintTypeDoc = {
   sortOrder: number
   department: Department
   engineerType: EngineerType
+  /** Complaint priority "as per issue" (UAT 15.12.2026); absent on older rows → defaultPriority(category). */
+  priority?: Priority
   /** Value used before the client master (kept inactive for old complaints). */
   legacy?: boolean
   updatedBy?: string
@@ -41,6 +43,7 @@ const ComplaintTypeSchema = new Schema<ComplaintTypeDoc>(
     sortOrder: { type: Number, default: 0 },
     department: { type: String, enum: DEPARTMENTS, required: true },
     engineerType: { type: String, enum: ENGINEER_TYPES, required: true },
+    priority: { type: String, enum: PRIORITIES },
     legacy: Boolean,
     updatedBy: String,
   },
@@ -81,6 +84,16 @@ const DEPARTMENT_BY_CATEGORY: Record<string, Department> = {
 }
 /** Routing department for a category of the client master (falls back to the pre-master mapping, then HD Team). */
 export const defaultDepartment = (category: string): Department => DEPARTMENT_BY_CATEGORY[category] ?? LEGACY_DEPARTMENT_FOR[category] ?? 'HD Team'
+
+/**
+ * Priority of an issue category when the master row has none set (UAT 15.12.2026 "Priority as per issue"): ATM, Network,
+ * UPS and Electrical stop or risk the ATM → High; EOD, TIS, surveillance and general → Medium; branding → Low.
+ * Editable per row in Setup › Complaint Type Master.
+ */
+const PRIORITY_BY_CATEGORY: Record<string, Priority> = { ATM: 'High', Network: 'High', UPS: 'High', Electrical: 'High', EOD: 'Medium', TIS: 'Medium', Survillance: 'Medium', General: 'Medium', Branding: 'Low' }
+export const defaultPriority = (category: string): Priority => PRIORITY_BY_CATEGORY[category] ?? 'Medium'
+/** The priority a complaint of this master row gets. */
+export const priorityOf = (row?: Pick<ComplaintTypeDoc, 'category' | 'priority'> | null, category = row?.category ?? ''): Priority => row?.priority ?? defaultPriority(category)
 
 export const CLIENT_TYPE_COUNT = CLIENT_MASTER.length
 export const DEFAULT_COMPLAINT_TYPES: Omit<ComplaintTypeDoc, 'updatedBy' | 'createdAt' | 'updatedAt'>[] = [
@@ -123,7 +136,7 @@ export async function assertComplaintType(category: string, type: string, curren
 }
 
 // ── Setup › Complaint Type Master (writes: Super Admin / Admin, audited) ──
-export type ComplaintTypeInput = { category: string; type: string; flmRequired: boolean; active?: boolean; sortOrder?: number; department?: Department; engineerType?: EngineerType }
+export type ComplaintTypeInput = { category: string; type: string; flmRequired: boolean; active?: boolean; sortOrder?: number; department?: Department; engineerType?: EngineerType; priority?: Priority }
 
 async function assertNoDuplicate(category: string, type: string, exceptId?: string) {
   const dupe = await ComplaintType.findOne(
@@ -145,7 +158,7 @@ export async function createComplaintType(input: ComplaintTypeInput) {
     const [doc] = await ComplaintType.create(
       [{
         typeId, category, type, flmRequired: input.flmRequired, active: input.active ?? true, sortOrder: input.sortOrder ?? (last?.sortOrder ?? 0) + 10,
-        department: input.department ?? defaultDepartment(category), engineerType: input.engineerType ?? defaultEngineerType(category), updatedBy: currentActor().name,
+        department: input.department ?? defaultDepartment(category), engineerType: input.engineerType ?? defaultEngineerType(category), ...(input.priority ? { priority: input.priority } : {}), updatedBy: currentActor().name,
       }],
       sess(),
     )

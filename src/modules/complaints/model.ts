@@ -15,9 +15,29 @@ export const ESCALATION_MATRIX: Record<Department, [string, string, string]> = {
   'Cash Management': ['Cash Ops Team', 'RM', 'Operations Head'],
   'Vendor Management': ['Vendor Desk', 'Procurement Manager', 'Operations Head'],
 }
-export const REPORTING_AUTHORITIES = ['Franchise representative (FR)', 'Field Officer', 'Site engineer', 'Bank / sponsor', 'Customer', 'Internal monitoring (NOC)']
+/**
+ * Reporting authority (client UAT 15.12.2026): a complaint is registered by the app (franchise / field officer) or by the
+ * CRM Executive. App complaints land with the CRM Executive to check, edit if required and submit; CRM complaints are
+ * submitted directly. On submit the level-1 e-mail goes out automatically (no Admin approval).
+ */
+export const REPORTING_AUTHORITIES = ['Franchise (by App)', 'CRM Executive (by CRM)', 'Field Officer (by App)']
+export const APP_AUTHORITIES = ['Franchise (by App)', 'Field Officer (by App)']
+/** Values used before UAT 15.12.2026: still accepted from older clients (mapped to the new list) and shown on old records. */
+export const LEGACY_REPORTING_AUTHORITIES = ['Franchise representative (FR)', 'Field Officer', 'Site engineer', 'Bank / sponsor', 'Customer', 'Internal monitoring (NOC)']
+/** Old value → new value (new values pass through). */
+export const normalizeAuthority = (a?: string) =>
+  !a ? undefined : REPORTING_AUTHORITIES.includes(a) ? a : a.startsWith('Franchise') ? 'Franchise (by App)' : a === 'Field Officer' ? 'Field Officer (by App)' : 'CRM Executive (by CRM)'
+/** Receiving source: App or CRM for the current values; the old wording for old records. */
 export const channelFor = (authority: string) =>
-  authority.startsWith('Franchise') || authority === 'Field Officer' ? 'FR / Field Officer Mobile App' : authority === 'Site engineer' ? 'Engineer app' : authority.startsWith('Bank') ? 'Email' : authority === 'Customer' ? 'Call centre' : 'Remote monitoring'
+  APP_AUTHORITIES.includes(authority) ? 'Mobile App' : authority === 'CRM Executive (by CRM)' ? 'CRM'
+    : authority.startsWith('Franchise') || authority === 'Field Officer' ? 'FR / Field Officer Mobile App' : authority === 'Site engineer' ? 'Engineer app' : authority.startsWith('Bank') ? 'Email' : authority === 'Customer' ? 'Call centre' : 'Remote monitoring'
+/** Project of a site (UAT 15.12.2026): HPY-BM for Business Model sites, HPY-WLA for the others. */
+export const projectOf = (siteType?: string) => (siteType === 'BM' ? 'HPY-BM' : 'HPY-WLA')
+/** dd.mm.yyyy in IST. */
+export const dmy = (d: Date) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric' }).format(d).replace(/\//g, '.')
+/** E-mail subject (UAT 15.12.2026): "<Site ID> || <ATM ID> || <Issue Category> || <dd.mm.yyyy>". */
+export const complaintSubject = (siteId: string, atmId: string, issue: string, at: Date) => `${siteId} || ${atmId} || ${issue} || ${dmy(at)}`
+export type Contact = { name: string; mobile?: string; email?: string; type?: string }
 /** Pre-master categories (before the client Complaint Type Master): kept as INACTIVE legacy rows in complaint_types (typeMaster.ts) and used by the demo seed. */
 export const CATEGORIES: Record<string, string[]> = {
   'Power & UPS': ['Battery failure', 'UPS alarm', 'Mains power outage'],
@@ -78,6 +98,18 @@ export type ComplaintDoc = {
   ticketAlertAt?: Date
   /** FLM tried by the franchisee with the engineer on the phone before raising (Done / Not Done). */
   flm?: 'Done' | 'Not Done'
+  /** UAT 15.12.2026 — franchise contact (from the franchise mapping of the ATM) and project (HPY-WLA / HPY-BM). */
+  frMobile?: string
+  frEmail?: string
+  project?: string
+  machineType?: string
+  /** Routing contacts auto-selected from the Site Master / franchise / employee database at registration (UAT 15.12.2026). */
+  contacts?: { rh?: Contact; ssm?: Contact; rm?: Contact; engineer?: Contact }
+  /** App-raised complaints wait for the CRM Executive to check / edit / submit; absent on older records (= submitted). */
+  crmCheck?: 'Pending' | 'Submitted'
+  submittedAt?: Date
+  submittedBy?: string
+  submittedByName?: string
   /** GPS where the photo / video evidence was captured in the app. */
   evidenceGeo?: { fileId?: string; kind: 'photo' | 'video'; lat: number; lng: number; accuracyM?: number; at: Date }[]
   owner?: string
@@ -134,6 +166,18 @@ const ComplaintSchema = new Schema<ComplaintDoc>(
     ticketAt: Date,
     ticketAlertAt: Date,
     flm: { type: String, enum: ['Done', 'Not Done'] },
+    frMobile: String,
+    frEmail: String,
+    project: String,
+    machineType: String,
+    contacts: new Schema(
+      Object.fromEntries(['rh', 'ssm', 'rm', 'engineer'].map((k) => [k, new Schema({ name: String, mobile: String, email: String, type: { type: String } }, { _id: false })])),
+      { _id: false },
+    ),
+    crmCheck: { type: String, enum: ['Pending', 'Submitted'], index: true },
+    submittedAt: Date,
+    submittedBy: String,
+    submittedByName: String,
     evidenceGeo: [{ _id: false, fileId: String, kind: { type: String, enum: ['photo', 'video'] }, lat: Number, lng: Number, accuracyM: Number, at: Date }],
     owner: { type: String, index: true },
     ownerName: String,

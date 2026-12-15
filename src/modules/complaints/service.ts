@@ -13,25 +13,67 @@ import { Franchise } from '../franchises/model.js'
 import { Employee } from '../employees/model.js'
 import { assertOwnSite, assertVisible, franchiseName, hist, isFranchisee, resolveSite } from '../opsintel/shared.js'
 import {
-  channelFor, Complaint, DEFAULT_COMPONENT, DEPARTMENT_FOR, FlmLog, MaintenanceTask, RESPONSE_MIN,
+  APP_AUTHORITIES, channelFor, Complaint, complaintSubject, DEFAULT_COMPONENT, DEPARTMENT_FOR, FlmLog, MaintenanceTask, normalizeAuthority, projectOf, RESPONSE_MIN,
   type ComplaintDoc, type Department, type Priority,
 } from './model.js'
+import { complaintSiteContext } from './context.js'
+import { EmailTemplate } from '../workflow/model.js'
+import { complaintSubmitTemplate } from '../workflow/templates.js'
 import { complaintSlaHoursFor } from './sla.js'
-import { assertComplaintType } from './typeMaster.js'
+import { assertComplaintType, priorityOf } from './typeMaster.js'
 import { escalationTarget } from './escalation.js'
 
 export type ComplaintInput = {
-  atmOrSite: string; category: string; subcategory: string; priority: Priority; title: string; details: string; reportingAuthority?: string; component?: string; department?: Department
+  atmOrSite: string; category: string; subcategory: string; priority?: Priority; title?: string; details: string; reportingAuthority?: string; component?: string; department?: Department
   impact?: 'Down' | 'Degraded' | 'None'; attachments?: string[]; receivedAt?: Date
   flm?: 'Done' | 'Not Done'; evidenceGeo?: { fileId?: string; kind: 'photo' | 'video'; lat: number; lng: number; accuracyM?: number; at?: Date }[]
+  /** Staff only: the CRM Executive submits at once (web form). Default: CRM-raised → submitted, app-raised → CRM check. */
+  submit?: boolean
 }
-const vars = (c: Pick<ComplaintDoc, 'siteId' | 'atmId' | 'franchiseName' | 'status' | 'subStatus'>) => ({ Site_ID: c.siteId, ATM_ID: c.atmId, Franchise_Name: c.franchiseName, Current_Status: `${c.status} · ${c.subStatus}` })
+const vars = (c: Pick<ComplaintDoc, 'siteId' | 'atmId' | 'franchiseName' | 'status' | 'subStatus'> & { title?: string }) => ({ Site_ID: c.siteId, ATM_ID: c.atmId, Franchise_Name: c.franchiseName, Current_Status: `${c.status} · ${c.subStatus}`, ...(c.title ? { Email_Subject: c.title } : {}) })
 
 export async function loadComplaint(id: string, req?: Request) {
   const c = await Complaint.findOne({ complaintId: id }, null, sess())
   if (req) assertVisible(req, c, 'Complaint')
   if (!c) throw notFound('Complaint')
   return c
+}
+
+/** COMPLAINT_SUBMIT (module Complaint, event Submit, to Hierarchy L1): inserted once, never overwrites edits. */
+export async function ensureComplaintSubmitTemplate() {
+  const t = complaintSubmitTemplate()
+  await EmailTemplate.updateOne({ code: t.code }, { $setOnInsert: { ...t, updatedBy: 'System' } }, { upsert: true, ...sess() })
+}
+
+/** The CRM Executive of a franchise (Franchise.reportingManager, id or name), for the app-raised check task. */
+async function crmExecutiveOf(frId: string) {
+  const ref = (await Franchise.findOne({ frId }, { reportingManager: 1 }, sess()).lean())?.reportingManager?.trim()
+  if (!ref) return undefined
+  const e = await Employee.findOne({ $or: [{ employeeId: ref }, { name: ref }], status: 'Active' }, { employeeId: 1 }, sess()).lean()
+  return e?.employeeId
+}
+
+/**
+ * Submit (UAT 15.12.2026): the complaint is with Operations from now on and the level-1 e-mail goes out automatically
+ * (template COMPLAINT_SUBMIT → escalation level 1 of the Complaint hierarchy + the level-1 escalation contacts). No Admin
+ * approval. Runs inside the caller's transaction.
+ */
+async function markSubmitted(c: InstanceType<typeof Complaint>, how: string) {
+  const a = currentActor()
+  c.crmCheck = 'Submitted'
+  c.submittedAt = new Date()
+  c.submittedBy = a.userId
+  c.submittedByName = a.name
+  if (c.subStatus === 'Pending CRM check') c.subStatus = c.owner ? 'Assigned' : 'New'
+  c.history.push(hist(how))
+  await c.save(sess())
+  await ensureComplaintSubmitTemplate()
+  const l1 = await escalationTarget(c, 1)
+  await emitWorkflow({
+    module: 'Complaint', event: 'Submit', refId: c.complaintId, frId: c.frId, vars: { ...vars(c), Pending_Action: `Assign and resolve complaint ${c.complaintId}` }, cc: l1.contacts,
+    nextAction: c.owner ? undefined : { title: `Assign complaint ${c.complaintId} (${c.atmId} · ${c.subcategory})`, dueHours: Math.max(1, RESPONSE_MIN[c.priority] / 60), priority: c.priority },
+  })
+  await audit({ entity: 'Complaint', ref: c.complaintId, action: 'Complaint submitted (level-1 e-mail)', detail: `${how} · L1 ${l1.to}${l1.contacts.length ? ` · cc ${l1.contacts.join(', ')}` : ''}` })
 }
 
 export async function createComplaint(input: ComplaintInput, req: Request) {
@@ -45,29 +87,92 @@ export async function createComplaint(input: ComplaintInput, req: Request) {
     const fr = isFranchisee(req)
     const receivedAt = input.receivedAt && !fr ? input.receivedAt : new Date()
     if (receivedAt.getTime() > Date.now() + MIN) throw badRequest('Received time cannot be in the future', undefined, 'INVALID_DATE')
-    const authority = fr ? 'Franchise representative (FR)' : (input.reportingAuthority ?? 'Internal monitoring (NOC)')
-    const slaHours = await complaintSlaHoursFor(input.priority)
+    // UAT 15.12.2026: Franchise (by App) / CRM Executive (by CRM) / Field Officer (by App); old values are mapped
+    const authority = fr ? 'Franchise (by App)' : (normalizeAuthority(input.reportingAuthority) ?? 'CRM Executive (by CRM)')
+    // app complaints land with the CRM Executive (check / edit / submit); CRM complaints are submitted at once
+    const pendingCheck = fr || (APP_AUTHORITIES.includes(authority) && input.submit !== true)
+    // priority "as per issue" (Complaint Type Master) unless given
+    const priority = input.priority ?? priorityOf(type)
+    const ctx = await complaintSiteContext({ siteId: site.siteId })
+    const slaHours = await complaintSlaHoursFor(priority)
     const complaintId = await nextId('CMP', 6)
+    const title = input.title?.trim() || complaintSubject(site.siteId, site.atmId, input.subcategory, receivedAt)
     const [c] = await Complaint.create(
       [{
         complaintId, receivedAt, reportingAuthority: authority, channel: channelFor(authority), raisedVia: fr ? 'Franchise' : 'Staff', raisedBy: a.userId, raisedByName: a.name,
-        atmId: site.atmId, siteId: site.siteId, frId: site.frId, franchiseName: await franchiseName(site.frId), state: site.state, component: input.component ?? DEFAULT_COMPONENT[input.subcategory] ?? '',
-        category: input.category, subcategory: input.subcategory, priority: input.priority, slaHours, slaStartAt: receivedAt, slaDueAt: new Date(receivedAt.getTime() + slaHours * HOUR),
-        responseDueAt: new Date(receivedAt.getTime() + RESPONSE_MIN[input.priority] * MIN), title: input.title.trim(), details: input.details.trim(), attachments: input.attachments ?? [],
-        department: input.department ?? type.department ?? DEPARTMENT_FOR[input.category] ?? 'HD Team', docket: `DKT-${complaintId.slice(4)}`, status: 'Open', subStatus: 'New', impact: input.impact ?? 'None',
+        atmId: site.atmId, siteId: site.siteId, frId: site.frId, franchiseName: await franchiseName(site.frId), state: site.state, component: input.component ?? DEFAULT_COMPONENT[input.subcategory] ?? '', // field no longer on the form (UAT 15.12.2026); kept for reports
+        frMobile: ctx?.frMobile, frEmail: ctx?.frEmail, project: ctx?.project ?? projectOf(site.siteType), machineType: site.machineType || undefined, contacts: ctx?.contacts ?? {},
+        category: input.category, subcategory: input.subcategory, priority, slaHours, slaStartAt: receivedAt, slaDueAt: new Date(receivedAt.getTime() + slaHours * HOUR),
+        responseDueAt: new Date(receivedAt.getTime() + RESPONSE_MIN[priority] * MIN), title, details: (input.details ?? '').trim(), attachments: input.attachments ?? [],
+        department: input.department ?? type.department ?? DEPARTMENT_FOR[input.category] ?? 'HD Team', docket: `DKT-${complaintId.slice(4)}`, status: 'Open', subStatus: pendingCheck ? 'Pending CRM check' : 'New', impact: input.impact ?? 'None',
         ...(input.flm ? { flm: input.flm } : {}), evidenceGeo: (input.evidenceGeo ?? []).map((g) => ({ ...g, at: g.at ?? new Date() })),
-        updates: [], proposedFix: '', frSignOff: false, hdValidation: false, slaBreached: false, escalationLevel: 1, escalations: [], reopens: [], history: [hist(`Complaint logged via ${channelFor(authority)}`)],
+        crmCheck: pendingCheck ? 'Pending' : undefined,
+        updates: [], proposedFix: '', frSignOff: false, hdValidation: false, slaBreached: false, escalationLevel: 1, escalations: [], reopens: [], history: [hist(`Complaint logged via ${channelFor(authority)} (${authority})`)],
       }],
       sess(),
     )
     await audit({ entity: 'Complaint', ref: complaintId, action: 'Complaint created', after: c!.toObject() })
-    await emitWorkflow({ module: 'Complaint', event: 'Submit', refId: complaintId, frId: site.frId, vars: vars(c!), nextAction: { title: `Assign complaint ${complaintId} (${site.atmId} · ${input.subcategory})`, dueHours: Math.max(1, RESPONSE_MIN[input.priority] / 60), priority: input.priority } })
+    if (pendingCheck) {
+      // with the CRM Executive (franchise reporting manager, else the Complaint module owner) to check / edit / submit
+      await emitWorkflow({ module: 'Complaint', event: 'Pending', refId: complaintId, frId: site.frId, vars: { ...vars(c!), Pending_Action: 'CRM check, edit if required and submit' }, nextAction: { title: `Check and submit complaint ${complaintId} (${site.atmId} · ${input.subcategory}) raised in the app`, ownerId: await crmExecutiveOf(site.frId), dueHours: Math.max(1, RESPONSE_MIN[priority] / 60), priority } })
+    } else await markSubmitted(c!, `Submitted by ${a.name} (${authority})`)
     // UAT 04.12.2026: the franchisee gets an in-app alert as soon as the complaint is registered.
     const frUsers = await User.find({ franchiseId: site.frId, role: 'Franchisee', status: 'Active' }, { userId: 1, email: 1 }).lean()
     for (const u of frUsers) {
       await Notification.create([{ notificationId: await nextId('NTF', 6), at: new Date(), to: u.email ?? '', userId: u.userId, channel: 'In-app', module: 'Complaint', refId: complaintId, text: `Your complaint has been registered: ${complaintId} · ${site.atmId} · ${input.subcategory}. The ticket number follows by e-mail within 3–5 hours.`, read: false }], sess())
     }
-    return c!.toObject()
+    return (await Complaint.findOne({ complaintId }, null, sess()))!.toObject()
+  })
+}
+
+export type SubmitPatch = { category?: string; subcategory?: string; details?: string; flm?: 'Done' | 'Not Done'; reportingAuthority?: string; department?: Department; impact?: ComplaintDoc['impact']; note?: string }
+/**
+ * CRM Executive checks an app-raised complaint, modifies it if required and submits it (UAT 15.12.2026). A changed
+ * issue category re-derives the priority / SLA / department and regenerates the auto e-mail subject.
+ */
+export async function submitComplaint(id: string, p: SubmitPatch) {
+  return withTransaction(async () => {
+    const c = await loadComplaint(id)
+    if (c.status !== 'Open') throw conflict(`Complaint is ${c.status}`, 'INVALID_STATE')
+    if (c.crmCheck !== 'Pending') throw conflict('This complaint is already submitted', 'ALREADY_SUBMITTED')
+    const changes: { field: string; from: unknown; to: unknown }[] = []
+    const setF = <K extends keyof ComplaintDoc>(k: K, v: ComplaintDoc[K] | undefined) => {
+      if (v === undefined || v === c[k]) return
+      changes.push({ field: String(k), from: c[k], to: v })
+      ;(c as any)[k] = v
+    }
+    if (p.category || p.subcategory) {
+      const row = await assertComplaintType(p.category ?? c.category, p.subcategory ?? c.subcategory, { category: c.category, subcategory: c.subcategory })
+      const category = row?.category ?? p.category ?? c.category
+      const sub = row?.type ?? p.subcategory ?? c.subcategory
+      if (category !== c.category || sub !== c.subcategory) {
+        const autoTitle = c.title === complaintSubject(c.siteId, c.atmId, c.subcategory, c.receivedAt)
+        setF('category', category)
+        setF('subcategory', sub)
+        const priority = priorityOf(row, category)
+        if (priority !== c.priority) {
+          setF('priority', priority)
+          c.slaHours = await complaintSlaHoursFor(priority)
+          c.slaDueAt = new Date(c.slaStartAt.getTime() + c.slaHours * HOUR)
+          c.responseDueAt = new Date(c.receivedAt.getTime() + RESPONSE_MIN[priority] * MIN)
+        }
+        if (!p.department) setF('department', row?.department ?? DEPARTMENT_FOR[category] ?? c.department)
+        if (autoTitle) setF('title', complaintSubject(c.siteId, c.atmId, sub, c.receivedAt))
+      }
+    }
+    if (p.details !== undefined) setF('details', p.details.trim())
+    setF('flm', p.flm)
+    setF('department', p.department)
+    setF('impact', p.impact)
+    const auth = normalizeAuthority(p.reportingAuthority)
+    if (auth && auth !== c.reportingAuthority) {
+      setF('reportingAuthority', auth)
+      c.channel = channelFor(auth)
+    }
+    if (changes.length) c.history.push(hist(`CRM check: changed ${changes.map((x) => x.field).join(', ')}`, changes))
+    await markSubmitted(c, `Checked and submitted by ${currentActor().name}${p.note ? ` — ${p.note}` : ''}`)
+    if (changes.length) await audit({ entity: 'Complaint', ref: c.complaintId, action: 'Complaint modified at CRM check', before: Object.fromEntries(changes.map((x) => [x.field, x.from])), after: Object.fromEntries(changes.map((x) => [x.field, x.to])) })
+    return c.toObject()
   })
 }
 
@@ -138,6 +243,8 @@ export async function assignComplaint(id: string, employeeId: string, note?: str
     c.respondedAt ??= new Date()
     c.history.push(hist(`${prev ? `Reassigned ${prev} →` : 'Assigned to'} ${e.name}${note ? ` — ${note}` : ''}`))
     await c.save(sess())
+    // assigning an app-raised complaint that is still with the CRM check submits it (level-1 e-mail)
+    if (c.crmCheck === 'Pending') await markSubmitted(c, `Submitted by ${currentActor().name} on assignment`)
     await audit({ entity: 'Complaint', ref: c.complaintId, action: 'Complaint assigned', detail: `${e.employeeId} ${e.name}` })
     const hoursLeft = Math.max(1, Math.round((c.slaDueAt.getTime() - Date.now()) / HOUR))
     await emitWorkflow({ module: 'Complaint', event: 'Assign', refId: c.complaintId, frId: c.frId, vars: vars(c), nextAction: { title: `Resolve complaint ${c.complaintId}: ${c.title}`.slice(0, 200), ownerId: e.employeeId, dueHours: hoursLeft, priority: c.priority } })
@@ -229,7 +336,10 @@ export async function returnComplaint(id: string, reason: string) {
   })
 }
 
-/** Reopen (franchise for its own complaints, or staff) — the SLA restarts. */
+/**
+ * Re-Open (franchise for its own complaints, or staff with the Verify right — same as close): from the complaint record's
+ * closure section and from the complaints report (MIS & Reports). Reason mandatory; the SLA restarts; history + audit.
+ */
 export async function reopenComplaint(id: string, reason: string, req: Request) {
   return withTransaction(async () => {
     const c = await loadComplaint(id, req)
@@ -238,7 +348,7 @@ export async function reopenComplaint(id: string, reason: string, req: Request) 
     const a = currentActor()
     c.reopens.push({ at: now, by: a.name, reason })
     c.status = 'Open'
-    c.subStatus = c.owner ? 'Assigned' : 'New'
+    c.subStatus = 'Reopened' // UAT 15.12.2026: closed → Open / Reopened
     c.resolution = undefined
     c.closedAt = undefined
     c.closedBy = undefined

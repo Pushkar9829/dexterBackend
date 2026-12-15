@@ -62,7 +62,7 @@ export function assertIndependentApprover(t: MakerTrail & { verifiedBy?: string 
 }
 
 // ── Template rendering ──────────────────────────────────────────────────
-export type RecordVars = Partial<Record<'Record_ID' | 'Site_ID' | 'ATM_ID' | 'Site_LOI_Number' | 'Franchise_Name' | 'Current_Status' | 'Pending_Action' | 'Approver_Name' | 'Due_Date', string>>
+export type RecordVars = Partial<Record<'Record_ID' | 'Site_ID' | 'ATM_ID' | 'Site_LOI_Number' | 'Franchise_Name' | 'Current_Status' | 'Pending_Action' | 'Approver_Name' | 'Due_Date' | 'Email_Subject', string>>
 export const fillTemplate = (txt: string, vars: Record<string, string>) => txt.replace(/\{([A-Za-z_]+)\}/g, (m, k: string) => vars[k] ?? m)
 const fmtDate = (d: Date) => d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
 
@@ -158,6 +158,8 @@ export type EmitInput = {
   /** What is now pending and for whom (omit to just complete the open task of refId). */
   nextAction?: { title: string; ownerId?: string; dueHours?: number; priority?: Priority }
   franchiseEmail?: string
+  /** Extra CC addresses (e.g. the module's escalation contacts at the level the mail goes to). */
+  cc?: string[]
 }
 
 /**
@@ -213,9 +215,9 @@ export async function emitWorkflow(input: EmitInput) {
         Franchise_Name: vars.Franchise_Name ?? '—', Employee_Name: actor.name, Assigned_To: assignee?.name ?? '—', Approver_Name: vars.Approver_Name ?? approver?.name ?? '—',
         Submission_Date: now.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }), Due_Date: task ? fmtDate(task.dueAt) : (vars.Due_Date ?? '—'),
         Current_Status: vars.Current_Status ?? event, Pending_Action: vars.Pending_Action ?? task?.title ?? '—', Escalation_Level: String(task?.escalationLevel ?? 1),
-        Portal_Link: `${env.PORTAL_URL}/`, Task_ID: task?.taskId ?? '—', Pending_Days: '0',
+        Portal_Link: `${env.PORTAL_URL}/`, Task_ID: task?.taskId ?? '—', Pending_Days: '0', Email_Subject: vars.Email_Subject ?? `${module} ${refId}`,
       }
-      const cc = await ccFor(tpl.ccRoles, assignee, input.franchiseEmail)
+      const cc = [...new Set([...(await ccFor(tpl.ccRoles, assignee, input.franchiseEmail)), ...(input.cc ?? [])].filter(Boolean))]
       emailId = await queueEmail({ tpl, module, refId, event, subject: fillTemplate(tpl.subject, all), body: fillTemplate(tpl.body, all), recipients, taskId: task?.taskId, cc, frId: input.frId })
       if (task) {
         await Task.updateOne({ taskId: task.taskId }, { $push: { emailRefs: emailId } }, sess())

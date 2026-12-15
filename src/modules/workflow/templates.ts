@@ -15,6 +15,16 @@ const t = (code: string, module: WfModule, event: WfEvent, subject: string, to: 
   history: [{ version: 1, at: SEED_AT, by: 'System', subject, body: BODY, to, cc: [], bcc: [] }],
 })
 
+/**
+ * UAT 15.12.2026: a complaint submitted by the CRM Executive (raised on the CRM, or checked after an app raise) goes
+ * automatically to escalation level 1 — no Admin approval. Subject = the complaint's e-mail subject
+ * (Site ID || ATM ID || Issue Category || dd.mm.yyyy). Also inserted on use (complaints/service.ts) for older databases.
+ */
+export const COMPLAINT_SUBMIT_BODY = `Dear {Assigned_To},\n\nComplaint {Record_ID} has been registered and submitted by {Employee_Name}.\nSite {Site_ID} / ATM {ATM_ID} ({Franchise_Name}) · {Current_Status}.\nPending action: {Pending_Action}. Due: {Due_Date}.\n\nOpen: {Portal_Link}\n\nDexter India ERP`
+export function complaintSubmitTemplate(): T {
+  return { ...t('COMPLAINT_SUBMIT', 'Complaint', 'Submit', '{Email_Subject}', 'Hierarchy L1'), name: 'Complaint – Submit (level 1)', body: COMPLAINT_SUBMIT_BODY, history: [{ version: 1, at: SEED_AT, by: 'System', subject: '{Email_Subject}', body: COMPLAINT_SUBMIT_BODY, to: 'Hierarchy L1', cc: [], bcc: [] }] }
+}
+
 export function seedTemplateList(): T[] {
   return [
     t('CBR_SUBMIT', 'CBR', 'Submit', 'CBR {Record_ID} submitted for verification – {ATM_ID}', 'Assigned Employee'),
@@ -29,6 +39,7 @@ export function seedTemplateList(): T[] {
     t('DISPUTE_APPROVE', 'Reconciliation', 'Approve', 'Dispute {Record_ID} approved – sent to bank', 'Hierarchy L1'),
     t('CHARGEBACK_PENDING', 'Reconciliation', 'Pending', 'Chargeback {Record_ID}: franchise response due within 24 hours', 'Franchise', 'Scheduled'),
     t('COMPLAINT_ASSIGN', 'Complaint', 'Assign', 'Complaint {Record_ID} assigned to you – {Site_ID}', 'Assigned Employee'),
+    complaintSubmitTemplate(),
     t('INSTALL_SUBMIT', 'Site Installation', 'Submit', 'Site {Site_LOI_Number} submitted for Admin approval', 'Approver'),
     t('INSTALL_REJECT', 'Site Installation', 'Reject', 'Site {Site_LOI_Number} returned for correction', 'Assigned Employee'),
     t('INSTALL_APPROVE', 'Site Installation', 'Approve', 'Site {Site_LOI_Number} installation approved', 'Hierarchy L1'),

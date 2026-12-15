@@ -11,12 +11,13 @@ import { audit } from '../audit/service.js'
 import { complaintGuard, type ComplaintAccess } from './access.js'
 import { Site } from '../sites/model.js'
 import { assertVisible, frScope, hist, isFranchisee, resolveSite, sendCsv } from '../opsintel/shared.js'
-import { COMPONENTS, Complaint, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, FlmLog, IMPACTS, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
+import { COMPONENTS, Complaint, complaintSubject, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, FlmLog, IMPACTS, LEGACY_REPORTING_AUTHORITIES, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
 import { complaintSlaHours, complaintSlaHoursFor } from './sla.js'
-import { assertComplaintType, categoriesOf, ENGINEER_TYPES, listComplaintTypes } from './typeMaster.js'
+import { assertComplaintType, categoriesOf, ENGINEER_TYPES, listComplaintTypes, priorityOf } from './typeMaster.js'
+import { complaintSiteContext } from './context.js'
 import { COMPLAINT_SLA_CATEGORY } from '../setupcfg/model.js'
 import { complaintExtrasRouter } from './extras.js'
-import { addUpdate, assignComplaint, closeComplaint, createComplaint, createMaintenance, loadComplaint, logFlm, setTicketNo, reopenComplaint, resolveComplaint, returnComplaint } from './service.js'
+import { addUpdate, assignComplaint, closeComplaint, createComplaint, createMaintenance, loadComplaint, logFlm, setTicketNo, reopenComplaint, resolveComplaint, returnComplaint, submitComplaint } from './service.js'
 
 export const complaintsRouter = Router()
 const HIDE = { _id: 0 } as const
@@ -47,17 +48,20 @@ complaintsRouter.get('/meta', VIEW, async (_req, res) => {
   const active = types.filter((t) => t.active)
   const legacyCategories: Record<string, string[]> = {}
   for (const t of types) if (!t.active) (legacyCategories[t.category] ??= []).push(t.type)
-  res.json({ categories: categoriesOf(active), types: active.map(({ typeId, category, type, flmRequired, department, engineerType }) => ({ typeId, category, type, flmRequired, department, engineerType })), legacyCategories, engineerTypes: ENGINEER_TYPES, priorities: PRIORITIES, slaHours: await complaintSlaHours(), defaultSlaHours: SLA_HOURS, slaRuleCategory: COMPLAINT_SLA_CATEGORY, departments: DEPARTMENTS, escalationMatrix: ESCALATION_MATRIX, escalation: 'Central hierarchy (Setup › Hierarchy & escalation, module Complaint)', verifyStep: true, components: COMPONENTS, reportingAuthorities: REPORTING_AUTHORITIES, subStatuses: SUB_STATUSES, outcomes: OUTCOMES, impacts: IMPACTS, updateKinds: UPDATE_KINDS })
+  res.json({ categories: categoriesOf(active), types: active.map(({ typeId, category, type, flmRequired, department, engineerType, priority }) => ({ typeId, category, type, flmRequired, department, engineerType, priority: priority ?? priorityOf(null, category) })), legacyCategories, engineerTypes: ENGINEER_TYPES, priorities: PRIORITIES, slaHours: await complaintSlaHours(), defaultSlaHours: SLA_HOURS, slaRuleCategory: COMPLAINT_SLA_CATEGORY, departments: DEPARTMENTS, escalationMatrix: ESCALATION_MATRIX, escalation: 'Central hierarchy (Setup › Hierarchy & escalation, module Complaint)', verifyStep: true, components: COMPONENTS, reportingAuthorities: REPORTING_AUTHORITIES, legacyReportingAuthorities: LEGACY_REPORTING_AUTHORITIES, subStatuses: SUB_STATUSES, outcomes: OUTCOMES, impacts: IMPACTS, updateKinds: UPDATE_KINDS })
 })
 
 const listQuery = paginationQuery.extend({
   status: z.enum(['Open', 'Resolved', 'Closed']).optional(), priority: z.enum(PRIORITIES).optional(), category: z.string().optional(), department: z.string().optional(), atmId: z.string().toUpperCase().optional(),
   frId: z.string().optional(), owner: z.string().optional(), state: z.string().optional(), slaBreached: z.enum(['true', 'false']).optional(), mine: z.enum(['true']).optional(), from: zIsoDate.optional(), to: zIsoDate.optional(),
+  /** UAT 15.12.2026: app-raised complaints waiting for the CRM check (Pending) / submitted ones. */
+  crmCheck: z.enum(['Pending', 'Submitted']).optional(),
 })
 function filterOf(req: Request) {
   const q = req.valid.query
   const f: Record<string, unknown> = { ...pickFilters(q, ['status', 'priority', 'category', 'department', 'atmId', 'frId', 'owner', 'state']), ...textFilter(q.q, ['complaintId', 'atmId', 'title', 'franchiseName', 'docket']), ...frScope(req) }
   if (q.slaBreached) f.slaBreached = q.slaBreached === 'true'
+  if (q.crmCheck) f.crmCheck = q.crmCheck === 'Pending' ? 'Pending' : { $ne: 'Pending' }
   if (q.mine) f.owner = req.auth!.employeeId ?? '__none__'
   if (req.auth!.role === 'Engineer') f.owner = req.auth!.employeeId ?? '__none__' // engineers see their own queue
   if (q.from || q.to) f.receivedAt = { ...(q.from ? { $gte: new Date(`${q.from}T00:00:00+05:30`) } : {}), ...(q.to ? { $lte: new Date(`${q.to}T23:59:59+05:30`) } : {}) }
@@ -70,8 +74,8 @@ complaintsRouter.get('/', VIEW, validate({ query: listQuery }), async (req, res)
 complaintsRouter.get('/export.csv', guard('export'), validate({ query: listQuery }), async (req, res) => {
   const rows = await Complaint.find(filterOf(req), HIDE).sort('-receivedAt').limit(20_000).lean()
   sendCsv(res, 'complaints', [
-    { key: 'complaintId', label: 'Complaint' }, { key: 'receivedAt', label: 'Received' }, { key: 'atmId', label: 'ATM ID' }, { key: 'franchiseName', label: 'Franchise' }, { key: 'category', label: 'Category' }, { key: 'subcategory', label: 'Sub-category' },
-    { key: 'priority', label: 'Priority' }, { key: 'slaHours', label: 'SLA (h)' }, { key: 'slaState', label: 'SLA status' }, { key: 'department', label: 'Department' }, { key: 'ownerName', label: 'Assigned to' }, { key: 'status', label: 'Status' }, { key: 'escalationLevel', label: 'Escalation' },
+    { key: 'complaintId', label: 'Complaint' }, { key: 'receivedAt', label: 'Received' }, { key: 'reportingAuthority', label: 'Reporting authority' }, { key: 'siteId', label: 'Site ID' }, { key: 'atmId', label: 'ATM ID' }, { key: 'franchiseName', label: 'Complainant / FR' }, { key: 'frMobile', label: 'FR mobile' }, { key: 'project', label: 'Project' }, { key: 'category', label: 'Category' }, { key: 'subcategory', label: 'Issue category' },
+    { key: 'flm', label: 'FLM status' }, { key: 'title', label: 'Email subject' }, { key: 'priority', label: 'Priority' }, { key: 'slaHours', label: 'SLA (h)' }, { key: 'slaState', label: 'SLA status' }, { key: 'department', label: 'Department' }, { key: 'ownerName', label: 'Assigned to' }, { key: 'status', label: 'Status' }, { key: 'escalationLevel', label: 'Escalation' },
   ], rows.map((c) => ({ ...c, slaState: slaState(c) })))
 })
 
@@ -128,9 +132,12 @@ complaintsRouter.post('/maintenance/:id/done', guard('work'), validate({ body: z
   res.json(out)
 })
 
+const AUTHORITIES = [...REPORTING_AUTHORITIES, ...LEGACY_REPORTING_AUTHORITIES] as [string, ...string[]]
 const createBody = z.object({
-  atmOrSite: z.string().trim().min(1), category: z.string().min(1), subcategory: z.string().min(1), priority: z.enum(PRIORITIES), title: z.string().trim().min(3).max(200), details: z.string().trim().max(4000).default(''),
-  reportingAuthority: z.enum(REPORTING_AUTHORITIES as [string, ...string[]]).optional(), component: z.string().optional(), department: z.enum(DEPARTMENTS).optional(), impact: z.enum(IMPACTS).optional(),
+  // UAT 15.12.2026: priority "as per issue" (Complaint Type Master) and the e-mail subject (Site || ATM || Issue || date)
+  // are filled by the server when not given; the old reporting-authority values are still accepted (mapped).
+  atmOrSite: z.string().trim().min(1), category: z.string().min(1), subcategory: z.string().min(1), priority: z.enum(PRIORITIES).optional(), title: z.string().trim().min(3).max(200).optional(), details: z.string().trim().max(4000).default(''),
+  reportingAuthority: z.enum(AUTHORITIES).optional(), submit: z.boolean().optional(), component: z.string().optional(), department: z.enum(DEPARTMENTS).optional(), impact: z.enum(IMPACTS).optional(),
   attachments: z.array(z.string()).max(10).optional(), receivedAt: z.coerce.date().optional(),
   flm: z.enum(['Done', 'Not Done']).optional(),
   evidenceGeo: z.array(z.object({ fileId: z.string().max(40).optional(), kind: z.enum(['photo', 'video']), lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180), accuracyM: z.number().min(0).max(100_000).optional(), at: z.coerce.date().optional() })).max(10).optional(),
@@ -148,6 +155,22 @@ complaintsRouter.get('/flm', guard('view'), validate({ query: paginationQuery.ex
   const scope = req.auth!.role === 'Franchisee' ? { frId: req.auth!.franchiseId ?? '__none__' } : {}
   res.json(await paginate(FlmLog, { ...scope, ...pickFilters(q, ['atmId', 'category']) }, q, { defaultSort: '-at', projection: { _id: 0 } }))
 })
+/**
+ * Site context for the Log complaint form (UAT 15.12.2026): FR name / mobile / e-mail, project (HPY-WLA / HPY-BM),
+ * machine type and the RH / SSM / RM / engineer auto-selected from the Site Master, franchise and employee database.
+ */
+complaintsRouter.get('/site-context/:ref', guard('raise', 'raise'), async (req, res) => {
+  const site = await resolveSite(String(req.params.ref))
+  assertVisible(req, site, 'Site')
+  const ctx = await complaintSiteContext({ siteId: site.siteId })
+  res.json(ctx)
+})
+
+/** CRM Executive checks an app-raised complaint, modifies it if required and submits it → level-1 e-mail (no Admin approval). */
+complaintsRouter.post('/:id/submit', guard('work'), validate({ body: z.object({ category: z.string().trim().min(2).max(60).optional(), subcategory: z.string().trim().min(2).max(80).optional(), details: z.string().trim().max(4000).optional(), flm: z.enum(['Done', 'Not Done']).optional(), reportingAuthority: z.enum(AUTHORITIES).optional(), department: z.enum(DEPARTMENTS).optional(), impact: z.enum(IMPACTS).optional(), note: z.string().trim().max(500).optional() }).strict() }), async (req, res) => {
+  res.json(await submitComplaint(String(req.params.id), req.valid.body))
+})
+
 /** CRM records the external ticket number received by e-mail. */
 complaintsRouter.post('/:id/ticket', guard('work'), validate({ body: z.object({ ticketNo: z.string().trim().min(2).max(60) }) }), async (req, res) => {
   res.json(await setTicketNo(String(req.params.id), req.valid.body.ticketNo))
@@ -179,7 +202,7 @@ complaintsRouter.get('/:id/ai', guard('view'), async (req, res) => {
 
 /** Priority / department change (reason mandatory) — SLA deadline recomputed from the SLA start. */
 /** Edit an open complaint (reason mandatory): priority / department / component, category (+ sub-category), title and details. */
-complaintsRouter.patch('/:id', guard('work'), validate({ body: z.object({ priority: z.enum(PRIORITIES).optional(), department: z.enum(DEPARTMENTS).optional(), component: z.string().optional(), category: z.string().trim().min(2).max(60).optional(), subcategory: z.string().trim().min(2).max(80).optional(), title: z.string().trim().min(4).max(200).optional(), details: z.string().trim().max(4000).optional(), reason: z.string().trim().min(3) }) }), async (req, res) => {
+complaintsRouter.patch('/:id', guard('work'), validate({ body: z.object({ priority: z.enum(PRIORITIES).optional(), department: z.enum(DEPARTMENTS).optional(), component: z.string().optional(), category: z.string().trim().min(2).max(60).optional(), subcategory: z.string().trim().min(2).max(80).optional(), title: z.string().trim().min(4).max(200).optional(), details: z.string().trim().max(4000).optional(), flm: z.enum(['Done', 'Not Done']).optional(), reason: z.string().trim().min(3) }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const c = await loadComplaint(String(req.params.id))
     if (c.status !== 'Open') throw forbidden(`Complaint is ${c.status}`, 'LOCKED')
@@ -196,6 +219,9 @@ complaintsRouter.patch('/:id', guard('work'), validate({ body: z.object({ priori
       // a new category routes to its department unless one is given explicitly
       const dept = row?.department ?? DEPARTMENT_FOR[category]
       if (patch.category && patch.category !== c.category && !patch.department && dept) patch.department = dept
+      // UAT 15.12.2026: an auto e-mail subject (Site || ATM || Issue || date) follows the new issue category
+      const newSub = patch.subcategory ?? c.subcategory
+      if (!patch.title && newSub !== c.subcategory && c.title === complaintSubject(c.siteId, c.atmId, c.subcategory, c.receivedAt)) patch.title = complaintSubject(c.siteId, c.atmId, newSub, c.receivedAt)
     }
     const keys = (Object.keys(patch) as (keyof typeof patch)[]).filter((k) => patch[k] !== undefined && patch[k] !== (c as any)[k])
     if (!keys.length) throw badRequest('Nothing changed', undefined, 'NO_CHANGE')

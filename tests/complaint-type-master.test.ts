@@ -67,7 +67,7 @@ describe('GET /complaints/meta', () => {
     expect(m.categories.Network).toEqual(['Network Flapping Issue', 'Network Issue', 'Router Issue', 'V-SAT Issue'])
     expect(m.categories['Power & UPS']).toBeUndefined()
     expect(m.types).toHaveLength(53)
-    expect(m.types.find((t: any) => t.type === 'Grouting Issue')).toEqual({ typeId: 'CT-0016', category: 'ATM', type: 'Grouting Issue', flmRequired: false, department: 'Field Service', engineerType: 'ATM' })
+    expect(m.types.find((t: any) => t.type === 'Grouting Issue')).toEqual({ typeId: 'CT-0016', category: 'ATM', type: 'Grouting Issue', flmRequired: false, department: 'Field Service', engineerType: 'ATM', priority: 'High' }) // priority: UAT 15.12.2026 (category default)
     expect(m.types.find((t: any) => t.type === 'Router Issue')).toMatchObject({ flmRequired: true, engineerType: 'Network' })
     expect(m.legacyCategories['Power & UPS']).toEqual(['Battery failure', 'UPS alarm', 'Mains power outage'])
   })
