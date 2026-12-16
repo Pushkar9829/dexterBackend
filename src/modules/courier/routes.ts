@@ -7,12 +7,13 @@ import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
 import { audit } from '../audit/service.js'
+import { Employee } from '../employees/model.js'
 import { addHrmsExpense } from '../hrms/api.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { attachFile, opsGuard, resolveSite, sendCsv } from '../opsintel/shared.js'
 import {
-  addressSnapshot, ATTACHMENT_DOCUMENT_TYPES, BY_HAND_COURIERS, CHEQUE_LINK_TYPES, CHEQUE_VERIFICATION, COURIER_COMPANIES, DAK_BRANCHES, DAK_DEPARTMENTS, DakCheque, DAK_MODES, DAK_TAGS, DakAddress, DELIVERY_STATUSES, DOCUMENT_CATEGORIES, DOCUMENT_TYPES, ENVELOPE_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
-  type CustodyEvent, type DakFile, type InwardStatus,
+  addressSnapshot, ATTACHMENT_DOCUMENT_TYPES, BY_HAND_COURIERS, DAK_MASTER_KINDS, DakMasterValue, CHEQUE_LINK_TYPES, CHEQUE_VERIFICATION, COURIER_COMPANIES, DAK_BRANCHES, DAK_DEPARTMENTS, DakCheque, DAK_MODES, DAK_TAGS, DakAddress, DELIVERY_STATUSES, DOCUMENT_CATEGORIES, DOCUMENT_TYPES, ENVELOPE_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
+  type CustodyEvent, type DakFile, type DakMasterKind, type InwardStatus,
 } from './model.js'
 
 export const courierRouter = Router()
@@ -24,8 +25,42 @@ const APPROVE = opsGuard('Postal / Courier', [])
 const HIDE = { _id: 0 } as const
 const ev = (action: string, extra: Partial<CustodyEvent> = {}): CustodyEvent => ({ at: new Date(), by: currentActor().name, action, ...extra })
 
-courierRouter.get('/meta', VIEW, (_req, res) => {
-  res.json({ modes: DAK_MODES, courierCompanies: COURIER_COMPANIES, envelopeTypes: ENVELOPE_TYPES, documentTypes: DOCUMENT_TYPES, documentCategories: DOCUMENT_CATEGORIES, attachmentDocumentTypes: ATTACHMENT_DOCUMENT_TYPES, departments: DAK_DEPARTMENTS, tags: DAK_TAGS, racks: RACKS, inwardStatuses: INWARD_STATUSES, deliveryStatuses: DELIVERY_STATUSES, paidByKinds: PAID_BY_KINDS, branches: DAK_BRANCHES, chequeLinkTypes: CHEQUE_LINK_TYPES, chequeVerification: CHEQUE_VERIFICATION })
+// ── Dak masters (UAT 16.12): built-in courier / document lists + values added from the outward form ──
+const BUILT_IN: Record<DakMasterKind, readonly string[]> = { courier: COURIER_COMPANIES, documentType: ATTACHMENT_DOCUMENT_TYPES }
+async function masterList(kind: DakMasterKind): Promise<string[]> {
+  const added = await DakMasterValue.find({ kind }, { _id: 0, value: 1 }).sort('value').lean()
+  const keys = new Set(BUILT_IN[kind].map((v) => v.toLowerCase()))
+  return [...BUILT_IN[kind], ...added.map((a) => a.value).filter((v) => !keys.has(v.toLowerCase()))]
+}
+/** Remember a value typed on the form (no-op when it is built in or already saved, whatever the case). Returns the stored spelling. */
+async function addMasterValue(kind: DakMasterKind, raw: string): Promise<string> {
+  const value = raw.trim().replace(/\s+/g, ' ')
+  const key = value.toLowerCase()
+  const builtIn = BUILT_IN[kind].find((v) => v.toLowerCase() === key)
+  if (!value || builtIn) return builtIn ?? value
+  const existing = await DakMasterValue.findOne({ kind, key }, null, sess()).lean()
+  if (existing) return existing.value
+  const a = currentActor()
+  await DakMasterValue.create([{ kind, value, key, createdBy: a.userId, createdByName: a.name }], sess())
+  await audit({ entity: 'DakMasterValue', ref: `${kind}:${value}`, action: `Dak ${kind === 'courier' ? 'courier provider' : 'document type'} added`, detail: value })
+  return value
+}
+
+courierRouter.get('/meta', VIEW, async (_req, res) => {
+  const [courierCompanies, attachmentDocumentTypes] = await Promise.all([masterList('courier'), masterList('documentType')])
+  res.json({ modes: DAK_MODES, courierCompanies, envelopeTypes: ENVELOPE_TYPES, documentTypes: DOCUMENT_TYPES, documentCategories: DOCUMENT_CATEGORIES, attachmentDocumentTypes, departments: DAK_DEPARTMENTS, tags: DAK_TAGS, racks: RACKS, inwardStatuses: INWARD_STATUSES, deliveryStatuses: DELIVERY_STATUSES, paidByKinds: PAID_BY_KINDS, branches: DAK_BRANCHES, chequeLinkTypes: CHEQUE_LINK_TYPES, chequeVerification: CHEQUE_VERIFICATION })
+})
+
+/** Add a Courier Provider / Document type to the dropdown (searchable select with "+ Add"). */
+courierRouter.get('/masters/:kind', VIEW, validate({ params: z.object({ kind: z.enum(DAK_MASTER_KINDS) }) }), async (req, res) => {
+  const kind = req.valid.params.kind as DakMasterKind
+  const added = await DakMasterValue.find({ kind }, { _id: 0, value: 1 }).sort('value').lean()
+  res.json({ kind, values: await masterList(kind), added: added.map((a) => a.value) })
+})
+courierRouter.post('/masters', WRITE, validate({ body: z.object({ kind: z.enum(DAK_MASTER_KINDS), value: z.string().trim().min(2).max(80) }) }), async (req, res) => {
+  const { kind, value } = req.valid.body
+  const stored = await withTransaction(() => addMasterValue(kind, value))
+  res.status(201).json({ kind, value: stored, values: await masterList(kind) })
 })
 
 async function files(ids: string[] | undefined, kind: string, ref: string, frId?: string): Promise<DakFile[]> {
@@ -189,14 +224,27 @@ courierRouter.post('/inward/:dakId/scans', WRITE, validate({ body: z.object({ fi
 })
 
 // ── Outward ─────────────────────────────────────────────────────────────
+const outwardChequeBody = z.object({
+  chequeNo: z.string().trim().regex(/^\d{6}$/, 'Cheque No. must be 6 digits'), chequeDate: zIsoDate, bankName: z.string().trim().min(2).max(80),
+  amountPaise: z.number().int().positive(), payee: z.string().trim().min(2).max(120), purpose: z.string().trim().max(300).default(''),
+})
 const outwardBody = z.object({
   dispatchDate: zIsoDate, branch: z.string().trim().max(80).default(''), recipientName: z.string().trim().min(2), addressId: z.string().min(1),
   recipientPhone: z.string().trim().max(20).default(''), recipientEmail: z.union([z.literal(''), z.string().trim().email()]).default(''),
   document: z.object({ name: z.string().trim().min(2), type: z.string().default('Other'), reference: z.string().default(''), particulars: z.string().trim().max(500).default('') }), copyFileId: z.string().optional(),
-  courierCompany: z.enum(COURIER_COMPANIES), awb: z.string().trim().default(''), chargesPaise: z.number().int().min(0).default(0),
+  // UAT 16.12: Courier Provider is searchable + addable — any name; new names join the courier master on save
+  courierCompany: z.string().trim().min(2).max(80), awb: z.string().trim().default(''), chargesPaise: z.number().int().min(0).default(0),
   paidBy: z.object({ kind: z.enum(PAID_BY_KINDS), name: z.string().trim().min(2) }), paymentProofFileId: z.string().optional(), department: z.enum(DAK_DEPARTMENTS), costCentre: z.string().default(''),
   mapping: z.object({ siteId: z.string().optional(), atmId: z.string().optional() }).optional(), inwardRef: z.string().optional(),
   handledBy: z.string().trim().max(80).default(''), remarks: z.string().trim().max(500).default(''),
+  /** Employee code of the Handled By staff; resolved from the Employee master when omitted. */
+  handledByCode: z.string().trim().max(40).default(''),
+  /** UAT 16.12 "Cheque details": Cheque enclosed? + cheque rows in sequence. */
+  chequeEnclosed: z.boolean().default(false),
+  cheques: z.array(outwardChequeBody).max(50).default([]),
+}).superRefine((b, ctx) => {
+  if (b.chequeEnclosed && !b.cheques.length) ctx.addIssue({ code: 'custom', path: ['cheques'], message: 'Add at least one cheque row when "Cheque enclosed?" is Yes' })
+  if (!b.chequeEnclosed && b.cheques.length) ctx.addIssue({ code: 'custom', path: ['chequeEnclosed'], message: 'Set "Cheque enclosed?" to Yes to save cheque rows' })
 })
 courierRouter.get('/outward', VIEW, validate({ query: paginationQuery.extend({ deliveryStatus: z.enum(DELIVERY_STATUSES).optional(), approval: z.enum(['Pending', 'Approved']).optional(), courierCompany: z.string().optional(), department: z.string().optional(), branch: z.string().optional(), from: zIsoDate.optional(), to: zIsoDate.optional() }) }), async (req, res) => {
   const q = req.valid.query
@@ -230,11 +278,24 @@ courierRouter.post('/outward', WRITE, validate({ body: outwardBody }), async (re
     const { copyFileId: _c, paymentProofFileId: _p, ...rest } = b
     void _c
     void _p
-    const expense = await raiseExpense({ ...b, dakId })
+    // New Courier Provider / Document type values typed on the form join the dak masters (case-insensitive match keeps the stored spelling)
+    rest.courierCompany = await addMasterValue('courier', b.courierCompany)
+    if (rest.document.type && rest.document.type !== 'Other') rest.document = { ...rest.document, type: await addMasterValue('documentType', rest.document.type) }
+    // Handled By staff → employee code from the Employee master (by code when given, else by active name)
+    if (b.handledBy || b.handledByCode) {
+      const emp = b.handledByCode
+        ? await Employee.findOne({ employeeId: b.handledByCode.toUpperCase() }, { _id: 0, employeeId: 1, name: 1 }, sess()).lean()
+        : await Employee.findOne({ name: b.handledBy, status: 'Active' }, { _id: 0, employeeId: 1, name: 1 }, sess()).lean()
+      if (b.handledByCode && !emp) throw badRequest(`Employee ${b.handledByCode} is not in the Employee master`, undefined, 'EMPLOYEE_NOT_FOUND')
+      rest.handledByCode = emp?.employeeId ?? ''
+      if (emp && !rest.handledBy) rest.handledBy = emp.name
+    }
+    const cheques = b.chequeEnclosed ? (b.cheques as z.infer<typeof outwardChequeBody>[]).map((c, i) => ({ seq: i + 1, ...c })) : []
+    const expense = await raiseExpense({ ...b, courierCompany: rest.courierCompany, dakId })
     const [o] = await OutwardDak.create(
       [{
-        ...rest, dakId, mapping, copy, paymentProof: proof, addressSnapshot: addressSnapshot(addr), deliveryStatus: 'Dispatched', dispatchedBy: actor.userId, dispatchedByName: actor.name, approval: 'Pending', expense,
-        history: [ev('Created', { note: `${b.courierCompany}${b.awb ? ` · ${b.awb}` : ''}` }), ev('Dispatched', { note: `To ${addr.organization}` })],
+        ...rest, cheques, dakId, mapping, copy, paymentProof: proof, addressSnapshot: addressSnapshot(addr), deliveryStatus: 'Dispatched', dispatchedBy: actor.userId, dispatchedByName: actor.name, approval: 'Pending', expense,
+        history: [ev('Created', { note: `${b.courierCompany}${b.awb ? ` · ${b.awb}` : ''}` }), ev('Dispatched', { note: `To ${addr.organization}${cheques.length ? ` · ${cheques.length} cheque(s) enclosed` : ''}` })],
       }],
       sess(),
     )
@@ -355,6 +416,9 @@ courierRouter.post('/inward/:dakId/cheques', WRITE, validate({ body: chequeBody 
   res.status(201).json(out)
 })
 
+/** "1. #123456 dt 2026-12-16 HDFC Bank ₹5000.00 to X (purpose); 2. …" for exports. */
+export const chequeText = (list: { seq: number; chequeNo: string; chequeDate: string; bankName: string; amountPaise: number; payee: string; purpose?: string }[] | undefined) =>
+  (list ?? []).map((c) => `${c.seq}. #${c.chequeNo} dt ${c.chequeDate} ${c.bankName} INR ${(c.amountPaise / 100).toFixed(2)} to ${c.payee}${c.purpose ? ` (${c.purpose})` : ''}`).join('; ')
 export const courierReportRows = {
   inward: async (filter: Record<string, unknown> = {}) => InwardDak.find(filter, HIDE).sort('-receivedAt').limit(20_000).lean(),
   outward: async (filter: Record<string, unknown> = {}) => OutwardDak.find(filter, HIDE).sort('-dispatchDate').limit(20_000).lean(),
@@ -364,6 +428,7 @@ courierRouter.get('/export/:kind.csv', VIEW, async (req: Request, res) => {
   if (kind === 'inward')
     return void sendCsv(res, 'postal-inward', [{ key: 'dakId', label: 'Dak ID' }, { key: 'receivedAt', label: 'Received' }, { key: 'mode', label: 'Mode' }, { key: 'docketNo', label: 'Docket' }, { key: 'sender', label: 'Sender' }, { key: 'documentType', label: 'Document' }, { key: 'department', label: 'Department' }, { key: 'custodian', label: 'Custodian' }, { key: 'status', label: 'Status' }], (await courierReportRows.inward()).map((d) => ({ ...d, sender: `${d.sender.name} ${d.sender.organization}`.trim() })))
   if (kind === 'outward')
-    return void sendCsv(res, 'postal-outward', [{ key: 'dakId', label: 'Dak ID' }, { key: 'dispatchDate', label: 'Dispatched' }, { key: 'recipientName', label: 'Recipient' }, { key: 'addressSnapshot', label: 'Address' }, { key: 'courierCompany', label: 'Courier' }, { key: 'awb', label: 'AWB' }, { key: 'charges', label: 'Charges (INR)' }, { key: 'deliveryStatus', label: 'Delivery' }, { key: 'approval', label: 'Approval' }], (await courierReportRows.outward()).map((d) => ({ ...d, charges: (d.chargesPaise / 100).toFixed(2) })))
+    return void sendCsv(res, 'postal-outward', [{ key: 'dakId', label: 'Dak ID' }, { key: 'dispatchDate', label: 'Dispatched' }, { key: 'recipientName', label: 'Recipient' }, { key: 'addressSnapshot', label: 'Address' }, { key: 'courierCompany', label: 'Courier' }, { key: 'awb', label: 'AWB' }, { key: 'charges', label: 'Charges (INR)' }, { key: 'handledBy', label: 'Handled By Staff' }, { key: 'handledByCode', label: 'Employee Code' }, { key: 'chequeEnclosed', label: 'Cheque enclosed?' }, { key: 'chequeDetails', label: 'Cheque details' }, { key: 'deliveryStatus', label: 'Delivery' }, { key: 'approval', label: 'Approval' }],
+      (await courierReportRows.outward()).map((d) => ({ ...d, charges: (d.chargesPaise / 100).toFixed(2), handledBy: d.handledBy ?? '', handledByCode: d.handledByCode ?? '', chequeEnclosed: d.chequeEnclosed ? 'Yes' : 'No', chequeDetails: chequeText(d.cheques) })))
   throw notFound('Report')
 })

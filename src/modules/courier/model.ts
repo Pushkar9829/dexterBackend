@@ -114,6 +114,12 @@ const InwardSchema = new Schema<InwardDakDoc>(
 export const InwardDak = mongoose.model<InwardDakDoc>('InwardDak', InwardSchema, 'dak_inward')
 
 // ── Outward dak (§10) ───────────────────────────────────────────────────
+/** One cheque sent in an outward dak (UAT 16.12 "Cheque details", box-wise in sequence). */
+export type OutwardCheque = { seq: number; chequeNo: string; chequeDate: string; bankName: string; amountPaise: number; payee: string; purpose: string }
+const OutwardChequeSchema = new Schema<OutwardCheque>(
+  { seq: Number, chequeNo: String, chequeDate: String, bankName: String, amountPaise: { type: Number, min: 0 }, payee: String, purpose: { type: String, default: '' } },
+  { _id: false },
+)
 export type OutwardDakDoc = {
   dakId: string
   dispatchDate: string
@@ -135,6 +141,11 @@ export type OutwardDakDoc = {
   costCentre: string
   /** Handled By Staff */
   handledBy?: string
+  /** Employee code of the Handled By staff (e.g. EMP-013), filled automatically from the Employee master (UAT 16.12). */
+  handledByCode?: string
+  /** "Cheque enclosed?" (UAT 16.12): when true, `cheques` lists the cheques sent in this dak, in sequence. */
+  chequeEnclosed?: boolean
+  cheques?: OutwardCheque[]
   /** Dispatch Remarks / Bag Barcode */
   remarks?: string
   mapping?: { siteId?: string; atmId?: string; frId?: string }
@@ -172,6 +183,9 @@ const OutwardSchema = new Schema<OutwardDakDoc>(
     department: String,
     costCentre: String,
     handledBy: { type: String, default: '' },
+    handledByCode: { type: String, default: '' },
+    chequeEnclosed: { type: Boolean, default: false },
+    cheques: { type: [OutwardChequeSchema], default: [] },
     remarks: { type: String, default: '' },
     mapping: { siteId: String, atmId: String, frId: String },
     deliveryStatus: { type: String, enum: DELIVERY_STATUSES, index: true },
@@ -242,3 +256,23 @@ const ChequeSchema = new Schema<DakChequeDoc>(
   { versionKey: false, timestamps: true },
 )
 export const DakCheque = mongoose.model<DakChequeDoc>('DakCheque', ChequeSchema, 'dak_cheques')
+
+// ── Dak masters added from the outward form (UAT 16.12 "Search + add + dropdown") ──
+// Built-in lists stay in code (COURIER_COMPANIES / ATTACHMENT_DOCUMENT_TYPES); values users add are kept here and
+// merged into GET /courier/meta, so they appear in the dropdown next time.
+export const DAK_MASTER_KINDS = ['courier', 'documentType'] as const
+export type DakMasterKind = (typeof DAK_MASTER_KINDS)[number]
+export type DakMasterValueDoc = { kind: DakMasterKind; value: string; key: string; createdBy: string; createdByName: string }
+const DakMasterValueSchema = new Schema<DakMasterValueDoc>(
+  {
+    kind: { type: String, enum: DAK_MASTER_KINDS, required: true },
+    value: { type: String, required: true, trim: true },
+    /** lower-cased value: one entry per kind regardless of case */
+    key: { type: String, required: true },
+    createdBy: String,
+    createdByName: String,
+  },
+  { versionKey: false, timestamps: true },
+)
+DakMasterValueSchema.index({ kind: 1, key: 1 }, { unique: true })
+export const DakMasterValue = mongoose.model<DakMasterValueDoc>('DakMasterValue', DakMasterValueSchema, 'dak_master_values')
