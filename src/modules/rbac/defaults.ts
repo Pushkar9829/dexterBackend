@@ -128,7 +128,7 @@ export function defaultModuleRights(): ModuleRights {
 // ── Operations permission matrix (Operations spec §17) ──
 export const OPS_ROLES = ['Franchise', 'CRM Executive', 'Finance Executive', 'Operations Executive', 'Admin'] as const
 export type OpsRole = (typeof OPS_ROLES)[number]
-export const OPS_MODULES = ['CBR', 'Cash Loading', 'ALF', 'Routine EOD', 'Cash Audit EOD', 'Monthly EOD', 'WLA Statement', 'TDS Letter', 'Transaction Data', 'Postal / Courier', 'Field Transaction Dispute', 'Chargeback Dispute', 'Forecasting', 'Complaint', 'MIS & Reports', 'AI Overview'] as const
+export const OPS_MODULES = ['CBR', 'Cash Loading', 'ALF', 'Routine EOD', 'Cash Audit EOD', 'Monthly EOD', 'WLA Statement', 'TDS Letter', 'Transaction Data', 'Postal / Courier', 'Field Transaction Dispute', 'Chargeback Dispute', 'Forecasting', 'Complaint', 'MIS & Reports', 'AI Overview', 'Calling'] as const
 export type OpsModule = (typeof OPS_MODULES)[number]
 export const OPS_ACTIONS = ['View Own', 'View', 'Create', 'Submit', 'Upload', 'Request', 'Raise', 'Respond', 'Verify', 'Assign', 'Process', 'Review', 'Reconcile', 'Analyze', 'Approve', 'Close', 'Export', 'Download', 'Control'] as const
 export type OpsAction = (typeof OPS_ACTIONS)[number]
@@ -155,6 +155,9 @@ export function defaultOpsMatrix(): OpsMatrix {
   m.Complaint = row(['Raise', 'View Own'], ['Verify', 'Assign', 'View'], [], ['Process', 'View'], ['Control'])
   m['MIS & Reports'] = row([], ['View', 'Export'], ['View', 'Export'], ['View', 'Export'], ['Control'])
   m['AI Overview'] = row([], ['View'], ['View'], ['View'], ['Control'])
+  // client UAT 16.12.2026 Calling Module: CRM / Operations desks log calls (Create) and edit them inline (Process);
+  // Finance views; Franchise has no access. A stored matrix without this row reads these defaults (rbac/service withOpsDefaults).
+  m.Calling = row([], ['View', 'Create', 'Process'], ['View'], ['View', 'Create', 'Process'], ['Control'])
   return m
 }
 

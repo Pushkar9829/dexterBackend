@@ -5,6 +5,7 @@ import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { DAY } from '../../lib/misc.js'
 import { providers } from '../../providers/index.js'
 import { AuditLog } from '../audit/model.js'
+import { CallingRecord } from '../calling/model.js'
 import { audit } from '../audit/service.js'
 import { Franchise } from '../franchises/model.js'
 import { HrmsExpenseClaim } from '../hrms/model.js'
@@ -113,7 +114,12 @@ export const REPORTS: ReportDef[] = [
     columns: [{ key: 'manager', label: 'Reporting manager' }, { key: 'partners', label: 'Partners', kind: 'num' }, { key: 'atms', label: 'ATMs', kind: 'num' }],
     build: async () => (await Franchise.aggregate([{ $group: { _id: { $ifNull: ['$reportingManager', 'Unassigned'] }, partners: { $sum: 1 }, atms: { $sum: '$atms' } } }, { $sort: { partners: -1 } }])).map((r) => ({ manager: r._id, partners: r.partners, atms: r.atms })),
   },
-  { id: 'calling-report', name: 'Calling Report', category: 'franchise', desc: 'Calls made to franchises', source: 'CRM (Operations)', kind: 'external', candidates: ['calling_reports', 'calls'] },
+  // client UAT 16.12.2026: the Operations › Calling Module register (calling_records)
+  {
+    id: 'calling-report', name: 'Calling Report', category: 'franchise', desc: 'Calls made to franchises', source: 'Calling Module (Operations)', kind: 'live', dateKey: 'date',
+    columns: [{ key: 'date', label: 'Date of Calling', kind: 'date' }, { key: 'spoc', label: 'SPOC' }, { key: 'atmId', label: 'ATM ID' }, { key: 'franchiseeName', label: 'FR Name' }, { key: 'mobile', label: 'Mobile' }, { key: 'purpose', label: 'Purpose / Topic' }, { key: 'callStatus', label: 'Call Status', kind: 'status' }, { key: 'nextCallingDate', label: 'Next Calling Date', kind: 'date' }, { key: 'callSummary', label: 'Call Summary' }],
+    build: async (c) => (await CallingRecord.find({ ...(c.from || c.to ? { date: { ...(c.from ? { $gte: c.from } : {}), ...(c.to ? { $lte: c.to } : {}) } } : {}) }, { history: 0 }).sort({ date: -1, createdAt: 1 }).limit(20000).lean()).map((r) => ({ date: r.date, spoc: r.spoc, atmId: r.atmId, franchiseeName: r.franchiseeName, mobile: r.mobile, purpose: r.purpose, callStatus: r.callStatus || 'Not called', nextCallingDate: r.nextCallingDate, callSummary: r.callSummary })),
+  },
   // ── KYC ──
   {
     id: 'kyc-status', name: 'KYC Verification Status', category: 'kyc', desc: 'KYC cases with status and name-match', source: 'KYC verification', kind: 'live', dateKey: 'submitted',

@@ -126,15 +126,28 @@ export async function resetRbacDefaults() {
 }
 
 // ── Operations matrix ──
+/**
+ * Modules added after the matrix was stored (e.g. Calling, UAT 16.12.2026) have no row in the stored singleton: they
+ * read the default row. Rows that are stored are returned untouched (never reset), and nothing is written here.
+ */
+export function withOpsDefaults(matrix: Record<string, Record<string, string[]>> | undefined) {
+  const def = defaultOpsMatrix() as Record<string, Record<string, string[]>>
+  const out: Record<string, Record<string, string[]>> = { ...(matrix ?? {}) }
+  for (const m of OPS_MODULES) if (!out[m]) out[m] = def[m]!
+  return out
+}
 export async function getOpsPermissions() {
-  return (await OpsPermission.findById('default').lean()) ?? { _id: 'default', matrix: defaultOpsMatrix(), userRoles: DEFAULT_OPS_USER_ROLES, overrides: [] }
+  const doc = await OpsPermission.findById('default').lean()
+  return doc ? { ...doc, matrix: withOpsDefaults(doc.matrix) } : { _id: 'default', matrix: defaultOpsMatrix(), userRoles: DEFAULT_OPS_USER_ROLES, overrides: [] }
 }
 export async function setOpsCell(module: OpsModule, opsRole: OpsRole, actions: OpsAction[]) {
   return withTransaction(async () => {
     const doc = await OpsPermission.findById('default', null, sess())
     if (!doc) throw notFound('Operations permission matrix')
-    const before = doc.matrix[module]?.[opsRole] ?? []
-    doc.matrix = { ...doc.matrix, [module]: { ...doc.matrix[module], [opsRole]: [...new Set(actions)] } }
+    // a module the stored matrix does not have yet starts from its default row (other roles keep their defaults)
+    const row = doc.matrix[module] ?? withOpsDefaults(doc.matrix)[module]!
+    const before = row[opsRole] ?? []
+    doc.matrix = { ...doc.matrix, [module]: { ...row, [opsRole]: [...new Set(actions)] } }
     doc.updatedBy = currentActor().name
     doc.markModified('matrix')
     await doc.save(sess())

@@ -30,6 +30,7 @@ import { txnRouter } from '../txndata/routes.js'
 import { WlaStatement } from '../wla/model.js'
 import { wlaRouter } from '../wla/routes.js'
 import { franchiseUploadsRouter } from '../franuploads/routes.js'
+import { callingRouter } from '../calling/routes.js'
 
 export function mount(api: Router): void {
   // Franchisee users reach txn-data / WLA / TDS / disputes / complaints with own-franchise scope (self-service);
@@ -45,6 +46,7 @@ export function mount(api: Router): void {
   api.use('/courier', blockFranchisee, courierRouter)
   api.use('/ops-intel/ai-runs', blockFranchisee, aiRunsRouter) // §15.3 AI audit trail (AI Overview View)
   api.use('/ops-intel', blockFranchisee, opsIntelRouter)
+  api.use('/calling', blockFranchisee, callingRouter) // client UAT 16.12.2026 Calling Module (Operations matrix module Calling)
   api.use('/my/rp-rolls', rpSelfRouter) // franchise app: request RP rolls for own ATMs + follow status (the /my router limits /my/* to Franchisee)
   startOpsBJobs()
 }
