@@ -7,6 +7,7 @@ import { blockFranchisee } from '../../middleware/rbac.js'
 import { can } from '../rbac/service.js'
 import { ACK_TEXT, ACK_VERSION, todayIst, zAck, zDate, zMonth, zPaise, zPosPaise } from '../cbr/shared.js'
 import { assertOps, requireOps } from '../opsperm/middleware.js'
+import { assertChainStep, chainGuard } from '../access/chains.js'
 import {
   AUDIT_REASONS, BALANCE_KEYS, CBR_PARTICULARS, EOD_CATEGORIES, EOD_DATA_COLS, EOD_DATA_DENOMS, EOD_PURPOSES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, MONTHLY_MACHINE_TYPES, MonthlyEodRow,
   defaultPurpose, purposeType, type EodPurpose, type EodType,
@@ -174,18 +175,22 @@ eodRouter.post('/records', validate({ body: crmRequestBody }), async (req, res) 
   if (!(await can(req.auth!.role, 'Create'))) throw forbidden('Your role cannot create records.', 'FORBIDDEN')
   res.status(201).json(await svc.createEodRequest({ ...b, type, ackLang: b.ack?.lang }, 'Web (CRM exceptional)'))
 })
-const staffAct = (path: string, actions: ('Verify' | 'Approve' | 'Control')[], body: z.ZodTypeAny, fn: (id: string, b: any, req: Request) => Promise<unknown>) =>
+/** RBAC phase 5: approval chain of the EOD request type (verify / approve steps). */
+const chainOfEod = (module: string) => (module === 'Routine EOD' ? 'ops.routine-eod.request' : 'ops.cash-audit-eod.request')
+const staffAct = (path: string, actions: ('Verify' | 'Approve' | 'Control')[], body: z.ZodTypeAny, fn: (id: string, b: any, req: Request) => Promise<unknown>, chainSteps?: string[]) =>
   eodRouter.post(`/records/:id/${path}`, validate({ params: idParam, body }), async (req, res) => {
-    await assertOps(req, mod(await typeOf(req.valid.params.id)), ...actions)
+    const module = mod(await typeOf(req.valid.params.id))
+    if (chainSteps) await assertChainStep(req.auth, chainOfEod(module), chainSteps, () => assertOps(req, module, ...actions))
+    else await assertOps(req, module, ...actions)
     res.json(withMeta(await fn(req.valid.params.id, req.valid.body, req)))
   })
 staffAct('review-exception', ['Verify'], z.object({ decision: z.enum(['Cleared', 'Returned']), remark: z.string().trim().min(3).max(500) }), (id, b) => svc.reviewException(id, b.decision, b.remark))
-staffAct('verify', ['Verify'], remark, (id, b) => svc.verifyEod(id, b.remark))
-staffAct('return', ['Verify', 'Approve'], reason, (id, b) => svc.returnEod(id, b.reason))
-staffAct('reject', ['Verify', 'Approve'], reason, (id, b) => svc.rejectEod(id, b.reason))
+staffAct('verify', ['Verify'], remark, (id, b) => svc.verifyEod(id, b.remark), ['Verify'])
+staffAct('return', ['Verify', 'Approve'], reason, (id, b) => svc.returnEod(id, b.reason), ['Verify', 'Approve'])
+staffAct('reject', ['Verify', 'Approve'], reason, (id, b) => svc.rejectEod(id, b.reason), ['Verify', 'Approve'])
 staffAct('events', ['Verify'], eventBody, (id, b) => svc.addEvent(id, b))
 staffAct('acknowledge', ['Verify'], ackBody, (id, b) => svc.acknowledgeCash(id, { amountPaise: b.amountPaise, remarks: b.remarks, ackLang: b.ack.lang }))
-staffAct('approve', ['Approve'], remark, (id, b) => svc.approveEod(id, b.remark))
+staffAct('approve', ['Approve'], remark, (id, b) => svc.approveEod(id, b.remark), ['Approve'])
 /** Controlled correction of an approved / locked record — Admin / EOD Approve or Control holders; reason mandatory. */
 const correctBody = z.object({
   changes: z.object({
@@ -254,10 +259,10 @@ eodRouter.post(
 eodRouter.delete('/monthly/:site/:month/balances', requireOps('Monthly EOD', 'Verify', 'Reconcile'), validate({ params: monthParams }), async (req, res) => {
   res.json(await m.clearBalances(req.valid.params.site, req.valid.params.month))
 })
-eodRouter.post('/monthly/:site/:month/verify', requireOps('Monthly EOD', 'Verify'), validate({ params: monthParams }), async (req, res) => {
+eodRouter.post('/monthly/:site/:month/verify', chainGuard('ops.monthly-eod.month', 'Verify', requireOps('Monthly EOD', 'Verify')), validate({ params: monthParams }), async (req, res) => {
   res.json(await m.verifyMonthly(req.valid.params.site, req.valid.params.month))
 })
-eodRouter.post('/monthly/:site/:month/approve', requireOps('Monthly EOD', 'Approve'), validate({ params: monthParams }), async (req, res) => {
+eodRouter.post('/monthly/:site/:month/approve', chainGuard('ops.monthly-eod.month', 'Approve', requireOps('Monthly EOD', 'Approve')), validate({ params: monthParams }), async (req, res) => {
   res.json(await m.approveMonthly(req.valid.params.site, req.valid.params.month))
 })
 

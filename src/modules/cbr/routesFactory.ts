@@ -5,6 +5,7 @@ import { paginationQuery } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { blockFranchisee } from '../../middleware/rbac.js'
 import { assertOps, hasOps, requireOps } from '../opsperm/middleware.js'
+import { assertChainStep, chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
 import { BOX_TYPES, CASH_DETAIL_KEYS, CASH_DETAIL_TYPES, CASH_STATUSES, DENOS } from './schema.js'
 import { CORRECTABLE, type CashEngine } from './engine.js'
 import { ACK_TEXT, ACK_VERSION, checkSiteFor, zAck, zDate, zPaise } from './shared.js'
@@ -56,6 +57,8 @@ const docDelete = z.object({ reason: z.string().trim().max(500).optional() })
 /** Staff register (CRM / Admin / Finance / Operations per §17). */
 export function makeCashStaffRouter(eng: CashEngine) {
   const mod = eng.kind
+  // RBAC phase 5: the workflow steps go through the approval chain (legacy guard unchanged in legacy / shadow mode)
+  const chain = mod === 'CBR' ? 'ops.cbr.record' : 'ops.cash-loading.record'
   const r = Router()
   r.use(blockFranchisee)
 
@@ -102,29 +105,32 @@ export function makeCashStaffRouter(eng: CashEngine) {
     res.json(await eng.updateDraft(req.valid.params.id, req.valid.body, { review }))
   })
   // UAT 16.12.2026: CRM review page → "Submit for approval" (Pending Verification → verify; own Draft / Returned → Pending Approval)
-  r.post('/records/:id/submit-for-approval', requireOps(mod, 'Verify'), validate({ params: idParam, body: remark }), async (req, res) => {
+  r.post('/records/:id/submit-for-approval', chainGuard(chain, 'Verify', requireOps(mod, 'Verify')), validate({ params: idParam, body: remark }), async (req, res) => {
     res.json(await eng.submitForApproval(req.valid.params.id, req.valid.body.remark))
   })
-  r.post('/records/:id/submit', requireOps(mod, 'Submit', 'Create'), validate({ params: idParam, body: zAck }), async (req, res) => {
+  r.post('/records/:id/submit', chainGuard(chain, 'Submit', requireOps(mod, 'Submit', 'Create')), validate({ params: idParam, body: zAck }), async (req, res) => {
     res.json(await eng.submit(req.valid.params.id, { lang: req.valid.body.lang }))
   })
-  r.post('/records/:id/verify', requireOps(mod, 'Verify'), validate({ params: idParam, body: remark }), async (req, res) => {
+  r.post('/records/:id/verify', chainGuard(chain, 'Verify', requireOps(mod, 'Verify')), validate({ params: idParam, body: remark }), async (req, res) => {
     res.json(await eng.verify(req.valid.params.id, req.valid.body.remark))
   })
-  r.post('/records/:id/return', requireOps(mod, 'Verify', 'Approve'), validate({ params: idParam, body: reason }), async (req, res) => {
+  r.post('/records/:id/return', chainGuard(chain, ['Verify', 'Approve'], requireOps(mod, 'Verify', 'Approve')), validate({ params: idParam, body: reason }), async (req, res) => {
     res.json(await eng.returnForCorrection(req.valid.params.id, req.valid.body.reason))
   })
   // client 15.12.2026: Delete on the CBR / cash loading list (Draft, Returned or Rejected only; reason + audit)
   r.delete('/records/:id', requireOps(mod, 'Control', 'Approve'), validate({ params: idParam, body: reason }), async (req, res) => {
     res.json(await eng.remove(req.valid.params.id, req.valid.body.reason))
   })
-  r.post('/records/:id/approve', requireOps(mod, 'Approve'), validate({ params: idParam, body: remark }), async (req, res) => {
+  r.post('/records/:id/approve', chainGuard(chain, 'Approve', requireOps(mod, 'Approve')), validate({ params: idParam, body: remark }), async (req, res) => {
+    const rec = await eng.get(req.valid.params.id, {})
+    const so = await chainSignoff(req.auth, chain, 'Approve', { id: rec.recordId, amountPaise: rec.amountPaise, actors: [rec.trail?.createdBy, rec.trail?.submittedBy, rec.trail?.verifiedBy], round: `${rec.status}|${new Date(rec.updatedAt).getTime()}` })
+    if (!so.proceed) return void res.status(202).json(pendingBody(so))
     res.json(await eng.approve(req.valid.params.id, req.valid.body.remark))
   })
-  r.post('/records/:id/reject', requireOps(mod, 'Approve', 'Verify'), validate({ params: idParam, body: reason }), async (req, res) => {
+  r.post('/records/:id/reject', chainGuard(chain, ['Approve', 'Verify'], requireOps(mod, 'Approve', 'Verify')), validate({ params: idParam, body: reason }), async (req, res) => {
     // a CRM checker may reject only at verification stage; Admin at either stage
     const rec = await eng.get(req.valid.params.id, {})
-    if (rec.status === 'Pending Approval') await assertOps(req, mod, 'Approve')
+    if (rec.status === 'Pending Approval') await assertChainStep(req.auth, chain, 'Approve', () => assertOps(req, mod, 'Approve'))
     res.json(await eng.reject(req.valid.params.id, req.valid.body.reason))
   })
   r.post(

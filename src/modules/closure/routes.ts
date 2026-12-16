@@ -14,6 +14,8 @@ import { zDate, zPaise } from '../payout/common.js'
 import { CHECKLIST_ITEMS, CLOSURE_REASONS, CLOSURE_STATUSES, DEDUCTION_HEADS, FNF_PAYMENT_MODES, OUTSTANDING_HEADS, RETURN_STATUSES, SiteClosure, type ChecklistKey } from './model.js'
 import * as svc from './service.js'
 
+import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
+
 export const closureRouter = Router()
 
 /** Any one of the module rights (OR). */
@@ -31,6 +33,7 @@ const PROJECT = anyRight(['Franchise', 'Edit'])
 const FINANCE = anyRight(['Finance', 'Edit'])
 const EITHER = anyRight(['Franchise', 'Edit'], ['Finance', 'Edit'])
 const APPROVER = requireAccess('projects.site-closure', 'Approve', limitedTo(['Super Admin', 'Admin']))
+const CH = 'projects.site-closure.fnf'
 const id = (req: Request) => String(req.params.closureId)
 const rs = (p?: number | null) => (p == null ? '' : (p / 100).toFixed(2))
 
@@ -151,6 +154,12 @@ closureRouter.post('/:closureId/payment', FINANCE, validate({ body: z.object({ d
 closureRouter.post('/:closureId/request-approval', EITHER, validate({ body: z.object({ note: z.string().trim().max(500).optional() }) }), async (req, res) => {
   res.json(await svc.requestApproval(id(req), req.valid.body.note))
 })
-closureRouter.post('/:closureId/approval', APPROVER, validate({ body: z.object({ decision: z.enum(['Approve', 'Reject']), remark: z.string().trim().max(500).optional() }) }), async (req, res) => {
+closureRouter.post('/:closureId/approval', chainGuard(CH, 'Approve', APPROVER), validate({ body: z.object({ decision: z.enum(['Approve', 'Reject']), remark: z.string().trim().max(500).optional() }) }), async (req, res) => {
+  // RBAC phase 5: extra sign-offs / thresholds of the chain (new engine only) before the final approval runs
+  const c = req.valid.body.decision === 'Approve' ? await SiteClosure.findOne({ closureId: id(req) }).lean() : null
+  if (c?.approval?.status === 'Pending') {
+    const so = await chainSignoff(req.auth, CH, 'Approve', { id: c.closureId, amountPaise: c.fnf?.netPaise ?? null, actors: [c.createdBy, c.fnf?.calculatedBy, c.payment?.by, c.approval.requestedBy], round: String(c.approval.requestedAt ? new Date(c.approval.requestedAt).getTime() : '') })
+    if (!so.proceed) return void res.status(202).json(pendingBody(so))
+  }
   res.json(await svc.decideApproval(id(req), req.valid.body.decision === 'Approve', req.valid.body.remark))
 })

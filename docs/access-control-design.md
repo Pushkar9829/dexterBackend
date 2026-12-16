@@ -1,4 +1,4 @@
-# Access control (RBAC phases 1-4) — design
+# Access control (RBAC phases 1-5) — design
 
 Branch `super-admin-rbac`. Goal: **one Super Admin decides every role and permission**, module-, role- and
 action-wise, with day-one parity: on the first boot the new model answers every question exactly like today's checks.
@@ -223,6 +223,8 @@ Size (phase 4): **11 sections, 122 modules, 25 actions** — phase 4 added 22 ro
 | `access_settings` | `_id: 'default'`: `engine` (`legacy` default / `shadow` / `new`), `ceiling` (default true), `migratedAt` |
 | `access_sa_transfers` | pending / done / cancelled Super Admin transfers |
 | `access_shadow_log` | shadow-mode disagreements (TTL 30 days) |
+| `access_chains` | phase 5: approval chain per workflow (`key`, ordered `steps[]`) — see `docs/approval-chains.md` |
+| `access_chain_signoffs` | phase 5: sign-offs collected on a multi-sign transition (new engine) |
 
 System roles (`SYSTEM_ROLE_KEYS`): the 12 login roles (same keys as today), `ops:<role>` for the 5 Operations roles
 and `project:<role>` for the 3 functional roles. Custom roles: `custom:<slug>`; given to users as **extra roles**
@@ -298,6 +300,20 @@ error codes (and the old wording while the legacy rule decides; in `new` mode th
 * Kept hard-coded: the Super Admin rails (phase 1), maker-checker, workflow stage lists stored as data (finance
   approval chain, PVC policy roles — editing them is gated by `finance.approval-chain` / `legal.pvc-policy`).
 
+### 2.8 Phase 5 — configurable approval chains (`chains.ts`, `chainCatalog.ts`)
+
+Multi-step workflows (maker / checker / approver) are **chains** stored in `access_chains` and edited by the Super
+Admin only (`PUT /access/chains/:key`, Access control › Approval chains). A step is bound to a workflow transition and
+names the roles (incl. custom roles) that act, an alternative catalogue `key · action`, maker-checker, an optional
+amount threshold (extra sign-off above ₹X) and who is notified. Defaults are seeded insert-only and equal today's
+rules (no role list, alternatively = today's route guard), verified per chain × step × seeded user by
+`tests/access-chains.test.ts`. Same flag: `legacy` → today's guards; `shadow` → today's guards + mismatches logged
+as `chain:<key>`; `new` → the chain decides, extra sign-offs answer **202** until the last signer. The workflows' own
+maker-checker checks are kept in every mode. Chains are part of the version snapshot (diff `type: 'chain'`, version
+kind `chains`) and of rollback. 17 chains wired (CBR, cash loading, routine / cash-audit / monthly EOD, ALF, cash and
+ALF forecasts, failed-txn and chargeback disputes, complaints CRM check, penalty, site closure FNF, WLA indent, outward
+dak, HRMS expense, payout batch). Inventory, model, engine, what stays legacy and why: **`docs/approval-chains.md`**.
+
 Full list (file:line → old rule → key): `docs/access-enforcement-inventory.md`. Tests: `tests/access-enforcement.test.ts`
 (data-scope + file-access parity for every seeded user; legacy vs new on DMS writes, security admin, a custom Penalty
 approver, schedulers, payouts, data scope).
@@ -309,6 +325,8 @@ approver, schedulers, payouts, data scope).
 | `GET /catalog`, `/me`, `/super-admin` | any signed-in user |
 | `GET /super-admin/details`, `/roles`, `/grants`, `/users/:userId`, `/preview/:userId`, `/versions`, `/versions/:v`, `/settings`, `/shadow-log` | Super Admin, Admin, holders of `identity.roles · View`, permission managers |
 | `PUT /grants {changes, reason}`, `POST /roles`, `POST /roles/:key/copy`, `PATCH /roles/:key`, `POST /roles/:key/deactivate|activate`, `PUT /users/:id/roles`, `POST /users/:id/overrides`, `DELETE /users/:id/overrides/:oid` | Super Admin or Manage permissions (reason ≥ 3 chars; each write = one version) |
+| `GET /chains`, `GET\|POST /chains/:key/preview` | readers (phase 5) |
+| `PUT /chains/:key {steps, reason}` | Super Admin only (phase 5) |
 | `POST /versions/:v/rollback`, `PUT /settings`, `POST /super-admin/transfer[/confirm|/cancel]`, `POST /super-admin/conflicts/:id/resolve` | Super Admin only |
 
 Rollback restores roles, grants and user access from the version snapshot; roles created later are **deactivated,
@@ -316,7 +334,9 @@ not deleted**; recorded as a new `rollback` version.
 
 ## 4. UI (v2, Identity & Access › Access control)
 
-Tabs: **Roles** (list/filter, hierarchy tree, create / edit / copy / deactivate, panels, data scope), **Permissions**
+Tabs: **Approval chains** (phase 5: chains by section, steps with drag order, role multi-select incl. custom roles,
+label, maker-checker toggle — locked on where built in, amount threshold, notify roles / L1–L5, "who acts" preview,
+save with reason; Super Admin edits, everyone else read-only), **Roles** (list/filter, hierarchy tree, create / edit / copy / deactivate, panels, data scope), **Permissions**
 (role selector, section → module rows × action columns, select row / column, copy from role, search, unsaved-change
 highlight, save with reason → version), **User access** (extra roles, overrides with reason + expiry, "View as":
 menu items and effective permissions), **History** (versions, change diff, rollback — Super Admin, typed

@@ -5,6 +5,7 @@ import { validate } from '../../lib/validate.js'
 import { blockFranchisee } from '../../middleware/rbac.js'
 import { zDate, zPosPaise } from '../cbr/shared.js'
 import { requireOps } from '../opsperm/middleware.js'
+import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
 import { ALF_PURPOSES, ALF_STATUSES } from './model.js'
 import * as svc from './service.js'
 
@@ -33,17 +34,22 @@ alfRouter.post('/records', RAISE, validate({ body: staffCreateBody }), async (re
 })
 alfRouter.patch('/records/:id', RAISE, validate({ params: idParam, body: updateBody }), async (req, res) => res.json(await svc.updateAlf(req.valid.params.id, req.valid.body, { staff: true })))
 alfRouter.post('/records/:id/submit', RAISE, validate({ params: idParam }), async (req, res) => res.json(await svc.submitAlf(req.valid.params.id, { staff: true })))
-alfRouter.post('/records/:id/verify', requireOps('ALF', 'Verify', 'Review'), validate({ params: idParam, body: z.object({ remark: z.string().trim().max(500).optional() }) }), async (req, res) =>
+alfRouter.post('/records/:id/verify', chainGuard('ops.alf.request', 'Verify', requireOps('ALF', 'Verify', 'Review')), validate({ params: idParam, body: z.object({ remark: z.string().trim().max(500).optional() }) }), async (req, res) =>
   res.json(await svc.verifyAlf(req.valid.params.id, req.valid.body.remark)),
 )
 alfRouter.post('/records/:id/submit-email', requireOps('ALF', 'Verify', 'Review'), validate({ params: idParam }), async (req, res) => res.json(await svc.submitAlfForEmail(req.valid.params.id)))
 alfRouter.post(
   '/records/:id/approve',
-  requireOps('ALF', 'Approve'),
+  chainGuard('ops.alf.request', 'Approve', requireOps('ALF', 'Approve')),
   validate({ params: idParam, body: z.object({ approvedAmountPaise: zPosPaise, disbursementDate: zDate, disbursementRef: z.string().trim().max(60).optional(), expectedRecoveryDate: zDate }).strict() }),
-  async (req, res) => res.json(await svc.approveDisburse(req.valid.params.id, req.valid.body)),
+  async (req, res) => {
+    const r = await svc.getAlf(req.valid.params.id, {})
+    const so = await chainSignoff(req.auth, 'ops.alf.request', 'Approve', { id: r.alfId, amountPaise: r.requestedAmountPaise, actors: [r.trail?.createdBy, r.trail?.submittedBy, r.trail?.verifiedBy], round: `${r.status}|${new Date(r.updatedAt as Date).getTime()}` })
+    if (!so.proceed) return void res.status(202).json(pendingBody(so))
+    res.json(await svc.approveDisburse(req.valid.params.id, req.valid.body))
+  },
 )
-alfRouter.post('/records/:id/reject', requireOps('ALF', 'Verify', 'Approve'), validate({ params: idParam, body: reason }), async (req, res) => res.json(await svc.rejectAlf(req.valid.params.id, req.valid.body.reason)))
+alfRouter.post('/records/:id/reject', chainGuard('ops.alf.request', ['Verify', 'Approve'], requireOps('ALF', 'Verify', 'Approve')), validate({ params: idParam, body: reason }), async (req, res) => res.json(await svc.rejectAlf(req.valid.params.id, req.valid.body.reason)))
 alfRouter.post('/records/:id/cash-loading', requireOps('ALF', 'Verify', 'Review', 'Approve'), validate({ params: idParam, body: z.object({ clIds: z.array(z.string().min(3).max(40)).max(20) }) }), async (req, res) =>
   res.json(await svc.mapCashLoading(req.valid.params.id, req.valid.body.clIds)),
 )

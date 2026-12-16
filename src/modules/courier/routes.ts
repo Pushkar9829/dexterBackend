@@ -17,6 +17,8 @@ import {
   type CustodyEvent, type DakFile, type DakMasterKind, type InwardStatus,
 } from './model.js'
 
+import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
+
 export const courierRouter = Router()
 const VIEW = opsGuard('Postal / Courier', ['View'])
 // Dak desk work: §17 matrix Create / Process on Postal / Courier (default: CRM + Operations desks) or Control (Admin).
@@ -323,7 +325,13 @@ courierRouter.get('/outward/:dakId', VIEW, async (req, res) => {
   if (!d) throw notFound('Outward dak')
   res.json(d)
 })
-courierRouter.post('/outward/:dakId/approve', APPROVE, async (req, res) => {
+courierRouter.post('/outward/:dakId/approve', chainGuard('ops.postal.outward', 'Approve', APPROVE), async (req, res) => {
+  // RBAC phase 5: extra sign-offs of the outward dak chain (new engine only) before the approval runs
+  const pre = await OutwardDak.findOne({ dakId: String(req.params.dakId) }).lean()
+  if (pre && pre.approval !== 'Approved') {
+    const so = await chainSignoff(req.auth, 'ops.postal.outward', 'Approve', { id: pre.dakId, actors: [pre.dispatchedBy], round: String(pre.approval ?? '') })
+    if (!so.proceed) return void res.status(202).json(pendingBody(so))
+  }
   const out = await withTransaction(async () => {
     const o = await OutwardDak.findOne({ dakId: String(req.params.dakId) }, null, sess())
     if (!o) throw notFound('Outward dak')

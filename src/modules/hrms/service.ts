@@ -1,5 +1,6 @@
 import { bindFiles } from '../files/access.js'
 import { assertAccess } from '../access/enforce.js'
+import { assertChainStep } from '../access/chains.js'
 import type { Role } from '../../config/constants.js'
 import { nextSeq } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
@@ -187,7 +188,17 @@ export async function decideClaim(claimNo: string, decision: 'Approved' | 'Rejec
     if (c.approvals.some((x) => x.byUserId === a.userId)) throw forbidden('You already signed an earlier stage of this claim', 'MAKER_CHECKER')
     const roles = STAGE_ROLES[c.stage]
     const stageKey = STAGE_KEYS[c.stage]
-    if (roles && stageKey) await assertAccess(a, stageKey, 'Approve', { message: `The ${c.stage} stage must be decided by ${roles.join(' / ')}`, code: 'ROLE_REQUIRED', details: { roles } })
+    // RBAC phase 5: the stage is a step of the approval chain hr.expenses.claim (legacy = the stage key below; the
+    // HRMS · Approve route guard still applies in every mode)
+    await assertChainStep(
+      a,
+      'hr.expenses.claim',
+      c.stage,
+      async () => {
+        if (roles && stageKey) await assertAccess(a, stageKey, 'Approve', { message: `The ${c.stage} stage must be decided by ${roles.join(' / ')}`, code: 'ROLE_REQUIRED', details: { roles } })
+      },
+      { id: c.claimNo, amountPaise: c.amountPaise, actors: [c.createdBy, c.claimantUserId, ...c.approvals.map((x) => x.byUserId)] },
+    )
     if (decision === 'Rejected' && !remark?.trim()) throw badRequest('A rejection remark is required', undefined, 'REASON_REQUIRED')
     const before = { status: c.status, stage: c.stage }
     c.approvals.push({ stage: c.stage, decision, by: a.name, byUserId: a.userId, at: new Date(), remark })

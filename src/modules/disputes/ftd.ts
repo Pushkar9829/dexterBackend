@@ -13,6 +13,7 @@ import { providers } from '../../providers/index.js'
 import { audit } from '../audit/service.js'
 import { findCashSource } from '../cbr/lookup.js'
 import { assertNotOwnRecord, emitWorkflow, isOwnRecord } from '../workflow/service.js'
+import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
 import { applyCorrection, assertOwnSite, assertVisible, attachFile, franchiseName, frScope, fundingOf, hist, isFranchisee, maskTail, opsGuard, resolveSite, sendCsv } from '../opsintel/shared.js'
 import { FailedTxnDispute, FTD_OUTCOMES, FTD_STATUSES, FTD_TXN_TYPES, RESPONSE_FROM, type FtdDoc } from './model.js'
 
@@ -24,6 +25,8 @@ const VERIFY = opsGuard(M, ['Verify'])
 const PROCESS = opsGuard(M, ['Process'])
 const APPROVE = opsGuard(M, ['Approve'])
 const FOLLOW = opsGuard(M, ['Verify', 'Process'])
+// RBAC phase 5: approval chain ops.field-dispute.case (legacy guards unchanged in legacy / shadow mode)
+const CH = 'ops.field-dispute.case'
 const HIDE = { _id: 0 } as const
 const EDITABLE_STATES: FtdDoc['status'][] = ['Draft', 'Returned for Correction', 'Pending Verification']
 const FIELDS = ['txnType', 'txnId', 'utr', 'txnDate', 'txnTime', 'customerName', 'customerMobile', 'accountNo', 'bankName', 'ifscCode', 'cardDetails', 'branch', 'rrn', 'amountPaise', 'remarks', 'recipient'] as const
@@ -183,7 +186,7 @@ ftdRouter.post('/:id/submit', RAISE, async (req, res) => {
   res.json(out)
 })
 
-ftdRouter.post('/:id/verify', VERIFY, validate({ body: z.object({ note: z.string().max(500).default('') }) }), async (req, res) => {
+ftdRouter.post('/:id/verify', chainGuard(CH, 'Verify', VERIFY), validate({ body: z.object({ note: z.string().max(500).default('') }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Pending Verification') throw conflict(`Cannot verify a ${r.status} dispute`, 'INVALID_STATE')
@@ -203,7 +206,7 @@ ftdRouter.post('/:id/verify', VERIFY, validate({ body: z.object({ note: z.string
   res.json(out)
 })
 
-ftdRouter.post('/:id/return', opsGuard(M, ['Verify', 'Process', 'Approve']), validate({ body: z.object({ reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
+ftdRouter.post('/:id/return', chainGuard(CH, ['Verify', 'Process', 'Approve'], opsGuard(M, ['Verify', 'Process', 'Approve'])), validate({ body: z.object({ reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (!['Pending Verification', 'Verified', 'Processed'].includes(r.status)) throw conflict(`Cannot return a ${r.status} dispute`, 'INVALID_STATE')
@@ -219,7 +222,7 @@ ftdRouter.post('/:id/return', opsGuard(M, ['Verify', 'Process', 'Approve']), val
   res.json(out)
 })
 
-ftdRouter.post('/:id/process', PROCESS, validate({ body: z.object({ note: z.string().trim().min(3).max(1000) }) }), async (req, res) => {
+ftdRouter.post('/:id/process', chainGuard(CH, 'Process', PROCESS), validate({ body: z.object({ note: z.string().trim().min(3).max(1000) }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Verified') throw conflict(`Only a verified dispute can be processed (status ${r.status})`, 'INVALID_STATE')
@@ -236,7 +239,13 @@ ftdRouter.post('/:id/process', PROCESS, validate({ body: z.object({ note: z.stri
   res.json(out)
 })
 
-ftdRouter.post('/:id/approve', APPROVE, async (req, res) => {
+ftdRouter.post('/:id/approve', chainGuard(CH, 'Approve', APPROVE), async (req, res) => {
+  const pre = await load(String(req.params.id))
+  if (pre.status === 'Processed') {
+    const t = pre.trail
+    const so = await chainSignoff(req.auth, CH, 'Approve', { id: pre.disputeId, amountPaise: pre.amountPaise, actors: [t.createdBy, t.submittedBy, t.verifiedBy, t.processedBy], round: `${pre.status}|${new Date(pre.updatedAt).getTime()}` })
+    if (!so.proceed) return void res.status(202).json(pendingBody(so))
+  }
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Processed') throw conflict(`Only a processed dispute can be approved (status ${r.status})`, 'INVALID_STATE')
@@ -253,7 +262,7 @@ ftdRouter.post('/:id/approve', APPROVE, async (req, res) => {
   res.json(out)
 })
 
-ftdRouter.post('/:id/reject', opsGuard(M, ['Verify', 'Approve']), validate({ body: z.object({ reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
+ftdRouter.post('/:id/reject', chainGuard(CH, ['Verify', 'Approve'], opsGuard(M, ['Verify', 'Approve'])), validate({ body: z.object({ reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (!['Pending Verification', 'Verified', 'Processed'].includes(r.status)) throw conflict(`Cannot reject a ${r.status} dispute`, 'INVALID_STATE')

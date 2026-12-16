@@ -18,6 +18,7 @@ import { assertComplaintType, categoriesOf, ENGINEER_TYPES, listComplaintTypes, 
 import { complaintSiteContext } from './context.js'
 import { COMPLAINT_SLA_CATEGORY } from '../setupcfg/model.js'
 import { complaintExtrasRouter } from './extras.js'
+import { chainGuard } from '../access/chains.js'
 import { addUpdate, assignComplaint, closeComplaint, createComplaint, createMaintenance, loadComplaint, logFlm, setTicketNo, reopenComplaint, resolveComplaint, returnComplaint, submitComplaint } from './service.js'
 
 export const complaintsRouter = Router()
@@ -255,12 +256,12 @@ complaintsRouter.post('/:id/resolve', guard('work'), validate({ body: z.object({
   res.json(await resolveComplaint(String(req.params.id), req.valid.body))
 })
 /** CRM verify (§12): Resolved by Operations → CRM verifies → Closed, or returned to Operations with a reason. */
-complaintsRouter.post('/:id/verify', guard('verify'), validate({ body: z.object({ decision: z.enum(['Verified', 'Returned']), hdValidation: z.boolean().default(false), frSignOff: z.boolean().default(false), note: z.string().trim().max(1000).optional() }) }), async (req, res) => {
+complaintsRouter.post('/:id/verify', chainGuard('ops.complaints.crm-check', 'Verify', guard('verify')), validate({ body: z.object({ decision: z.enum(['Verified', 'Returned']), hdValidation: z.boolean().default(false), frSignOff: z.boolean().default(false), note: z.string().trim().max(1000).optional() }) }), async (req, res) => {
   const b = req.valid.body
   res.json(b.decision === 'Verified' ? await closeComplaint(String(req.params.id), { hdValidation: b.hdValidation, frSignOff: b.frSignOff, note: b.note }) : await returnComplaint(String(req.params.id), b.note ?? ''))
 })
 /** Close = CRM verification with HD validation (kept for existing clients; same rules as /verify Verified). */
-complaintsRouter.post('/:id/close', guard('verify'), validate({ body: z.object({ hdValidation: z.boolean(), frSignOff: z.boolean().default(false), note: z.string().max(1000).optional() }) }), async (req, res) => {
+complaintsRouter.post('/:id/close', chainGuard('ops.complaints.crm-check', 'Verify', guard('verify')), validate({ body: z.object({ hdValidation: z.boolean(), frSignOff: z.boolean().default(false), note: z.string().max(1000).optional() }) }), async (req, res) => {
   res.json(await closeComplaint(String(req.params.id), req.valid.body))
 })
 complaintsRouter.post('/:id/reopen', guard('verify', 'raise'), validate({ body: z.object({ reason: z.string().trim().min(3).max(1000) }) }), async (req, res) => {

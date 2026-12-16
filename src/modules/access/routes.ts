@@ -13,6 +13,9 @@ import { ACCESS_ACTIONS, CATALOG, PANELS, publicCatalog } from './catalog.js'
 import { can, effectivePermissions, userAccessOf } from './engine.js'
 import { ACCESS_DATA_SCOPES, AccessGrant, AccessRole, AccessShadowLog, AccessUser, AccessVersion, ENGINE_MODES } from './model.js'
 import * as store from './store.js'
+import { CHAIN_DEFS, defaultSteps } from './chainCatalog.js'
+import { getChain, previewChain } from './chains.js'
+import { AccessChain } from './model.js'
 import * as sa from './superAdmin.js'
 
 export const accessRouter = Router()
@@ -100,6 +103,35 @@ accessRouter.get('/shadow-log', async (_req, res) => {
   res.json({ items: await AccessShadowLog.find().sort({ at: -1 }).limit(200).lean() })
 })
 
+// ── approval chains (phase 5): read = readers, edit = Super Admin only ──
+accessRouter.get('/chains', async (_req, res) => {
+  const docs = new Map((await AccessChain.find().lean()).map((d) => [d.key, d]))
+  const items = []
+  for (const def of CHAIN_DEFS) {
+    const d = docs.get(def.key)
+    items.push({ ...def, steps: await getChain(def.key), defaults: defaultSteps(def), updatedBy: d?.updatedBy, updatedAt: d?.updatedAt })
+  }
+  res.json({ items })
+})
+const notify = z.object({ roles: z.array(z.string().min(1)).max(30).default([]), levels: z.array(z.number().int().min(1).max(5)).max(5).default([]) })
+const stepBody = z.object({
+  id: z.string().max(80).optional(),
+  step: z.string().min(1).max(40),
+  label: z.string().trim().max(80).default(''),
+  roleKeys: z.array(z.string().min(1)).max(30).default([]),
+  alternatively: z.array(z.object({ key: z.string().min(1), action: z.enum(ACCESS_ACTIONS) })).max(20).default([]),
+  minDistinctFromPrevious: z.boolean().default(true),
+  minAmountPaise: z.number().int().min(0).max(1e13).nullable().optional(),
+  notify: notify.default({ roles: [], levels: [] }),
+})
+accessRouter.get('/chains/:key/preview', async (req, res) => {
+  res.json(await previewChain(String(req.params.key)))
+})
+accessRouter.post('/chains/:key/preview', validate({ body: z.object({ steps: z.array(stepBody).min(1).max(20) }) }), async (req, res) => {
+  const { validateSteps } = await import('./chains.js')
+  res.json(await previewChain(String(req.params.key), await validateSteps(String(req.params.key), req.valid.body.steps)))
+})
+
 // ── writes: Super Admin or Manage permissions ──
 const action = z.enum(ACCESS_ACTIONS)
 accessRouter.put(
@@ -156,6 +188,9 @@ accessRouter.delete('/users/:userId/overrides/:id', sa.requirePermissionAdmin, v
 })
 
 // ── Super Admin only ──
+accessRouter.put('/chains/:key', sa.requireSuperAdmin, validate({ body: z.object({ steps: z.array(stepBody).min(1).max(20), reason }) }), async (req, res) => {
+  res.json(await store.setChain(req.manager!, String(req.params.key), req.valid.body.steps, req.valid.body.reason))
+})
 accessRouter.post('/versions/:version/rollback', sa.requireSuperAdmin, validate({ body: z.object({ reason }) }), async (req, res) => {
   res.json(await store.rollbackTo(Number(req.params.version), req.valid.body.reason))
 })

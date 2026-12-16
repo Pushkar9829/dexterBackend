@@ -17,6 +17,8 @@ import { EXPORT_CAP, sendCsvFile, sendXlsx } from '../opsintel/mis.js'
 import { attachFile, franchiseName, hist, isValidIsoDate, opsGuard, resolveSite, type Col, type FieldDiff } from '../opsintel/shared.js'
 import { DEFAULT_WLA, INDENT_STATUSES, WlaIndent, type Denominations, type IndentStatus, type WlaIndentDoc } from './model.js'
 
+import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
+
 export const wlaIndentRouter = Router()
 const M = 'WLA Indent'
 const HIDE = { _id: 0 } as const
@@ -26,6 +28,8 @@ const PROCESS = opsGuard(M, ['Process'])
 const REVIEW = opsGuard(M, ['Review'])
 const APPROVE = opsGuard(M, ['Approve'])
 const DECIDE = opsGuard(M, ['Approve', 'Review'])
+// RBAC phase 5: approval chain ops.wla-indent.indent (legacy guards unchanged in legacy / shadow mode)
+const CH = 'ops.wla-indent.indent'
 
 const isoDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected a date (YYYY-MM-DD)').refine(isValidIsoDate, 'Not a valid date')
 const paise = z.number().int('Amounts are whole paise').min(0).max(1e13)
@@ -276,7 +280,7 @@ wlaIndentRouter.post('/:id/submit', CREATE, async (req, res) => {
 
 // ── Review / approve / reject (Finance review, Admin approval) ─────────
 const noteBody = z.object({ note: z.string().trim().max(500).optional() })
-wlaIndentRouter.post('/:id/review', REVIEW, validate({ body: noteBody }), async (req, res) => {
+wlaIndentRouter.post('/:id/review', chainGuard(CH, 'Review', REVIEW), validate({ body: noteBody }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Raised') throw conflict(`WLA indent ${r.indentId} is ${r.status}, not Raised`, 'INVALID_STATE')
@@ -289,7 +293,12 @@ wlaIndentRouter.post('/:id/review', REVIEW, validate({ body: noteBody }), async 
   })
   res.json(strip(out))
 })
-wlaIndentRouter.post('/:id/approve', APPROVE, validate({ body: noteBody }), async (req, res) => {
+wlaIndentRouter.post('/:id/approve', chainGuard(CH, 'Approve', APPROVE), validate({ body: noteBody }), async (req, res) => {
+  const pre = await load(String(req.params.id))
+  if (pre.status === 'Raised') {
+    const so = await chainSignoff(req.auth, CH, 'Approve', { id: pre.indentId, amountPaise: pre.indentAmountPaise, actors: [pre.createdBy, pre.submittedBy], round: `${pre.status}|${pre.submittedBy ?? ''}|${pre.history.length}` })
+    if (!so.proceed) return void res.status(202).json(pendingBody(so))
+  }
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Raised') throw conflict(`WLA indent ${r.indentId} is ${r.status}, not Raised`, 'INVALID_STATE')
@@ -303,7 +312,7 @@ wlaIndentRouter.post('/:id/approve', APPROVE, validate({ body: noteBody }), asyn
   })
   res.json(strip(out))
 })
-wlaIndentRouter.post('/:id/reject', DECIDE, validate({ body: z.object({ reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
+wlaIndentRouter.post('/:id/reject', chainGuard(CH, ['Approve', 'Review'], DECIDE), validate({ body: z.object({ reason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Raised') throw conflict(`WLA indent ${r.indentId} is ${r.status}, not Raised`, 'INVALID_STATE')

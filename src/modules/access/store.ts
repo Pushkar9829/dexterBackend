@@ -10,10 +10,12 @@ import { audit } from '../audit/service.js'
 import { RBAC_TO_OPS, type OpsModule, type OpsRole } from '../rbac/defaults.js'
 import { User } from '../users/model.js'
 import { CATALOG, MANAGE_PERMISSIONS, catalogModule, type AccessAction } from './catalog.js'
+import { chainsSnapshot, ensureChains, invalidateChainCache, restoreChains, validateSteps, type StepInput } from './chains.js'
+import { chainDef } from './chainCatalog.js'
 import { invalidateAccessCache } from './engine.js'
 import { deriveRoleGrants, deriveUserAccess, loadLegacyState, mapDataScope, opsRoleKey, projectRoleKey, systemRoleDocs, type LegacyState } from './legacy.js'
 import {
-  AccessGrant, AccessRole, AccessSettings, AccessUser, AccessVersion,
+  AccessChain, AccessGrant, AccessRole, AccessSettings, AccessUser, AccessVersion,
   type AccessDataScope, type AccessOverride, type AccessRoleDoc, type AccessVersionDoc, type EngineMode, type Snapshot, type VersionChange,
 } from './model.js'
 
@@ -33,7 +35,7 @@ export async function takeSnapshot(): Promise<Snapshot> {
   const [roles, grants, users] = await Promise.all([AccessRole.find({}, null, sess()).sort({ key: 1 }).lean(), AccessGrant.find({}, null, sess()).lean(), AccessUser.find({}, null, sess()).sort({ userId: 1 }).lean()])
   const g: Snapshot['grants'] = {}
   for (const x of grants) if (x.actions?.length) (g[x.roleKey] ??= {})[x.key] = [...x.actions]
-  return { roles: roles.map((r) => strip(r) as Snapshot['roles'][number]), grants: g, users: users.map((u) => strip(u) as Snapshot['users'][number]) }
+  return { roles: roles.map((r) => strip(r) as Snapshot['roles'][number]), grants: g, users: users.map((u) => strip(u) as Snapshot['users'][number]), chains: await chainsSnapshot() }
 }
 
 export function diffSnapshots(a: Snapshot | null, b: Snapshot): VersionChange[] {
@@ -61,6 +63,13 @@ export function diffSnapshots(a: Snapshot | null, b: Snapshot): VersionChange[] 
     userMap.delete(u.userId)
   }
   for (const [k, prev] of userMap) out.push({ type: 'user', ref: k, before: prev, after: undefined })
+  // approval chains (phase 5); a snapshot from before phase 5 has none — compared as "absent" only when the new one has them
+  const ck = new Set([...Object.keys(a?.chains ?? {}), ...Object.keys(b.chains ?? {})])
+  for (const k of ck) {
+    const before = a?.chains?.[k]
+    const after = b.chains?.[k]
+    if (JSON.stringify(before ?? null) !== JSON.stringify(after ?? null)) out.push({ type: 'chain', ref: k, before, after })
+  }
   return out
 }
 
@@ -80,7 +89,7 @@ export async function recordVersion(kind: AccessVersionDoc['kind'], reason: stri
 }
 
 // ── migration (first boot; insert-only, idempotent) ──
-export type MigrationResult = { roles: number; grants: number; users: number; version: number | null }
+export type MigrationResult = { roles: number; grants: number; users: number; chains: number; version: number | null }
 
 /**
  * Builds access_roles / access_grants / access_users from the legacy RBAC. Inserts only what is missing (a grant pair, a
@@ -113,21 +122,23 @@ export async function ensureAccessModel(): Promise<MigrationResult> {
     const x = await AccessUser.updateOne({ userId: u.userId }, { $setOnInsert: { userId: u.userId, ...d, updatedBy: 'System migration' } }, { upsert: true })
     users += x.upsertedCount
   }
+  // approval chains (phase 5): defaults = today's behaviour, insert-only
+  const chains = await ensureChains()
   let version: number | null = null
-  if (roles || grants || users || !(await AccessVersion.exists({}))) {
+  if (roles || grants || users || chains || !(await AccessVersion.exists({}))) {
     const first = !(await AccessVersion.exists({}))
     await AccessSettings.updateOne({ _id: 'default', migratedAt: { $exists: false } }, { $set: { migratedAt: new Date() } })
-    const v = await recordVersion('migration', first ? 'Initial migration from the legacy roles, module rights, Operations matrix and functional roles' : 'New catalogue keys / roles added from the legacy rights')
+    const v = await recordVersion('migration', first ? 'Initial migration from the legacy roles, module rights, Operations matrix and functional roles' : chains && !(roles || grants || users) ? 'Approval chains added (defaults = current workflow rules)' : 'New catalogue keys / roles / approval chains added from the legacy rights')
     version = v?.version ?? null
   }
   invalidateAccessCache()
-  return { roles, grants, users, version }
+  return { roles, grants, users, chains, version }
 }
 
 export async function ensureAccessModelOnStartup() {
   try {
     const r = await ensureAccessModel()
-    if (r.roles || r.grants || r.users) logger.info(r, 'access model: inserted missing roles / grants / user access')
+    if (r.roles || r.grants || r.users || r.chains) logger.info(r, 'access model: inserted missing roles / grants / user access')
   } catch (err) {
     logger.error({ err }, 'access model migration failed')
   }
@@ -373,6 +384,19 @@ export async function removeUserOverride(mgr: Manager, userId: string, id: strin
   })
 }
 
+// ── approval chains (phase 5; Super Admin only — routes) ──
+export async function setChain(mgr: Manager, key: string, steps: StepInput[], reason: string) {
+  if (!chainDef(key)) throw notFound(`Approval chain ${key}`)
+  const clean = await validateSteps(key, steps)
+  return withTransaction(async () => {
+    await AccessChain.updateOne({ key }, { $set: { steps: clean, updatedBy: mgr.name } }, { upsert: true, ...sess() })
+    invalidateChainCache()
+    const v = await recordVersion('chains', `${chainDef(key)!.label}: ${reason}`)
+    invalidateChainCache()
+    return { key, steps: clean, version: v?.version ?? null, changes: v?.changes.length ?? 0 }
+  })
+}
+
 // ── rollback (Super Admin only) ──
 export async function rollbackTo(version: number, reason: string) {
   return withTransaction(async () => {
@@ -388,6 +412,7 @@ export async function rollbackTo(version: number, reason: string) {
     if (docs.length) await AccessGrant.insertMany(docs, sess())
     await AccessUser.deleteMany({}, sess())
     if (snap.users.length) await AccessUser.insertMany(snap.users, sess())
+    await restoreChains(snap.chains, `Rollback to v${version}`)
     const v = await recordVersion('rollback', `Rollback to v${version}: ${reason}`, { rolledBackTo: version })
     invalidateAccessCache()
     return { version: v?.version ?? null, restored: version, changes: v?.changes.length ?? 0 }

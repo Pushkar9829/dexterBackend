@@ -11,6 +11,10 @@ import { DEDUCTION_LABELS } from '../plans/calc.js'
 import { toCsv } from './csv.js'
 import { BATCH_STATUSES, BATCH_TYPES, PayoutBatch, PayoutLine, effNet } from './model.js'
 import * as svc from './service.js'
+import { chainGuard, chainSignoff, pendingBody } from '../../access/chains.js'
+
+// RBAC phase 5: approval chain of a payout batch (legacy guards unchanged in legacy / shadow mode)
+const CH = 'finance.payouts.batch'
 
 const reason = z.object({ reason: z.string().trim().min(3).max(500) })
 const count = z.number().int().min(0)
@@ -92,13 +96,18 @@ monthlyRouter.post('/:batchId/lines/:lineId/hold', canEdit, validate({ body: rea
 monthlyRouter.post('/:batchId/lines/:lineId/unhold', canApprove, validate({ body: z.object({ note: z.string().max(300).optional() }) }), async (req, res) => {
   res.json(await svc.unholdLine(String(req.params.batchId), String(req.params.lineId), req.valid.body.note))
 })
-monthlyRouter.post('/:batchId/submit', canEdit, async (req, res) => {
+monthlyRouter.post('/:batchId/submit', chainGuard(CH, 'Submit', canEdit), async (req, res) => {
   res.json(hideContent(await svc.submitBatch(String(req.params.batchId))))
 })
-monthlyRouter.post('/:batchId/approve', canApprove, validate({ body: z.object({ note: z.string().max(300).optional() }) }), async (req, res) => {
+monthlyRouter.post('/:batchId/approve', chainGuard(CH, 'Approve', canApprove), validate({ body: z.object({ note: z.string().max(300).optional() }) }), async (req, res) => {
+  const b = await PayoutBatch.findOne({ batchId: String(req.params.batchId) }, { batchId: 1, status: 1, maker: 1, submittedBy: 1, updatedAt: 1 }).lean()
+  if (b && b.status !== 'Approved') {
+    const so = await chainSignoff(req.auth, CH, 'Approve', { id: b.batchId, actors: [b.maker, b.submittedBy], round: `${b.status}|${b.submittedBy ?? ''}` })
+    if (!so.proceed) return void res.status(202).json(pendingBody(so))
+  }
   res.json(hideContent(await svc.approveBatch(String(req.params.batchId), req.valid.body.note)))
 })
-monthlyRouter.post('/:batchId/reject', canApprove, validate({ body: reason }), async (req, res) => {
+monthlyRouter.post('/:batchId/reject', chainGuard(CH, 'Approve', canApprove), validate({ body: reason }), async (req, res) => {
   res.json(hideContent(await svc.rejectBatch(String(req.params.batchId), req.valid.body.reason)))
 })
 monthlyRouter.post('/:batchId/hold', canEdit, validate({ body: reason }), async (req, res) => {
@@ -116,7 +125,7 @@ monthlyRouter.post('/:batchId/lines/:lineId/adjustments/:adjId/decision', canApp
 monthlyRouter.post('/:batchId/lines/:lineId/failure/confirm', canApprove, validate({ body: reason }), async (req, res) => {
   res.json(await svc.confirmLineFailure(String(req.params.batchId), String(req.params.lineId), req.valid.body.reason))
 })
-monthlyRouter.post('/:batchId/release', canApprove, validate({ body: z.object({ paymentMode: z.enum(['NEFT', 'RTGS', 'IMPS']).default('NEFT'), debitAccount: z.string().trim().min(5).max(80), valueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }) }), async (req, res) => {
+monthlyRouter.post('/:batchId/release', chainGuard(CH, 'Release', canApprove), validate({ body: z.object({ paymentMode: z.enum(['NEFT', 'RTGS', 'IMPS']).default('NEFT'), debitAccount: z.string().trim().min(5).max(80), valueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }) }), async (req, res) => {
   res.json(await svc.releaseBatch(String(req.params.batchId), req.valid.body))
 })
 /** The NEFT bulk file of a release (latest by default). */

@@ -5,6 +5,7 @@ import { validate } from '../../lib/validate.js'
 import { blockFranchisee } from '../../middleware/rbac.js'
 import { zDate, zPaise, zPosPaise } from '../cbr/shared.js'
 import { requireOps } from '../opsperm/middleware.js'
+import { chainGuard } from '../access/chains.js'
 import { Site } from '../sites/model.js'
 import { ALF_EMAIL_STATUSES, ALF_FC_STATUSES, ALF_FC_TYPES, ALF_REQUESTED_TO, CRA_OPTIONS, CashForecast, FORECAST_KINDS, FORECAST_STATUSES } from './model.js'
 import * as svc from './service.js'
@@ -40,8 +41,8 @@ forecastRouter.get('/business', requireOps('Forecasting', 'View'), validate({ qu
 forecastRouter.post('/cash', requireOps('Forecasting', 'Analyze'), validate({ body: fcBody }), async (req, res) => res.status(201).json(await svc.createForecast(req.valid.body)))
 forecastRouter.patch('/cash/:id', requireOps('Forecasting', 'Analyze'), validate({ body: fcPatch }), async (req, res) => res.json(await svc.updateForecast(String(req.params.id), req.valid.body)))
 forecastRouter.post('/cash/submit', requireOps('Forecasting', 'Analyze'), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.bulkForecastStatus(req.valid.body.ids, 'Submitted')))
-forecastRouter.post('/cash/approve', requireOps('Forecasting', 'Approve'), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.bulkForecastStatus(req.valid.body.ids, 'Approved')))
-forecastRouter.post('/cash/reject', requireOps('Forecasting', 'Approve'), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.bulkForecastStatus(req.valid.body.ids, 'Rejected')))
+forecastRouter.post('/cash/approve', chainGuard('ops.forecasting.cash', 'Approve', requireOps('Forecasting', 'Approve')), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.bulkForecastStatus(req.valid.body.ids, 'Approved')))
+forecastRouter.post('/cash/reject', chainGuard('ops.forecasting.cash', 'Approve', requireOps('Forecasting', 'Approve')), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.bulkForecastStatus(req.valid.body.ids, 'Rejected')))
 
 forecastRouter.get('/alf', requireOps('Forecasting', 'View'), validate({ query: alfQuery }), async (req, res) => res.json(await svc.listAlfFc(req.valid.query, {})))
 /** UAT 16.12.2026 merged ALF Forecast list (ALF forecasts + older SF cash forecasts with the new fields blank). */
@@ -56,9 +57,9 @@ forecastRouter.post('/alf', requireOps('Forecasting', 'Analyze'), validate({ bod
 forecastRouter.patch('/alf/:id', requireOps('Forecasting', 'Analyze'), validate({ body: alfBody.partial().strict() }), async (req, res) => res.json(await svc.updateAlfFc(String(req.params.id), req.valid.body)))
 forecastRouter.delete('/alf/:id', requireOps('Forecasting', 'Analyze'), async (req, res) => res.json(await svc.deleteAlfFc(String(req.params.id))))
 forecastRouter.post('/alf/submit', requireOps('Forecasting', 'Analyze'), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.alfFcStatus(req.valid.body.ids, 'Submitted')))
-forecastRouter.post('/alf/approve', requireOps('Forecasting', 'Approve'), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.alfFcStatus(req.valid.body.ids, 'Approved')))
-forecastRouter.post('/alf/reject', requireOps('Forecasting', 'Approve'), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.alfFcStatus(req.valid.body.ids, 'Rejected')))
-forecastRouter.post('/alf/reverse', requireOps('Forecasting', 'Approve'), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.alfFcStatus(req.valid.body.ids, 'Reversed')))
+forecastRouter.post('/alf/approve', chainGuard('ops.forecasting.alf', 'Approve', requireOps('Forecasting', 'Approve')), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.alfFcStatus(req.valid.body.ids, 'Approved')))
+forecastRouter.post('/alf/reject', chainGuard('ops.forecasting.alf', 'Approve', requireOps('Forecasting', 'Approve')), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.alfFcStatus(req.valid.body.ids, 'Rejected')))
+forecastRouter.post('/alf/reverse', chainGuard('ops.forecasting.alf', 'Approve', requireOps('Forecasting', 'Approve')), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.alfFcStatus(req.valid.body.ids, 'Reversed')))
 
 /** /my/forecast — franchise: view own forecasts. */
 export const forecastSelfRouter = Router()

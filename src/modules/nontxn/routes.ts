@@ -19,6 +19,8 @@ import {
   commitNonTxnImport, compressDates, consolidateRemark, dmyOf, getSettings, IMPORT_HEADERS, monthLabel, penaltyRemark, rebuild, rebuildPenalty, relinkMonth, REMARK_RULE_VERSION, setRate, validateNonTxnImport,
 } from './service.js'
 
+import { chainGuard } from '../access/chains.js'
+
 export const nonTxnRouter = Router()
 const VIEW = opsGuard('Penalty', ['View'])
 const PROCESS = opsGuard('Penalty', ['Process'])
@@ -251,7 +253,7 @@ async function decide(ids: string[], decision: 'Approved' | 'Rejected', note: st
     return { done, blocked }
   })
 }
-nonTxnRouter.post('/penalties/decision', APPROVE, validate({ body: decisionBody }), async (req, res) => {
+nonTxnRouter.post('/penalties/decision', chainGuard('ops.penalty.decision', 'Approve', APPROVE), validate({ body: decisionBody }), async (req, res) => {
   const { ids, decision, note } = req.valid.body
   const out = await decide(ids, decision, note)
   if (ids.length === 1 && !out.done.length) {

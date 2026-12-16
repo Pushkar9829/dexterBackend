@@ -1,0 +1,349 @@
+// Approval chains (RBAC phase 5): storage, validation, the step engine and the request-time helpers the workflow
+// services call. The ACCESS_ENGINE flag applies:
+//   legacy → today's route guards / service checks decide, the chain is not consulted (exactly as before);
+//   shadow → today's checks decide; the chain's answer is computed too and disagreements are logged (chain:<key>);
+//   new    → the chain decides who may act on each step (roles / alternatively), maker-checker, extra sign-offs and
+//            amount thresholds. The workflow's own maker-checker checks are kept in every mode.
+// See docs/approval-chains.md.
+import { randomUUID } from 'node:crypto'
+import type { NextFunction, Request, RequestHandler, Response } from 'express'
+import { sess } from '../../db/transaction.js'
+import { currentActor } from '../../lib/context.js'
+import { badRequest, forbidden, notFound, unauthorized } from '../../lib/errors.js'
+import { logger } from '../../lib/logger.js'
+import type { Role } from '../../config/constants.js'
+import { catalogModule, type AccessAction } from './catalog.js'
+import { CHAIN_DEFS, chainDef, defaultChains, defaultSteps, type ChainDef } from './chainCatalog.js'
+import { activeRoleKeys, can, engineMode, loadState, userAccessOf, type Subject } from './engine.js'
+import { AccessChain, AccessChainSignoff, AccessShadowLog, type ChainStep } from './model.js'
+
+export type ChainWho = { userId?: string; role: Role | string; employeeId?: string; name?: string; ownFranchiseOnly?: boolean; franchiseId?: string }
+/** What a workflow tells the engine about the record. */
+export type ChainRecord = {
+  /** Record id (signature bookkeeping). */
+  id: string
+  amountPaise?: number | null
+  /** Every earlier actor on the record (maker, submitter, verifier, …). */
+  actors?: (string | null | undefined)[]
+  /** Changes when the record goes round again (returned / resubmitted) — collected sign-offs are then discarded. */
+  round?: string
+}
+
+const subj = (w: ChainWho): Subject => ({ userId: w.userId, role: w.role as Role, employeeId: w.employeeId })
+
+// ── storage (cached like the access state) ──
+let cache: { chains: Map<string, ChainStep[]>; at: number } | null = null
+export function invalidateChainCache() {
+  cache = null
+}
+async function loadChains() {
+  if (cache && Date.now() - cache.at < 10_000) return cache.chains
+  const docs = await AccessChain.find().lean()
+  const m = new Map<string, ChainStep[]>()
+  for (const d of CHAIN_DEFS) m.set(d.key, defaultSteps(d))
+  for (const d of docs) if (chainDef(d.key) && d.steps?.length) m.set(d.key, d.steps)
+  cache = { chains: m, at: Date.now() }
+  return m
+}
+export async function getChain(key: string): Promise<ChainStep[]> {
+  const def = chainDef(key)
+  if (!def) throw new Error(`access: unknown approval chain ${key}`)
+  return (await loadChains()).get(key) ?? defaultSteps(def)
+}
+function defOf(key: string): ChainDef {
+  const d = chainDef(key)
+  if (!d) throw new Error(`access: unknown approval chain ${key}`)
+  return d
+}
+function assertBinding(def: ChainDef, binding: string) {
+  if (!def.bindings.some((x) => x.step === binding)) throw new Error(`access: chain ${def.key} has no step ${binding}`)
+}
+
+/** Insert-only seed of the default chains (boot + seed). Returns the number inserted. */
+export async function ensureChains(): Promise<number> {
+  let n = 0
+  for (const [key, steps] of Object.entries(defaultChains())) {
+    const r = await AccessChain.updateOne({ key }, { $setOnInsert: { key, steps, updatedBy: 'System migration' } }, { upsert: true })
+    n += r.upsertedCount
+  }
+  invalidateChainCache()
+  return n
+}
+
+/** Current chains for snapshots (versions). */
+export async function chainsSnapshot(): Promise<Record<string, ChainStep[]>> {
+  const docs = await AccessChain.find({}, null, sess()).lean()
+  const out: Record<string, ChainStep[]> = {}
+  for (const d of docs) if (chainDef(d.key)) out[d.key] = d.steps
+  return out
+}
+/** Rollback: restore the chains of a snapshot (versions before phase 5 had none = the defaults). */
+export async function restoreChains(chains: Record<string, ChainStep[]> | undefined, by: string) {
+  const target = { ...defaultChains(), ...(chains ?? {}) }
+  for (const [key, steps] of Object.entries(target)) if (chainDef(key)) await AccessChain.updateOne({ key }, { $set: { steps, updatedBy: by } }, { upsert: true, ...sess() })
+  invalidateChainCache()
+}
+
+// ── validation of an edit ──
+export type StepInput = Omit<ChainStep, 'id'> & { id?: string }
+export async function validateSteps(key: string, input: StepInput[]): Promise<ChainStep[]> {
+  const def = chainDef(key)
+  if (!def) throw notFound(`Approval chain ${key}`)
+  if (!input.length) throw badRequest('A chain needs at least one step', undefined, 'CHAIN_EMPTY')
+  const order = def.bindings.map((x) => x.step)
+  const { AccessRole } = await import('./model.js')
+  const roles = new Set((await AccessRole.find({}, { key: 1 }).lean()).map((r) => r.key))
+  let last = -1
+  const seen = new Set<string>()
+  const out: ChainStep[] = []
+  for (const [i, s] of input.entries()) {
+    const at = order.indexOf(s.step)
+    const bind = def.bindings[at]
+    if (!bind) throw badRequest(`Step ${i + 1}: ${def.label} has no step "${s.step}" (allowed: ${order.join(', ')})`, undefined, 'CHAIN_STEP_UNKNOWN')
+    if (at < last) throw badRequest(`Step ${i + 1} (${s.step}) is out of order: the workflow runs ${order.join(' → ')}`, undefined, 'CHAIN_ORDER')
+    const sameBinding = input.slice(0, i).filter((x) => x.step === s.step).length
+    if (sameBinding && !bind.multiSign) throw badRequest(`${bind.label} takes one sign-off only (the workflow decides it in bulk or without the record)`, undefined, 'CHAIN_SINGLE_SIGN')
+    if (s.minAmountPaise != null) {
+      if (!def.amount) throw badRequest(`${def.label} has no amount: thresholds are not available`, undefined, 'CHAIN_NO_AMOUNT')
+      if (!sameBinding) throw badRequest(`Step ${i + 1}: the first ${bind.label} step cannot have a threshold (it must always apply)`, undefined, 'CHAIN_THRESHOLD_FIRST')
+      if (!Number.isInteger(s.minAmountPaise) || s.minAmountPaise < 0) throw badRequest('Threshold must be whole paise', undefined, 'CHAIN_THRESHOLD')
+    }
+    if (!s.roleKeys.length && !s.alternatively.length) throw badRequest(`Step ${i + 1} (${s.label}): name at least one role or a permission`, undefined, 'CHAIN_NOBODY')
+    for (const r of [...s.roleKeys, ...s.notify.roles]) if (!roles.has(r)) throw badRequest(`Role ${r} not found`, undefined, 'ROLE_NOT_FOUND')
+    for (const a of s.alternatively) {
+      const m = catalogModule(a.key)
+      if (!m || !m.actions.includes(a.action as AccessAction)) throw badRequest(`Unknown permission ${a.key} · ${a.action}`, undefined, 'UNKNOWN_KEY')
+    }
+    if (s.notify.levels.some((l) => !Number.isInteger(l) || l < 1 || l > 5)) throw badRequest('Notify levels are L1–L5', undefined, 'CHAIN_LEVEL')
+    const id = s.id && !seen.has(s.id) ? s.id : `stp-${randomUUID().slice(0, 8)}`
+    seen.add(id)
+    last = at
+    out.push({
+      id,
+      step: s.step,
+      label: s.label.trim() || bind.label,
+      roleKeys: [...new Set(s.roleKeys)],
+      alternatively: s.alternatively.filter((a, j, all) => all.findIndex((x) => x.key === a.key && x.action === a.action) === j),
+      // the workflow's own maker-checker is a safety rail: it cannot be switched off from here
+      minDistinctFromPrevious: bind.builtInMakerChecker || !!s.minDistinctFromPrevious,
+      minAmountPaise: s.minAmountPaise ?? null,
+      notify: { roles: [...new Set(s.notify.roles)], levels: [...new Set(s.notify.levels)].sort() },
+    })
+  }
+  for (const x of def.bindings) if (!out.some((s) => s.step === x.step)) throw badRequest(`${x.label} needs at least one step`, undefined, 'CHAIN_STEP_MISSING')
+  return out
+}
+
+// ── the engine ──
+/** May this user act on this step (roles / alternatively), ignoring maker-checker and thresholds? */
+export async function stepEligible(w: ChainWho, def: ChainDef, s: ChainStep): Promise<boolean> {
+  if (def.staffOnly && (w.ownFranchiseOnly ?? w.role === 'Franchisee')) return false
+  if (def.key === 'ops.complaints.crm-check') {
+    const { assignedComplaintsOnly } = await import('./enforce.js')
+    if (await assignedComplaintsOnly(w)) return false
+  }
+  if (w.role === 'Super Admin') return true
+  const sj = subj(w)
+  if (s.roleKeys.length) {
+    const keys = activeRoleKeys(await loadState(), sj, await userAccessOf(sj))
+    if (s.roleKeys.some((r) => keys.includes(r))) return true
+  }
+  const bind = def.bindings.find((x) => x.step === s.step)
+  for (const a of s.alternatively) {
+    if (!(await can(sj, a.key, a.action as AccessAction))) continue
+    if (bind?.ceiling && (await loadState()).ceiling && !(await can(sj, 'identity.baseline-actions', bind.ceiling as AccessAction))) continue
+    return true
+  }
+  return false
+}
+
+const applies = (s: ChainStep, amount: number | null | undefined) => s.minAmountPaise == null || Math.abs(amount ?? 0) >= s.minAmountPaise
+
+/**
+ * The step of `binding` that is due on the record: who may act (roles, alternatively), the users excluded by
+ * maker-checker, the sign-offs already collected and how many remain.
+ */
+export async function chainStep(chainKey: string, binding: string, record?: ChainRecord) {
+  const def = defOf(chainKey)
+  assertBinding(def, binding)
+  const steps = await getChain(chainKey)
+  const due = steps.map((s, index) => ({ s, index })).filter((x) => x.s.step === binding && applies(x.s, record?.amountPaise))
+  const so = record ? await AccessChainSignoff.findOne({ chainKey, refId: record.id, binding }).lean() : null
+  const signed = so && so.round === (record?.round ?? '') ? so.signed : []
+  const next = due.find((x) => !signed.some((g) => g.stepId === x.s.id)) ?? due[due.length - 1]!
+  return {
+    chain: def,
+    index: next.index,
+    step: next.s,
+    roleKeys: next.s.roleKeys,
+    alternatively: next.s.alternatively,
+    excludedUserIds: next.s.minDistinctFromPrevious ? [...new Set([...(record?.actors ?? []), ...signed.map((g) => g.userId)].filter(Boolean) as string[])] : [],
+    signed,
+    remaining: due.filter((x) => x.index > next.index).map((x) => ({ index: x.index, label: x.s.label })),
+  }
+}
+
+/** Throws 403 unless `user` may act on step `stepIndex` of the chain for `record` (role / permission + maker-checker). */
+export async function assertChainActor(user: ChainWho, chainKey: string, stepIndex: number, record?: ChainRecord, signedIds: string[] = []) {
+  const def = defOf(chainKey)
+  const s = (await getChain(chainKey))[stepIndex]
+  if (!s) throw notFound(`Step ${stepIndex + 1} of ${def.label}`)
+  if (!(await stepEligible(user, def, s))) throw forbidden(`${def.label}: you are not an approver for "${s.label}".`, 'CHAIN_STEP_FORBIDDEN', { chain: chainKey, step: s.label })
+  if (s.minDistinctFromPrevious && user.userId && [...(record?.actors ?? []), ...signedIds].includes(user.userId))
+    throw forbidden(`Maker-checker: you already acted on this record, someone else must sign "${s.label}".`, 'MAKER_CHECKER', { chain: chainKey, step: s.label })
+}
+
+/** Eligible for ANY step bound to one of `bindings` (route-level check, before the record is loaded). */
+async function eligibleForBindings(w: ChainWho, chainKey: string, bindings: string[]) {
+  const def = defOf(chainKey)
+  for (const s of await getChain(chainKey)) if (bindings.includes(s.step) && (await stepEligible(w, def, s))) return true
+  return false
+}
+
+async function logShadow(w: ChainWho, chainKey: string, bindings: string[], legacy: boolean, engine: boolean, source: string) {
+  logger.warn({ userId: w.userId, role: w.role, chain: chainKey, bindings, legacy, engine, source }, 'access engine shadow mismatch (approval chain)')
+  await AccessShadowLog.create({ userId: w.userId, role: String(w.role), key: `chain:${chainKey}`, action: bindings.join('|'), legacy, engine, source }).catch(() => undefined)
+}
+
+/**
+ * Inline step check (services / handlers). `legacy` = today's check (throws when refused). legacy → runs it; shadow →
+ * runs it and logs a disagreement with the chain; new → the chain decides (and, with a record, maker-checker).
+ */
+export async function assertChainStep(w: ChainWho | undefined, chainKey: string, binding: string | string[], legacy: () => Promise<unknown>, record?: ChainRecord, source = chainKey) {
+  if (!w) throw unauthorized()
+  const bindings = Array.isArray(binding) ? binding : [binding]
+  const def = defOf(chainKey)
+  for (const x of bindings) assertBinding(def, x)
+  const mode = await engineMode().catch(() => 'legacy' as const)
+  if (mode === 'legacy') return void (await legacy())
+  if (mode === 'shadow') {
+    let err: unknown = null
+    try {
+      await legacy()
+    } catch (e) {
+      err = e
+    }
+    const engine = await eligibleForBindings(w, chainKey, bindings)
+    if (engine !== !err) await logShadow(w, chainKey, bindings, !err, engine, source)
+    if (err) throw err
+    return
+  }
+  if (!(await eligibleForBindings(w, chainKey, bindings))) {
+    const labels = def.bindings.filter((x) => bindings.includes(x.step)).map((x) => x.label)
+    throw forbidden(`${def.label}: your access does not include ${labels.join(' / ')}.`, 'CHAIN_STEP_FORBIDDEN', { chain: chainKey, steps: bindings })
+  }
+  if (record && bindings.length === 1) {
+    const due = await chainStep(chainKey, bindings[0]!, record)
+    await assertChainActor(w, chainKey, due.index, record, due.signed.map((g) => g.userId))
+  }
+}
+
+/** Runs express guards and reports whether they passed (the error they threw otherwise). */
+async function runGuards(guards: RequestHandler[], req: Request, res: Response): Promise<unknown | null> {
+  for (const g of guards) {
+    let passed = false
+    try {
+      await g(req, res, ((e?: unknown) => {
+        if (e) throw e
+        passed = true
+      }) as NextFunction)
+    } catch (e) {
+      return e
+    }
+    if (!passed) return forbidden()
+  }
+  return null
+}
+
+/**
+ * Route guard for a chain step: chainGuard('ops.cbr.record', 'Approve', requireOps('CBR', 'Approve')).
+ * The legacy guard(s) are today's guard, run unchanged in legacy / shadow mode; in new mode the chain decides.
+ */
+export function chainGuard(chainKey: string, binding: string | string[], ...legacyGuards: RequestHandler[]): RequestHandler {
+  const def = defOf(chainKey)
+  for (const x of Array.isArray(binding) ? binding : [binding]) assertBinding(def, x)
+  return async (req, res, next) => {
+    await assertChainStep(
+      req.auth,
+      chainKey,
+      binding,
+      async () => {
+        const e = await runGuards(legacyGuards, req, res)
+        if (e) throw e
+      },
+      undefined,
+      `${req.method} ${req.baseUrl}${req.route?.path ?? ''}`,
+    )
+    next()
+  }
+}
+
+export type SignoffResult = { proceed: true; signed: { label: string; name: string }[] } | { proceed: false; pending: { chain: string; signed: { label: string; name: string; at: Date }[]; next: string; remaining: number } }
+
+/**
+ * Multi-sign bindings, called by the handler once the record is loaded and before the transition runs. Outside the
+ * new engine → proceed (today's single sign-off). New engine → the due step is checked (role / permission +
+ * maker-checker against the record's actors and the earlier sign-offs); when more applicable steps remain the
+ * signature is stored and the caller answers 202 without running the transition; the last signer runs it.
+ */
+export async function chainSignoff(w: ChainWho | undefined, chainKey: string, binding: string, record: ChainRecord): Promise<SignoffResult> {
+  if (!w) throw unauthorized()
+  const mode = await engineMode().catch(() => 'legacy' as const)
+  if (mode !== 'new') return { proceed: true, signed: [] }
+  const due = await chainStep(chainKey, binding, record)
+  await assertChainActor(w, chainKey, due.index, record, due.signed.map((g) => g.userId))
+  const name = w.name ?? currentActor().name
+  const signed = [...due.signed, { stepId: due.step.id, label: due.step.label, userId: w.userId ?? '', name, at: new Date() }]
+  if (!due.remaining.length) {
+    await AccessChainSignoff.deleteOne({ chainKey, refId: record.id, binding })
+    return { proceed: true, signed: signed.map((g) => ({ label: g.label, name: g.name })) }
+  }
+  await AccessChainSignoff.updateOne({ chainKey, refId: record.id, binding }, { $set: { round: record.round ?? '', signed } }, { upsert: true })
+  const steps = await getChain(chainKey)
+  const nextStep = steps[due.remaining[0]!.index]!
+  await notifyStep(chainKey, nextStep, record, w).catch((err) => logger.error({ err }, 'approval chain notification failed'))
+  return { proceed: false, pending: { chain: chainKey, signed, next: nextStep.label, remaining: due.remaining.length } }
+}
+/** 202 body for a stored (not final) sign-off. */
+export const pendingBody = (r: Extract<SignoffResult, { proceed: false }>) => ({ pendingApproval: true, ...r.pending, message: `Signed. "${r.pending.next}" must sign before the transition runs.` })
+
+/** In-app notification (with the e-mail address) to the step's notify roles and L1–L5 of the signer's reporting line. */
+async function notifyStep(chainKey: string, s: ChainStep, record: ChainRecord, signer: ChainWho) {
+  if (!s.notify.roles.length && !s.notify.levels.length) return
+  const { User } = await import('../users/model.js')
+  const { AccessUser } = await import('./model.js')
+  const extra = s.notify.roles.length ? (await AccessUser.find({ roles: { $in: s.notify.roles } }, { userId: 1 }).lean()).map((u) => u.userId) : []
+  const users = await User.find({ status: { $ne: 'Disabled' }, $or: [{ role: { $in: s.notify.roles } }, { userId: { $in: extra } }] }, { userId: 1, email: 1 }).lean()
+  const recipients: { email?: string; userId?: string }[] = users.map((u) => ({ userId: u.userId, email: u.email }))
+  if (s.notify.levels.length && signer.employeeId) {
+    const { chainFor } = await import('../workflow/service.js')
+    const line = await chainFor(signer.employeeId)
+    for (const l of s.notify.levels) {
+      const e = line[l]
+      if (e) recipients.push({ email: (e as { email?: string }).email })
+    }
+  }
+  if (!recipients.length) return
+  const { notifyRecipients } = await import('../projects/common.js')
+  await notifyRecipients({ module: defOf(chainKey).label, refId: record.id, text: `${defOf(chainKey).label} ${record.id}: "${s.label}" is due.`, recipients })
+}
+
+/** "Who acts at each step": eligible users (sample) per step, for the editor preview. */
+export async function previewChain(chainKey: string, steps?: ChainStep[]) {
+  const def = chainDef(chainKey)
+  if (!def) throw notFound(`Approval chain ${chainKey}`)
+  const list = steps ?? (await getChain(chainKey))
+  const { User } = await import('../users/model.js')
+  const users = await User.find({ status: 'Active' }, { userId: 1, name: 1, role: 1, employeeId: 1, franchiseId: 1 }).sort({ userId: 1 }).limit(2000).lean()
+  const { ownFranchiseOnly } = await import('./enforce.js')
+  const out = []
+  for (const s of list) {
+    const who: { userId: string; name: string; role: string }[] = []
+    for (const u of users) {
+      const w = { userId: u.userId, role: u.role, employeeId: u.employeeId, franchiseId: u.franchiseId }
+      if (await stepEligible({ ...w, ownFranchiseOnly: await ownFranchiseOnly(w) }, def, s)) who.push({ userId: u.userId, name: u.name, role: u.role })
+    }
+    out.push({ id: s.id, label: s.label, step: s.step, count: who.length, users: who.slice(0, 12) })
+  }
+  return { chain: chainKey, steps: out, engine: await engineMode() }
+}

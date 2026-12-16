@@ -20,6 +20,8 @@ import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { applyCorrection, assertVisible, attachFile, franchiseName, frScope, fundingOf, hist, isFranchisee, maskTail, normDate, opsGuard, parseTable, rupeesToPaise, sendCsv, tableUpload } from '../opsintel/shared.js'
 import { CB_OUTCOMES, CB_STATUSES, Chargeback, EVIDENCE_KINDS, type IntakeKind, NATURES_OF_INCIDENT, RESPONSE_WINDOW_HOURS, REVIEW_DECISIONS, SF_NATURE_OF_INCIDENT, TXN_CONFIRMATIONS, type ChargebackDoc } from './model.js'
 
+import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
+
 export const chargebackRouter = Router()
 const M = 'Chargeback Dispute' as const
 const VIEW = opsGuard(M, ['View', 'View Own'])
@@ -27,6 +29,8 @@ const CRM = opsGuard(M, ['Verify', 'Process'])
 const REVIEW = opsGuard(M, ['Review'])
 const APPROVE = opsGuard(M, ['Approve'])
 const HIDE = { _id: 0 } as const
+// RBAC phase 5: approval chain ops.chargeback.case (legacy guards unchanged in legacy / shadow mode)
+const CH = 'ops.chargeback.case'
 
 // ── Extraction: pluggable extractor (./extractors.ts; default = text patterns). Values are always human-verified ──
 /** Pattern extraction (kept for callers that need it synchronously). */
@@ -321,7 +325,7 @@ chargebackRouter.post('/:id/evidence-return', CRM, validate({ body: z.object({ r
 })
 
 /** Finance review → recommendation + recovery amount. Also possible for escalated chargebacks with no franchise response. */
-chargebackRouter.post('/:id/review', REVIEW, validate({ body: z.object({ decision: z.enum(REVIEW_DECISIONS), summary: z.string().trim().min(5).max(2000), recoveryPaise: z.number().int().min(0).default(0) }) }), async (req, res) => {
+chargebackRouter.post('/:id/review', chainGuard(CH, 'Review', REVIEW), validate({ body: z.object({ decision: z.enum(REVIEW_DECISIONS), summary: z.string().trim().min(5).max(2000), recoveryPaise: z.number().int().min(0).default(0) }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Evidence Verified' && r.status !== 'Escalated') throw conflict(`Chargeback is not ready for financial review (status ${r.status})`, 'INVALID_STATE')
@@ -342,7 +346,12 @@ chargebackRouter.post('/:id/review', REVIEW, validate({ body: z.object({ decisio
   res.json(out)
 })
 
-chargebackRouter.post('/:id/approve', APPROVE, validate({ body: z.object({ note: z.string().max(500).optional() }) }), async (req, res) => {
+chargebackRouter.post('/:id/approve', chainGuard(CH, 'Approve', APPROVE), validate({ body: z.object({ note: z.string().max(500).optional() }) }), async (req, res) => {
+  const pre = await load(String(req.params.id))
+  if (pre.status === 'Pending Approval') {
+    const so = await chainSignoff(req.auth, CH, 'Approve', { id: pre.cbId, amountPaise: pre.disputeAmountPaise, actors: [pre.intake.importedBy, pre.dataVerified?.by, pre.evidenceCheck?.by, pre.review?.by], round: `${pre.status}|${pre.review?.at ? new Date(pre.review.at).getTime() : ''}` })
+    if (!so.proceed) return void res.status(202).json(pendingBody(so))
+  }
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Pending Approval') throw conflict(`Only a reviewed chargeback can be approved (status ${r.status})`, 'INVALID_STATE')
@@ -359,7 +368,7 @@ chargebackRouter.post('/:id/approve', APPROVE, validate({ body: z.object({ note:
   res.json(out)
 })
 
-chargebackRouter.post('/:id/reject-review', APPROVE, validate({ body: z.object({ reason: z.string().trim().min(3) }) }), async (req, res) => {
+chargebackRouter.post('/:id/reject-review', chainGuard(CH, 'Approve', APPROVE), validate({ body: z.object({ reason: z.string().trim().min(3) }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Pending Approval') throw conflict('Nothing pending approval', 'INVALID_STATE')

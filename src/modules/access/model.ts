@@ -102,13 +102,15 @@ export type Snapshot = {
   roles: Omit<AccessRoleDoc, 'createdAt' | 'updatedAt'>[]
   grants: Record<string, Record<string, string[]>>
   users: Omit<AccessUserDoc, 'updatedAt'>[]
+  /** Approval chains (phase 5): chain key → ordered steps. Absent in versions recorded before phase 5 (= the defaults). */
+  chains?: Record<string, ChainStep[]>
 }
-export type VersionChange = { type: 'grant' | 'role' | 'user' | 'settings'; ref: string; before?: unknown; after?: unknown }
+export type VersionChange = { type: 'grant' | 'role' | 'user' | 'settings' | 'chain'; ref: string; before?: unknown; after?: unknown }
 export type AccessVersionDoc = {
   version: number
   at: Date
   by: { userId: string; name: string; role: string }
-  kind: 'migration' | 'grants' | 'role' | 'user' | 'rollback' | 'sync'
+  kind: 'migration' | 'grants' | 'role' | 'user' | 'rollback' | 'sync' | 'chains'
   reason: string
   changes: VersionChange[]
   snapshot: Snapshot
@@ -163,3 +165,41 @@ const ShadowSchema = new Schema<ShadowLogDoc>(
 )
 ShadowSchema.index({ at: 1 }, { expireAfterSeconds: 30 * 24 * 3600 })
 export const AccessShadowLog = mongoose.model<ShadowLogDoc>('AccessShadowLog', ShadowSchema, 'access_shadow_log')
+
+// ── approval chains (RBAC phase 5) ──
+
+/** A catalogue key + action that also qualifies a user for a step (any of the list). */
+export type ChainAlt = { key: string; action: string }
+/** Who is told when a step becomes due: login / custom roles and L1–L5 of the signer's reporting line. */
+export type ChainNotify = { roles: string[]; levels: number[] }
+/** One step of a chain. `step` = the workflow transition it gates (one of the chain's bindings); several steps on the
+ * same binding = several sign-offs before that transition happens (multi-sign bindings only). */
+export type ChainStep = {
+  id: string
+  step: string
+  label: string
+  /** Access roles (login, ops:*, project:*, custom:*) whose holders may act. */
+  roleKeys: string[]
+  /** …or anyone holding one of these catalogue key · action pairs (defaults = today's route guard). */
+  alternatively: ChainAlt[]
+  /** Maker-checker: the actor must differ from every earlier actor on the record (built-in checks are always kept). */
+  minDistinctFromPrevious: boolean
+  /** The step applies only when the record amount (paise) is at least this much. */
+  minAmountPaise?: number | null
+  notify: ChainNotify
+}
+export type AccessChainDoc = { key: string; steps: ChainStep[]; updatedBy?: string; updatedAt?: Date; createdAt?: Date }
+const ChainSchema = new Schema<AccessChainDoc>(
+  { key: { type: String, required: true, unique: true }, steps: { type: Schema.Types.Mixed, default: [] }, updatedBy: String },
+  { versionKey: false, timestamps: true, minimize: false },
+)
+export const AccessChain = mongoose.model<AccessChainDoc>('AccessChain', ChainSchema, 'access_chains')
+
+/** Sign-offs collected on a multi-sign binding before the workflow transition runs (new engine only). */
+export type ChainSignoffDoc = { chainKey: string; refId: string; binding: string; round: string; signed: { stepId: string; label: string; userId: string; name: string; at: Date }[]; updatedAt?: Date }
+const SignoffSchema = new Schema<ChainSignoffDoc>(
+  { chainKey: { type: String, required: true }, refId: { type: String, required: true }, binding: { type: String, required: true }, round: { type: String, default: '' }, signed: { type: Schema.Types.Mixed, default: [] } },
+  { versionKey: false, timestamps: true },
+)
+SignoffSchema.index({ chainKey: 1, refId: 1, binding: 1 }, { unique: true })
+export const AccessChainSignoff = mongoose.model<ChainSignoffDoc>('AccessChainSignoff', SignoffSchema, 'access_chain_signoffs')
