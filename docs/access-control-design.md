@@ -1,4 +1,4 @@
-# Access control (RBAC phases 1-3) — design
+# Access control (RBAC phases 1-4) — design
 
 Branch `super-admin-rbac`. Goal: **one Super Admin decides every role and permission**, module-, role- and
 action-wise, with day-one parity: on the first boot the new model answers every question exactly like today's checks.
@@ -53,8 +53,8 @@ Actions (25): View, View Own, Create, Edit, Delete, Submit, Upload, Request, Rai
 Reconcile, Analyze, Approve, Reject, Assign, Close, Export, Import, Download, Print, Copy, Control. The client's list
 plus the verbs that exist in today's checks (kept so parity is exact). Installation `Start` = `Create`, `Reopen` = `Control`.
 
-Size: **11 sections, 99 modules, 25 actions, 961 module×action cells** (module 34, ops 22, roles 33, master 6,
-install 2, global 1, none 1).
+Size (phase 4): **11 sections, 122 modules, 25 actions** — phase 4 added 22 role-list keys and 1 Master Data key
+(see the inventory §5).
 
 #### Catalogue keys
 
@@ -265,16 +265,42 @@ State cache 10 s, invalidated on every write.
   (logger + `access_shadow_log`; count shown on the Super Admin tab).
 * `new` — the engine decides.
 
-Routed through the flag (`flagged()` in `middleware/rbac.ts`): `requireRight` / `requireAction` (module rights),
-`opsDecision` (`requireOps`, `assertOps`, `hasOps`, `opsGuard`, CBR cash ops, complaints) and installation guards
-(`requireInstall`, `requireInstallAny`). **Not yet routed** (later phase): file download visibility
-(`files/access.ts`), `requireMasterAccess`, fixed `requireRole` lists — they stay on legacy in every mode.
+Routed through the flag: **every** server-side authorization decision (phase 4, §2.7).
 
 ### 2.6 Parity
 
 `tests/access-engine.test.ts` checks, on the seeded database, **every user × every catalogue key × every action**
 (> 10,000 decisions) against the real legacy functions (`canIn`, `can`, `opsAllowed`, `installCan`, master access,
 role lists): zero mismatches. Also after legacy edits (forward sync) and directly against the legacy helpers.
+
+### 2.7 Phase 4 — backend enforcement (`enforce.ts`)
+
+One helper family decides everything: `requireAccess(key, action)` / `requireAnyAccess(pairs)` (route guards),
+`assertAccess` / `allowed` (handlers, services), `moduleRight` / `globalRight` (module rights and baseline rights that
+used to call `canIn` / `can` directly). Each computes the legacy answer from the key's catalogue legacy source, then
+`decide()` applies the flag. The role lists of the old hard-coded checks are now catalogue keys with a `roles` legacy
+source (verbatim), so parity holds by construction and is verified by the parity test. Deny responses keep the old
+error codes (and the old wording while the legacy rule decides; in `new` mode the message names the key).
+
+* `requireRole` and `requireSecurityAdmin` are removed. Security / audit routers guard each route with its own key.
+* `requireMasterAccess(parts)` maps `parts` to a Master Data key (`system.master-overview` = full only,
+  `system.master-project` / `-accounts` / `-legal`, `projects.site-master` = any level, `system.master-funding` =
+  project or finance). `req.masterAccess` = the Master Data **level**: legacy `roles.masterAccess`; new engine = the
+  highest Master Data key held (`MASTER_LEVEL_KEYS`).
+* **Data scope** (rules through the same flag, mismatches logged as `rule:*` in `access_shadow_log`):
+  own-franchise scope (legacy: role Franchisee; new: the login role's `dataScope` = Own Franchise — computed once per
+  request in `authenticate` → `req.auth.ownFranchiseOnly`, used by `blockFranchisee`, `isFranchisee`, `scopeFilter`,
+  self-service endpoints, file access); Master Data level (installation record scope); engineer *assigned-only*
+  complaint queue (legacy: role Engineer; new: holds `ops.complaints-assigned` without `ops.complaints` · View).
+  Extra roles add permissions, never widen the scope.
+* File downloads: every domain is a list of catalogue keys of the owning module; security admins =
+  `system.all-documents` · Download.
+* Kept hard-coded: the Super Admin rails (phase 1), maker-checker, workflow stage lists stored as data (finance
+  approval chain, PVC policy roles — editing them is gated by `finance.approval-chain` / `legal.pvc-policy`).
+
+Full list (file:line → old rule → key): `docs/access-enforcement-inventory.md`. Tests: `tests/access-enforcement.test.ts`
+(data-scope + file-access parity for every seeded user; legacy vs new on DMS writes, security admin, a custom Penalty
+approver, schedulers, payouts, data scope).
 
 ## 3. API (`/access`)
 
@@ -301,7 +327,6 @@ The legacy *Roles & permissions* and *Operations permissions* screens are now re
 
 ## 5. Not done / next phase
 
-* Route `files/access.ts`, `requireMasterAccess` and `requireRole` lists through the flag (catalogue keys exist).
 * Reverse sync is intentionally absent: edits made in the new model take effect only in `new` mode. Plan: run
   `shadow` on live, watch the mismatch count, then switch to `new`, then retire the legacy editors.
-* Data scope in `access_roles` is metadata; row-level filtering still uses the legacy `dataScope`.
+* Region / Team / Department data scopes are stored but only Own Franchise filters rows today (as in legacy).

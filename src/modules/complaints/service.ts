@@ -1,4 +1,5 @@
 import type { Request } from 'express'
+import { assignedComplaintsOnly } from '../access/enforce.js'
 import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor, SYSTEM_ACTOR } from '../../lib/context.js'
@@ -272,7 +273,7 @@ export async function addUpdate(id: string, u: { kind: ComplaintDoc['updates'][n
     const c = await loadComplaint(id, req)
     if (c.status !== 'Open') throw conflict(`Complaint is ${c.status} — reopen it to add updates`, 'INVALID_STATE')
     const a = currentActor()
-    if (a.role === 'Engineer' && c.owner !== a.employeeId) throw forbidden('Only the assigned engineer can update this complaint', 'NOT_ASSIGNED')
+    if ((await assignedComplaintsOnly(a)) && c.owner !== a.employeeId) throw forbidden('Only the assigned engineer can update this complaint', 'NOT_ASSIGNED')
     if (isFranchisee(req) && u.kind !== 'Note') throw forbidden('Franchise users can only add notes', 'FORBIDDEN')
     c.updates.push({ at: new Date(), by: a.name, byRole: a.role, kind: u.kind, text: u.text.trim(), subStatus: u.subStatus, fileIds: u.fileIds ?? [] })
     if (u.subStatus) c.subStatus = u.subStatus
@@ -292,7 +293,7 @@ export async function resolveComplaint(id: string, r: { outcome: 'Resolved' | 'P
     if (c.status !== 'Open') throw conflict(`Complaint is ${c.status}`, 'INVALID_STATE')
     if (!c.owner) throw conflict('Assign the complaint before resolving it', 'NOT_ASSIGNED')
     const a = currentActor()
-    if (a.role === 'Engineer' && c.owner !== a.employeeId) throw forbidden('Only the assigned engineer can resolve this complaint', 'NOT_ASSIGNED')
+    if ((await assignedComplaintsOnly(a)) && c.owner !== a.employeeId) throw forbidden('Only the assigned engineer can resolve this complaint', 'NOT_ASSIGNED')
     c.resolution = { ...r, at: new Date(), by: a.name, byId: a.userId }
     c.status = 'Resolved'
     c.subStatus = 'Pending CRM verification'

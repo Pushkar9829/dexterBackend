@@ -6,8 +6,9 @@ import { flagged } from '../../middleware/rbac.js'
 import { LEGACY_OPS_KEY } from '../access/catalog.js'
 
 /** Legacy Operations answer, passed through the ACCESS_ENGINE flag (legacy / shadow / new). Use for every request-time ops check. */
-export async function opsDecision(a: NonNullable<Request['auth']>, module: OpsModule, act: OpsAction) {
-  return flagged(a, LEGACY_OPS_KEY[module], act, await opsAllowed({ role: a.role, employeeId: a.employeeId }, module, act), `requireOps ${module}/${act}`)
+export async function opsDecision(a: NonNullable<Request['auth']>, module: OpsModule, act: OpsAction, key = LEGACY_OPS_KEY[module]) {
+  // `key`: a catalogue key with the same Operations legacy source (e.g. ops.rp-rolls on MIS & Reports)
+  return flagged(a, key, act, await opsAllowed({ role: a.role, employeeId: a.employeeId }, module, act), `requireOps ${module}/${act}`)
 }
 
 /**

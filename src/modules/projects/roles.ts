@@ -2,6 +2,7 @@
 // Login roles stay as they are; Project / CRM / Onboarding Executive are functional roles mapped per employee in
 // the project settings. Login roles with full Master Data access (Super Admin / Admin / Project Head) are the
 // "authorized role" for every step; any other staff user needs the global right AND the functional role.
+import { masterLevel } from '../access/enforce.js'
 import type { NextFunction, Request, Response } from 'express'
 import type { Action, Role } from '../../config/constants.js'
 import { sess } from '../../db/transaction.js'
@@ -31,7 +32,7 @@ const RULES: Record<InstallAction, { right: Action; roles: ProjectFunctionalRole
 }
 export const ADMIN_LOGIN_ROLES: Role[] = ['Super Admin', 'Admin']
 
-type Who = { role: Role | 'System'; employeeId?: string }
+type Who = { role: Role | 'System'; employeeId?: string; userId?: string }
 export async function hasFullAccess(role: Role | 'System') {
   if (role === 'System') return true
   return (await masterAccessOf(role)) === 'full'
@@ -53,9 +54,19 @@ export async function installCan(who: Who, action: InstallAction): Promise<boole
   return rule.roles.some((r) => mine.includes(r))
 }
 
+/**
+ * Record-scope side of "full Projects access" (data scope, phase 4 flag-aware): legacy = Master Data level 'full';
+ * new engine = the user's Master Data level from the catalogue (system.master-overview · View).
+ */
+export async function fullProjectsAccess(who: Who) {
+  if (who.role === 'System') return true
+  return (await masterLevel({ ...who, role: who.role })) === 'full'
+}
+
 export async function accessSummary(who: Who) {
-  const actions = Object.fromEntries(await Promise.all(INSTALL_ACTIONS.map(async (a) => [a, await installCan(who, a)] as const))) as Record<InstallAction, boolean>
-  return { full: await hasFullAccess(who.role), functionalRoles: await functionalRolesOf(who.employeeId), actions, scope: (await scopeOf(who)) ? 'Assigned' : 'All' }
+  const a = { userId: who.userId ?? '', role: who.role as Role, employeeId: who.employeeId }
+  const actions = Object.fromEntries(await Promise.all(INSTALL_ACTIONS.map(async (x) => [x, await flagged(a, INSTALL_KEY_FOR[x].key, INSTALL_KEY_FOR[x].action, await installCan(who, x), `accessSummary ${x}`)] as const))) as Record<InstallAction, boolean>
+  return { full: await fullProjectsAccess(who), functionalRoles: await functionalRolesOf(who.employeeId), actions, scope: (await scopeOf(who)) ? 'Assigned' : 'All' }
 }
 
 export function requireInstall(action: InstallAction) {
@@ -101,13 +112,13 @@ export async function coveredEmployees(employeeId?: string) {
 
 /** Record scope: null = all records; otherwise only records assigned to these employees (ids, or legacy name snapshots). */
 export async function scopeOf(who: Who): Promise<{ ids: string[]; names: string[] } | null> {
-  if (await hasFullAccess(who.role)) return null
+  if (await fullProjectsAccess(who)) return null
   if (!(await getProjectSettings()).scopeAssignedOnly) return null
   return coveredEmployees(who.employeeId)
 }
 export const scopeOfActor = () => {
   const a = currentActor()
-  return scopeOf({ role: a.role, employeeId: a.employeeId })
+  return scopeOf({ role: a.role, employeeId: a.employeeId, userId: a.userId })
 }
 
 type Assignable = { executiveId?: string; executive?: string; crmExecutiveId?: string; crmExecutive?: string }

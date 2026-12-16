@@ -16,7 +16,7 @@ export const myRouter = Router()
 const SELF_SITE_FIELDS = { _id: 0, siteId: 1, atmId: 1, projectId: 1, frId: 1, siteType: 1, machineType: 1, location: 1, address: 1, state: 1, district: 1, pin: 1, operational: 1, installation: 1, monthlyTxns: 1, 'engineer.name': 1, 'engineer.mobile': 1, 'manager.name': 1, 'manager.mobile': 1, 'manager.email': 1, 'steps.sdMapping.status': 1 } as const // SD step: franchise app Step 1 "SD Status"
 
 myRouter.use((req, _res, next) => {
-  if (req.auth!.role !== 'Franchisee') throw forbidden('Self-service endpoints are for franchise users', 'FRANCHISEE_ONLY')
+  if (!(req.auth!.ownFranchiseOnly ?? req.auth!.role === 'Franchisee')) throw forbidden('Self-service endpoints are for franchise users', 'FRANCHISEE_ONLY')
   next()
 })
 

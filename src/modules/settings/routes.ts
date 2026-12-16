@@ -1,9 +1,9 @@
 // /settings/company — read by any signed-in staff user (mounted behind blockFranchisee); replaced by Super Admin / Admin
 // only (the same guard as the security policy).
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { Router } from 'express'
 import { z } from 'zod'
 import { validate } from '../../lib/validate.js'
-import { requireSecurityAdmin } from '../../middleware/rbac.js'
 import { IFSC_RE, PAN_RE } from '../finance/shared.js'
 import { ACCOUNT_PURPOSES } from './model.js'
 import { getCompanySettings, updateCompanySettings, view } from './service.js'
@@ -57,6 +57,6 @@ export const settingsRouter = Router()
 settingsRouter.get('/company', async (_req, res) => {
   res.json(view(await getCompanySettings()))
 })
-settingsRouter.put('/company', requireSecurityAdmin, validate({ body: companyBody }), async (req, res) => {
+settingsRouter.put('/company', requireAccess('system.company-settings', 'Edit', limitedTo(['Super Admin', 'Admin'])), validate({ body: companyBody }), async (req, res) => {
   res.json(view(await updateCompanySettings(req.valid.body)))
 })

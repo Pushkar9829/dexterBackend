@@ -3,20 +3,21 @@
 // (add / edit / delete / bulk upload / send the Franchisee ATM Report e-mail) additionally requires the LOGIN role
 // Super Admin or Admin, whatever the matrix or a per-user override says. Franchise users are refused here
 // (blockFranchisee at the mount) and read their own ATMs through /my/dms (dmsSelfRouter).
+import { allowed, requireAccess } from '../access/enforce.js'
 import ExcelJS from 'exceljs'
-import { Router, type NextFunction, type Request, type Response } from 'express'
+import { Router, type Response } from 'express'
 import type { FilterQuery } from 'mongoose'
 import { z } from 'zod'
 import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
-import { badRequest, conflict, forbidden, notFound, unauthorized } from '../../lib/errors.js'
+import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { escapeRegex, paginationQuery } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { audit } from '../audit/service.js'
 import { Franchise } from '../franchises/model.js'
 import { EXPORT_CAP } from '../opsintel/mis.js'
-import { ADMINS, franchiseName, frScope, hist, isValidIsoDate, opsGuard, parseTable, resolveSite, tableUpload, type Col, type FieldDiff } from '../opsintel/shared.js'
+import { franchiseName, frScope, hist, isValidIsoDate, opsGuard, parseTable, resolveSite, tableUpload, type Col, type FieldDiff } from '../opsintel/shared.js'
 import { Site } from '../sites/model.js'
 import { EmailLog } from '../workflow/model.js'
 import { DMS_MONEY, DMS_SIGNED, DmsMail, DmsRow, type DmsMoneyKey, type DmsRowDoc } from './model.js'
@@ -27,13 +28,12 @@ export const dmsSelfRouter = Router()
 const HIDE = { _id: 0 } as const
 const VIEW = opsGuard('DMS', ['View'])
 const EXPORT = opsGuard('DMS', ['Export'])
-/** Writes: login role Super Admin / Admin only (client UAT 16.12.2026), regardless of the matrix. */
-function ADMIN_ONLY(req: Request, _res: Response, next: NextFunction) {
-  const a = req.auth
-  if (!a) throw unauthorized()
-  if (!ADMINS.includes(a.role)) throw forbidden('The DMS database is edited by Super Admin / Admin only. Other users can view it.', 'DMS_ADMIN_ONLY')
-  next()
-}
+/**
+ * Writes: Super Admin / Admin only by default (client UAT 16.12.2026), regardless of the Operations matrix.
+ * Phase 4: catalogue key ops.dms-admin (Create = add / template, Edit = edit / report mail, Delete, Import = upload).
+ */
+const DMS_DENY = { message: 'The DMS database is edited by Super Admin / Admin only. Other users can view it.', code: 'DMS_ADMIN_ONLY' }
+const ADMIN_ONLY = (action: 'Create' | 'Edit' | 'Delete' | 'Import') => requireAccess('ops.dms-admin', action, DMS_DENY)
 
 const isoDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected a date (YYYY-MM-DD)').refine(isValidIsoDate, 'Not a valid date')
 const zMonth = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Expected a month (YYYY-MM)')
@@ -83,7 +83,7 @@ const sumGroup = Object.fromEntries(DMS_MONEY.filter((k) => k !== 'cashBalancePa
 
 dmsRouter.get('/options', VIEW, async (req, res) => {
   const months = ((await DmsRow.distinct('reportMonth', { deleted: { $ne: true } })) as string[]).sort().reverse()
-  res.json({ columns: DMS_COLS, headers: DMS_HEADERS, months, canEdit: ADMINS.includes(req.auth!.role) })
+  res.json({ columns: DMS_COLS, headers: DMS_HEADERS, months, canEdit: await allowed(req.auth!, 'ops.dms-admin', 'Edit') })
 })
 
 dmsRouter.get('/', VIEW, validate({ query: listQuery }), async (req, res) => {
@@ -130,7 +130,7 @@ const SAMPLE = [
   { atmId: 'MPB01434', transDate: '2026-11-30', dispense: 928000, icd: 0, reconSwitch: 0, dispute: 0, refund: 0, indentIssuedDate: '2026-12-01', indentIssued: 1670000, indentWithdrawn: 1000000, cashBalance: 538000 },
   { atmId: 'MPB01434', transDate: '2026-12-10', dispense: 515500, icd: 0, reconSwitch: 0, dispute: -10500, refund: 0, indentIssuedDate: '2026-12-11', indentIssued: 580000, indentWithdrawn: 580000, cashBalance: 2212000 },
 ]
-dmsRouter.get('/template', ADMIN_ONLY, validate({ query: z.object({ format: z.enum(['csv', 'xlsx']).default('csv') }) }), async (req, res) => {
+dmsRouter.get('/template', ADMIN_ONLY('Import'), validate({ query: z.object({ format: z.enum(['csv', 'xlsx']).default('csv') }) }), async (req, res) => {
   if (req.valid.query.format === 'xlsx') return void (await sendXlsxNumbers(res, 'dms-upload-template', SAMPLE, ['DMS Database upload template']))
   sendDmsCsv(res, 'dms-upload-template', DMS_COLS, SAMPLE)
 })
@@ -188,7 +188,7 @@ dmsRouter.get('/mail', VIEW, validate({ query: z.object({ month: zMonth, atmId: 
 
 const sendBody = z.object({ month: zMonth, atmId: z.string().trim().max(40).toUpperCase().optional() }).strict()
 /** Send (or resend) the report of one ATM, or of every FFM ATM with DMS rows for the month. Admin / Super Admin only. */
-dmsRouter.post('/mail/send', ADMIN_ONLY, validate({ body: sendBody }), async (req, res) => {
+dmsRouter.post('/mail/send', ADMIN_ONLY('Edit'), validate({ body: sendBody }), async (req, res) => {
   const { month, atmId } = req.valid.body as z.infer<typeof sendBody>
   let atms: string[]
   if (atmId) {
@@ -215,7 +215,7 @@ dmsRouter.post('/mail/send', ADMIN_ONLY, validate({ body: sendBody }), async (re
 })
 
 // ── Bulk upload (preview → commit) ──────────────────────────────────────
-dmsRouter.post('/upload', ADMIN_ONLY, tableUpload.single('file'), validate({ query: z.object({ dryRun: z.enum(['true', 'false']).optional() }) }), async (req, res) => {
+dmsRouter.post('/upload', ADMIN_ONLY('Import'), tableUpload.single('file'), validate({ query: z.object({ dryRun: z.enum(['true', 'false']).optional() }) }), async (req, res) => {
   const f = req.file
   if (!f) throw badRequest('Attach the CSV / Excel file in the "file" field', undefined, 'FILE_REQUIRED')
   const raw = await parseTable(f.buffer, f.originalname)
@@ -279,7 +279,7 @@ const moneyShape = Object.fromEntries(DMS_MONEY.map((k) => [k, money(k)])) as Re
 const createBody = z
   .object({ atmId: z.string().trim().min(1).max(40), transDate: isoDay, indentIssuedDate: isoDay.or(z.literal('')).default(''), ...Object.fromEntries(DMS_MONEY.map((k) => [k, money(k).default(0)])) })
   .strict()
-dmsRouter.post('/', ADMIN_ONLY, validate({ body: createBody }), async (req, res) => {
+dmsRouter.post('/', ADMIN_ONLY('Create'), validate({ body: createBody }), async (req, res) => {
   const b = req.valid.body as { atmId: string; transDate: string } & Values
   const out = await withTransaction(async () => {
     const s = await resolveSite(b.atmId)
@@ -302,7 +302,7 @@ const patchBody = z
   .object({ indentIssuedDate: isoDay.or(z.literal('')).optional(), ...Object.fromEntries(DMS_MONEY.map((k) => [k, moneyShape[k].optional()])) })
   .strict()
   .refine((v) => Object.values(v).some((x) => x !== undefined), 'Nothing to update')
-dmsRouter.patch('/:id', ADMIN_ONLY, validate({ body: patchBody }), async (req, res) => {
+dmsRouter.patch('/:id', ADMIN_ONLY('Edit'), validate({ body: patchBody }), async (req, res) => {
   const body = req.valid.body as Partial<Values>
   const out = await withTransaction(async () => {
     const r = await DmsRow.findOne({ dmsId: String(req.params.id), deleted: { $ne: true } }, null, sess())
@@ -325,7 +325,7 @@ dmsRouter.patch('/:id', ADMIN_ONLY, validate({ body: patchBody }), async (req, r
   res.json(rest)
 })
 
-dmsRouter.delete('/:id', ADMIN_ONLY, validate({ body: z.object({ reason: z.string().trim().min(3, 'Give a reason (min 3 characters)').max(500) }) }), async (req, res) => {
+dmsRouter.delete('/:id', ADMIN_ONLY('Delete'), validate({ body: z.object({ reason: z.string().trim().min(3, 'Give a reason (min 3 characters)').max(500) }) }), async (req, res) => {
   const reason = req.valid.body.reason as string
   await withTransaction(async () => {
     const r = await DmsRow.findOne({ dmsId: String(req.params.id), deleted: { $ne: true } }, null, sess())

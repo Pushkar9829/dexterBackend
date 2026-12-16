@@ -1,15 +1,15 @@
 // /setup-config — Setup screens' stored configuration. Mounted behind blockFranchisee: every staff user may read;
-// changes are Super Admin / Admin only (requireSecurityAdmin, the same guard as PATCH /workflow/config). Every change
+// changes are Super Admin / Admin only (catalogue key system.setup-config · Edit, the same key as PATCH /workflow/config). Every change
 // is audited by the service. Defaults (the current app's sample values) are inserted on the first read.
 // Complaint Type Master → /setup-config/complaint-types (model + service in complaints/typeMaster.ts).
 // Address master → /courier/addresses and installation checklists → /installations/checklists (existing endpoints).
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { Router, type Response } from 'express'
 import type { FilterQuery, Model } from 'mongoose'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
-import { requireSecurityAdmin } from '../../middleware/rbac.js'
 import { sendCsv, type Col } from '../opsintel/shared.js'
 import { WF_MODULES } from '../workflow/model.js'
 import {
@@ -21,7 +21,7 @@ import { DEPARTMENTS, PRIORITIES } from '../complaints/model.js'
 import { ComplaintType, createComplaintType, defaultPriority, ENGINEER_TYPES, updateComplaintType } from '../complaints/typeMaster.js'
 
 export const setupConfigRouter = Router()
-const WRITE = requireSecurityAdmin
+const WRITE = requireAccess('system.setup-config', 'Edit', limitedTo(['Super Admin', 'Admin']))
 const HIDE = { _id: 0 } as const
 const p = (v: unknown) => String(v)
 

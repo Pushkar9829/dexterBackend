@@ -1,9 +1,10 @@
 import { Router } from 'express'
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
-import { requireRight, requireRole } from '../../middleware/rbac.js'
+import { requireRight } from '../../middleware/rbac.js'
 import { PARENT_KINDS } from '../franchises/model.js'
 import { EXIT_STATUSES, Exit, TRANSFER_SCOPES, TRANSFER_STAGES, TRANSFER_STATUSES, TRANSFER_TYPES, Transfer } from './model.js'
 import * as svc from './service.js'
@@ -52,7 +53,7 @@ transfersRouter.post(
 transfersRouter.post('/:transferId/noc', requireRight('Franchise', 'Edit'), validate({ body: z.object({ noc: z.string().trim().min(2).max(200) }) }), async (req, res) => {
   res.json(await svc.submitNoc(String(req.params.transferId), req.valid.body.noc))
 })
-transfersRouter.post('/:transferId/noc-override', requireRole('Super Admin'), validate({ body: requiredRemark }), async (req, res) => {
+transfersRouter.post('/:transferId/noc-override', requireAccess('franchise.transfer-final-approval', 'Control', limitedTo(['Super Admin'])), validate({ body: requiredRemark }), async (req, res) => {
   res.json(await svc.overrideNoc(String(req.params.transferId), req.valid.body.remark))
 })
 transfersRouter.post('/:transferId/accept', requireRight('Franchise', 'Edit'), validate({ body: remark }), async (req, res) => {
@@ -62,7 +63,7 @@ transfersRouter.post('/:transferId/verify', requireRight('Franchise', 'Approve')
   res.json(await svc.verifyTransfer(String(req.params.transferId), req.valid.body.remark))
 })
 /** Final transfer approval — Super Admin only (routeBlock /franchise/transfers/:id/approve). */
-transfersRouter.post('/:transferId/approve', requireRole('Super Admin'), validate({ body: requiredRemark }), async (req, res) => {
+transfersRouter.post('/:transferId/approve', requireAccess('franchise.transfer-final-approval', 'Approve', limitedTo(['Super Admin'])), validate({ body: requiredRemark }), async (req, res) => {
   res.json(await svc.approveTransfer(String(req.params.transferId), req.valid.body.remark))
 })
 transfersRouter.post('/:transferId/reject', requireRight('Franchise', 'Reject'), validate({ body: requiredRemark }), async (req, res) => {
@@ -98,7 +99,7 @@ exitsRouter.post(
 exitsRouter.patch('/:exitId/checklist', requireRight('Franchise', 'Edit'), validate({ body: z.object({ settlementCleared: z.boolean().optional(), documentsReturned: z.boolean().optional(), nocIssued: z.boolean().optional() }).strict() }), async (req, res) => {
   res.json(await svc.updateExitChecklist(String(req.params.exitId), req.valid.body))
 })
-exitsRouter.post('/:exitId/approve', requireRole('Super Admin'), validate({ body: requiredRemark }), async (req, res) => {
+exitsRouter.post('/:exitId/approve', requireAccess('franchise.transfer-final-approval', 'Approve', limitedTo(['Super Admin'])), validate({ body: requiredRemark }), async (req, res) => {
   res.json(await svc.approveExit(String(req.params.exitId), req.valid.body.remark))
 })
 exitsRouter.post('/:exitId/reject', requireRight('Franchise', 'Reject'), validate({ body: requiredRemark }), async (req, res) => {

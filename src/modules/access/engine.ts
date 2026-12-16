@@ -5,12 +5,12 @@
 //  - Ceiling (settings.ceiling, default on): on 'ops' and 'project' modules the login role's baseline action rights
 //    (catalogue key identity.baseline-actions) cap the result, like the legacy global action rights did.
 // See docs/access-control-design.md.
-import type { Action, Role } from '../../config/constants.js'
+import type { Action, MasterAccess, Role } from '../../config/constants.js'
 import { logger } from '../../lib/logger.js'
 import { OPS_TO_GLOBAL, type OpsAction } from '../rbac/defaults.js'
 import { BASELINE_KEY, CATALOG, INSTALL_RULES, MANAGE_PERMISSIONS, catalogModule, type AccessAction } from './catalog.js'
 import { deriveUserAccess, loadLegacyState, type DerivedUserAccess, type LegacyState } from './legacy.js'
-import { AccessGrant, AccessRole, AccessSettings, AccessShadowLog, AccessUser, type AccessRoleDoc, type EngineMode } from './model.js'
+import { AccessGrant, AccessRole, AccessSettings, AccessShadowLog, AccessUser, type AccessDataScope, type AccessRoleDoc, type EngineMode } from './model.js'
 
 export type Subject = { userId?: string; role: Role; employeeId?: string; superAdminConflict?: boolean }
 
@@ -112,6 +112,32 @@ export async function can(subj: Subject, key: string, action: AccessAction): Pro
   if (subj.role === 'Super Admin') return !(subj.superAdminConflict && key === MANAGE_PERMISSIONS.key)
   const st = await loadState()
   return decideWith(st, subj, await userAccessOf(subj), key, action)
+}
+
+/**
+ * Data scope in the new model: the login role's access_roles.dataScope (extra roles add rights, never widen the scope).
+ * The Super Admin is company-wide.
+ */
+export async function scopeOfRole(subj: Subject): Promise<AccessDataScope> {
+  if (subj.role === 'Super Admin') return 'Company'
+  const st = await loadState()
+  return (st.roles.get(subj.role)?.dataScope as AccessDataScope | undefined) ?? 'Company'
+}
+
+/** Master Data level in the new model, from the Master Data keys the user holds (highest first). */
+export const MASTER_LEVEL_KEYS: [string, Exclude<MasterAccess, 'none'>][] = [
+  ['system.master-overview', 'full'], ['system.master-project', 'project'], ['system.master-accounts', 'finance'], ['system.master-legal', 'legal'],
+]
+export async function masterLevelOf(subj: Subject): Promise<MasterAccess> {
+  if (subj.role === 'Super Admin') return 'full'
+  for (const [k, lvl] of MASTER_LEVEL_KEYS) if (await can(subj, k, 'View')) return lvl
+  return 'none'
+}
+
+/** Assigned-only complaint worker (engineer queue): holds the assigned-complaints key but not Complaints · View. */
+export async function assignedComplaintsOnly(subj: Subject): Promise<boolean> {
+  if (subj.role === 'Super Admin') return false
+  return (await can(subj, 'ops.complaints-assigned', 'View')) && !(await can(subj, 'ops.complaints', 'View'))
 }
 
 /** Every catalogue key with the actions the user may perform, the roles that apply and the v2 pages they would see. */

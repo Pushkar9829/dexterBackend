@@ -1,7 +1,7 @@
 import type { Role } from '../../config/constants.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
-import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { DAY } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
 import { Employee, type EmployeeDoc } from '../employees/model.js'
@@ -1031,10 +1031,7 @@ export async function replaceExecutive(fromId: string, toRef: string, reason: st
   })
 }
 
-/** Role helpers used by the routes. */
-export function crmGuard(role: Role) {
-  if (!CRM_ROLES.includes(role)) throw forbidden('Only CRM / Project Executive or Admin can do this.', 'ROLE_REQUIRED', { roles: CRM_ROLES })
-}
+/** CRM desk role list: the legacy rule of catalogue key projects.crm-desk (routes use requireAccess). */
 
 /**
  * Migration (idempotent): older projects / installations carry only executive NAMES. Link each name to the active

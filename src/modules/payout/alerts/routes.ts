@@ -1,4 +1,5 @@
 import { Router, type NextFunction, type Request, type Response } from 'express'
+import { moduleRight } from '../../access/enforce.js'
 import { z } from 'zod'
 import { sess, withTransaction } from '../../../db/transaction.js'
 import { currentActor } from '../../../lib/context.js'
@@ -6,7 +7,6 @@ import { conflict, forbidden, unauthorized } from '../../../lib/errors.js'
 import { validate } from '../../../lib/validate.js'
 import { requireRight } from '../../../middleware/rbac.js'
 import { audit } from '../../audit/service.js'
-import { canIn } from '../../rbac/service.js'
 import { ALERT_REVIEW_STATUSES, PayoutAlertReview } from './model.js'
 
 /**
@@ -20,7 +20,7 @@ const HIDE = { _id: 0 } as const
 async function canReview(req: Request, _res: Response, next: NextFunction) {
   const role = req.auth?.role
   if (!role) throw unauthorized()
-  if (!(await canIn('Finance', 'Approve', role)) && !(await canIn('Finance', 'Edit', role))) throw forbidden(`Your role (${role}) cannot review payout alerts (needs Finance Approve or Edit).`, 'FORBIDDEN', { module: 'Finance', action: 'Approve|Edit' })
+  if (!(await moduleRight(req.auth!, 'Finance', 'Approve')) && !(await moduleRight(req.auth!, 'Finance', 'Edit'))) throw forbidden(`Your role (${role}) cannot review payout alerts (needs Finance Approve or Edit).`, 'FORBIDDEN', { module: 'Finance', action: 'Approve|Edit' })
   next()
 }
 

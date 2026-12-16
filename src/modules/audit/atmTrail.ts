@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { Router } from 'express'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
@@ -27,7 +28,7 @@ export function deviceOf(ua?: string) {
   return { os, browser, device }
 }
 
-atmTrailRouter.get('/', validate({ query: listQuery }), async (req, res) => {
+atmTrailRouter.get('/', requireAccess('projects.atm-audit-trail', 'View', limitedTo(['Super Admin', 'Admin'])), validate({ query: listQuery }), async (req, res) => {
   const q = req.valid.query as z.infer<typeof listQuery>
   const rx = q.q ? new RegExp(escapeRegex(q.q.trim()), 'i') : null
   const frMatch = rx ? await Franchise.distinct('frId', { name: rx }) : []
@@ -49,7 +50,7 @@ atmTrailRouter.get('/', validate({ query: listQuery }), async (req, res) => {
   })
 })
 
-atmTrailRouter.get('/:siteId', async (req, res) => {
+atmTrailRouter.get('/:siteId', requireAccess('projects.atm-audit-trail', 'View', limitedTo(['Super Admin', 'Admin'])), async (req, res) => {
   const siteId = String(req.params.siteId)
   const site = await Site.findOne({ siteId }, { siteId: 1, atmId: 1, frId: 1, location: 1, city: 1, state: 1, operational: 1, createdAt: 1 }).lean()
   if (!site) throw notFound('Site')

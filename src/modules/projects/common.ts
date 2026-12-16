@@ -1,4 +1,5 @@
 // Shared helpers for the Business modules (legal, projects, onboarding, hrms, tasks, broadcast, mail, reports, privacy).
+import { moduleRight } from '../access/enforce.js'
 import type { NextFunction, Request, Response } from 'express'
 import mongoose from 'mongoose'
 import type { Action, AppModule } from '../../config/constants.js'
@@ -8,7 +9,6 @@ import { afterCommit, sess } from '../../db/transaction.js'
 import { badRequest, forbidden, unauthorized } from '../../lib/errors.js'
 import { logger } from '../../lib/logger.js'
 import { pushProvider } from '../../providers/push.js'
-import { canIn } from '../rbac/service.js'
 import { Site, type SiteDoc } from '../sites/model.js'
 import { Notification } from '../workflow/model.js'
 
@@ -38,7 +38,7 @@ export function requireAnyRight(...pairs: [AppModule, Action][]) {
   return async (req: Request, _res: Response, next: NextFunction) => {
     const a = req.auth
     if (!a) throw unauthorized()
-    for (const [m, act] of pairs) if (await canIn(m, act, a.role)) return next()
+    for (const [m, act] of pairs) if (await moduleRight(a, m, act)) return next()
     throw forbidden(`Your role (${a.role}) cannot perform this action.`, 'FORBIDDEN', { anyOf: pairs })
   }
 }
@@ -46,7 +46,7 @@ export function requireAnyRight(...pairs: [AppModule, Action][]) {
 /** Self-service guard: Franchisee users only (results must be filtered to their own franchise). */
 export function franchiseeOnly(req: Request, _res: Response, next: NextFunction) {
   if (!req.auth) throw unauthorized()
-  if (req.auth.role !== 'Franchisee' || !req.auth.franchiseId) throw forbidden('Self-service endpoints are for franchise users', 'FRANCHISEE_ONLY')
+  if (!(req.auth.ownFranchiseOnly ?? req.auth.role === 'Franchisee') || !req.auth.franchiseId) throw forbidden('Self-service endpoints are for franchise users', 'FRANCHISEE_ONLY')
   next()
 }
 

@@ -19,6 +19,7 @@
 //  - Desk public reply / status change → the requester (not for internal notes, not when the requester did it).
 //  - Requester reply / close / reopen → the assignee, or every desk user when unassigned.
 //  - Assignment → the new assignee.
+import { allowed } from '../access/enforce.js'
 import type { AuthInfo } from '../../middleware/auth.js'
 import { nextSeq } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
@@ -44,8 +45,12 @@ import {
   type TicketStatus,
 } from './model.js'
 
-export type Me = Pick<AuthInfo, 'userId' | 'name' | 'role' | 'email' | 'employeeId' | 'franchiseId'>
-export const isDesk = (me: Pick<Me, 'role'>) => SUPPORT_ROLES.includes(me.role)
+export type Me = Pick<AuthInfo, 'userId' | 'name' | 'role' | 'email' | 'employeeId' | 'franchiseId'> & {
+  /** Support desk (catalogue key comm.support-desk · View, decided per request by the routes through the access flag). */
+  desk?: boolean
+}
+/** Desk = comm.support-desk · View (routes set `desk`); without it the legacy role list applies. */
+export const isDesk = (me: Pick<Me, 'role' | 'desk'>) => me.desk ?? SUPPORT_ROLES.includes(me.role)
 const DAY = 24 * 3600_000
 const MODULE = 'Support'
 
@@ -154,7 +159,10 @@ export async function exportRows(q: ListQuery, me: Me) {
 
 /** Active desk users (assignee picker, new-ticket notifications). */
 export async function deskUsers() {
-  const users = await User.find({ role: { $in: SUPPORT_ROLES }, status: 'Active' }, { userId: 1, name: 1, email: 1, role: 1, employeeId: 1, _id: 0 }, sess()).sort({ name: 1 }).lean()
+  // phase 4: a desk user = may be the assignee (comm.support-desk · Edit; legacy: Super Admin / Admin / Sub-Admin)
+  const all = await User.find({ role: { $ne: 'Franchisee' }, status: 'Active' }, { userId: 1, name: 1, email: 1, role: 1, employeeId: 1, _id: 0 }, sess()).sort({ name: 1 }).lean()
+  const users = []
+  for (const u of all) if (await allowed(u, 'comm.support-desk', 'Edit')) users.push(u)
   return users.map((u) => ({ userId: u.userId, name: u.name, email: u.email, role: u.role, employeeId: u.employeeId }))
 }
 
@@ -327,7 +335,7 @@ export async function assignTicket(ticketNo: string, input: { userId: string | n
     let to: SupportTicketDoc['assignedTo'] = null
     if (input.userId) {
       const u = await User.findOne({ userId: input.userId }, null, sess()).lean()
-      if (!u || u.status !== 'Active' || !SUPPORT_ROLES.includes(u.role)) throw badRequest('Tickets can be assigned to an active Super Admin, Admin or Sub-Admin user', { userId: input.userId }, 'ASSIGNEE_NOT_DESK')
+      if (!u || u.status !== 'Active' || !(await allowed(u, 'comm.support-desk', 'Edit'))) throw badRequest('Tickets can be assigned to an active Super Admin, Admin or Sub-Admin user', { userId: input.userId }, 'ASSIGNEE_NOT_DESK')
       to = { userId: u.userId, name: u.name, role: u.role, email: u.email, employeeId: u.employeeId }
     }
     if ((t.assignedTo?.userId ?? null) === (to?.userId ?? null)) throw badRequest(to ? `The ticket is already assigned to ${to.name}` : 'The ticket is not assigned', undefined, 'ASSIGNEE_UNCHANGED')

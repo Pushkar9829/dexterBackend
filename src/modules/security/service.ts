@@ -1,4 +1,3 @@
-import { SECURITY_ADMIN_ROLES } from '../../config/constants.js'
 import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
@@ -154,5 +153,4 @@ export async function updateAlert(alertId: string, status: 'Acknowledged' | 'Res
   })
 }
 
-export const isSecurityAdmin = (role: string) => (SECURITY_ADMIN_ROLES as string[]).includes(role)
 export { securityEvent }

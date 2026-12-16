@@ -122,9 +122,10 @@ export async function checkSiteFor(kind: CashKind, ref: string, label: string = 
 /** A Franchisee may only act on its own franchise's sites/records. */
 export function assertOwnFranchise(req: Request, frId: string) {
   const a = req.auth!
-  if (a.role === 'Franchisee' && a.franchiseId !== frId) throw forbidden('This site / record belongs to another franchise.', 'NOT_OWN_FRANCHISE')
+  if ((a.ownFranchiseOnly ?? a.role === 'Franchisee') && a.franchiseId !== frId) throw forbidden('This site / record belongs to another franchise.', 'NOT_OWN_FRANCHISE')
 }
-export const isFranchisee = (req: Request) => req.auth?.role === 'Franchisee'
+/** Own-franchise data scope (phase 4: set per request by authenticate through the access flag; legacy = role Franchisee). */
+export const isFranchisee = (req: Request) => !!(req.auth?.ownFranchiseOnly ?? req.auth?.role === 'Franchisee')
 /** Query filter for a franchise user's own records (staff: no filter). */
 export const ownFilter = (req: Request): Record<string, unknown> => (isFranchisee(req) ? { frId: req.auth!.franchiseId ?? '__none__' } : {})
 
@@ -132,12 +133,12 @@ export const ownFilter = (req: Request): Record<string, unknown> => (isFranchise
 export type DocRef = { fileId: string; name: string; size: number; at: Date; by: string; byName: string }
 export const DocSchemaDef = { fileId: String, name: String, size: Number, at: Date, by: String, byName: String }
 /** Validate uploaded file ids (files module) and turn them into document refs. Franchise users only attach their own files. */
-export async function docRefs(fileIds: string[], actor: Pick<Actor, 'userId' | 'name' | 'role' | 'franchiseId'>, entity?: string): Promise<DocRef[]> {
+export async function docRefs(fileIds: string[], actor: Pick<Actor, 'userId' | 'name' | 'role' | 'franchiseId' | 'ownFranchiseOnly'>, entity?: string): Promise<DocRef[]> {
   const out: DocRef[] = []
   for (const fileId of [...new Set(fileIds)]) {
     const f = await StoredFile.findOne({ fileId }, null, sess()).lean()
     if (!f) throw badRequest(`File ${fileId} not found — upload it first (POST /files)`, undefined, 'FILE_NOT_FOUND')
-    if (actor.role === 'Franchisee' && f.uploadedBy !== actor.userId && f.frId !== actor.franchiseId) throw forbidden(`File ${fileId} is not yours`, 'FILE_NOT_OWN')
+    if ((actor.ownFranchiseOnly ?? actor.role === 'Franchisee') && f.uploadedBy !== actor.userId && f.frId !== actor.franchiseId) throw forbidden(`File ${fileId} is not yours`, 'FILE_NOT_OWN')
     out.push({ fileId, name: f.originalName, size: f.size, at: new Date(), by: actor.userId, byName: actor.name })
   }
   if (entity) await bindFiles(out.map((d) => d.fileId), entity)

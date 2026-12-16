@@ -3,6 +3,7 @@
 // manual escalation. Escalation reuses the complaint's own escalationLevel / escalations / history; the rest lives in
 // one small document per complaint (complaint_record_state). Staff only: Complaints View to read, Complaints Edit to
 // change (franchise users are refused; an Engineer only reaches complaints assigned to them). Every change is audited.
+import { assignedComplaintsOnly } from '../access/enforce.js'
 import { Router, type Request } from 'express'
 import mongoose, { Schema } from 'mongoose'
 import { z } from 'zod'
@@ -76,7 +77,7 @@ const HIDE = { _id: 0 } as const
 async function complaintFor(req: Request) {
   if (isFranchisee(req)) throw forbidden('Franchise users cannot use the complaint record tools.', 'FRANCHISEE_SELF_SERVICE_ONLY')
   const c = await Complaint.findOne({ complaintId: String(req.params.id) }, null, sess())
-  if (!c || (req.auth!.role === 'Engineer' && c.owner !== req.auth!.employeeId)) throw notFound('Complaint')
+  if (!c || ((await assignedComplaintsOnly(req.auth)) && c.owner !== req.auth!.employeeId)) throw notFound('Complaint')
   return c
 }
 async function stateOf(complaintId: string) {

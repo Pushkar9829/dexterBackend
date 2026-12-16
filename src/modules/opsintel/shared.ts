@@ -34,11 +34,11 @@ const MATRIX = defaultOpsMatrix()
  * Role resolution (opsperm/service opsRolesOf): an explicit per-employee mapping wins; without one the documented
  * RBAC_TO_OPS default applies (intended default, editable per employee in Operations › Permissions).
  */
-export function opsGuard(module: OpsModule, actions: OpsAction[]) {
+export function opsGuard(module: OpsModule, actions: OpsAction[], key?: string) {
   return async (req: Request, _res: Response, next: NextFunction) => {
     const a = req.auth
     if (!a) throw unauthorized()
-    for (const act of actions.length ? actions : (['Control'] as OpsAction[])) if (await opsDecision(a, module, act)) return next()
+    for (const act of actions.length ? actions : (['Control'] as OpsAction[])) if (await opsDecision(a, module, act, key)) return next()
     throw forbidden(`Your role (${a.role}) cannot ${(actions.length ? actions : ['Control']).join(' / ').toLowerCase()} in ${module}.`, 'OPS_FORBIDDEN', { module, actions })
   }
 }
@@ -48,7 +48,8 @@ export function opsAllowed(role: Role, module: OpsModule, actions: OpsAction[]) 
   const granted = ops ? MATRIX[module][ops] : []
   return granted.includes('Control') || actions.some((x) => granted.includes(x))
 }
-export const isFranchisee = (req: Request) => req.auth?.role === 'Franchisee'
+/** Own-franchise data scope (phase 4: set per request by authenticate through the access flag; legacy = role Franchisee). */
+export const isFranchisee = (req: Request) => !!(req.auth?.ownFranchiseOnly ?? req.auth?.role === 'Franchisee')
 export const ADMINS: Role[] = ['Super Admin', 'Admin']
 
 /** Data scope for queries: Franchisee users only see their own franchise. */

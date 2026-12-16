@@ -1,15 +1,15 @@
 import { Router } from 'express'
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
-import { requireSecurityAdmin } from '../../middleware/rbac.js'
 import { AuditLog } from './model.js'
 import { atmTrailRouter } from './atmTrail.js'
 
 /** Audit log viewer — Super Admin / Admin only. Read-only (the collection is append-only). */
 export const auditRouter = Router()
-auditRouter.use(requireSecurityAdmin)
+// phase 4: audit log = identity.audit; the ATM trail has its own key (projects.atm-audit-trail, in atmTrail.ts)
 
 const query = paginationQuery.extend({
   category: z.enum(['data', 'security', 'request', 'workflow']).optional(),
@@ -21,7 +21,7 @@ const query = paginationQuery.extend({
   to: z.coerce.date().optional(),
 })
 
-auditRouter.get('/', validate({ query }), async (req, res) => {
+auditRouter.get('/', requireAccess('identity.audit', 'View', limitedTo(['Super Admin', 'Admin'])), validate({ query }), async (req, res) => {
   const q = req.valid.query
   const filter: Record<string, unknown> = {
     ...pickFilters(q, ['category', 'entity', 'ref', 'outcome']),
@@ -35,7 +35,7 @@ auditRouter.get('/', validate({ query }), async (req, res) => {
 /** ATM audit trail (registered before /:id). */
 auditRouter.use('/atm-trail', atmTrailRouter)
 
-auditRouter.get('/:id', async (req, res) => {
+auditRouter.get('/:id', requireAccess('identity.audit', 'View', limitedTo(['Super Admin', 'Admin'])), async (req, res) => {
   const id = String(req.params.id)
   if (!/^[a-f0-9]{24}$/i.test(id)) throw notFound('Audit entry')
   const doc = await AuditLog.findById(id).lean()

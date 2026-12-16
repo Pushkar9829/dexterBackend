@@ -165,7 +165,7 @@ reportsRouter.get('/:id', requireRight('Reports', 'View'), validate({ query: run
 export const dashboardRouter = Router()
 dashboardRouter.get('/summary', async (req, res) => {
   const a = req.auth!
-  res.json(a.role === 'Franchisee' ? { role: a.role, ...(await franchiseeSummary(a.franchiseId ?? '__none__', a.userId)) } : { role: a.role, ...(await staffSummary()) })
+  res.json((a.ownFranchiseOnly ?? a.role === 'Franchisee') ? { role: a.role, ...(await franchiseeSummary(a.franchiseId ?? '__none__', a.userId)) } : { role: a.role, ...(await staffSummary()) })
 })
 dashboardRouter.get('/notices', validate({ query: z.object({ unread: z.enum(['true', 'false']).optional(), limit: z.coerce.number().int().min(1).max(200).default(50) }) }), async (req, res) => {
   res.json(await noticesFor(req.auth!.userId, { unread: req.valid.query.unread === 'true', limit: req.valid.query.limit }))

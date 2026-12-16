@@ -11,6 +11,7 @@
 // Rights: module rights 'Finance' (requireRight) — View / Create / Edit; approve and reject need Finance 'Approve'
 // (Finance Team has no global Reject right). Maker-checker: the creator / submitter / corrector cannot approve or
 // reject. Every status change is one transaction with audit + a workflow event (FIN_SUBMIT / FIN_APPROVE / FIN_REJECT).
+import { moduleRight } from '../access/enforce.js'
 import { Router, type Request, type Response, type NextFunction } from 'express'
 import mongoose, { Schema, type Model } from 'mongoose'
 import { z, type ZodObject, type ZodRawShape } from 'zod'
@@ -22,7 +23,6 @@ import { paginate, paginationQuery, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { audit } from '../audit/service.js'
-import { canIn } from '../rbac/service.js'
 import { emitWorkflow } from '../workflow/service.js'
 import { requireSiteRef, trail, type SiteLite, type Trail } from '../payout/common.js'
 import { assertStageRole } from './approvalChain.js'
@@ -156,7 +156,7 @@ export const financeModel = <D>(key: string) => modelFor(key) as Model<FinRecord
 /** Approve or Reject right in module Finance (checker decisions). */
 const canDecide = async (req: Request, _res: Response, next: NextFunction) => {
   if (!req.auth) throw unauthorized()
-  if (!(await canIn('Finance', 'Approve', req.auth.role)) && !(await canIn('Finance', 'Reject', req.auth.role))) throw forbidden(`Your role (${req.auth.role}) cannot approve or reject in Finance.`, 'FORBIDDEN', { module: 'Finance', action: 'Approve' })
+  if (!(await moduleRight(req.auth, 'Finance', 'Approve')) && !(await moduleRight(req.auth, 'Finance', 'Reject'))) throw forbidden(`Your role (${req.auth.role}) cannot approve or reject in Finance.`, 'FORBIDDEN', { module: 'Finance', action: 'Approve' })
   next()
 }
 const canApproveFin = requireRight('Finance', 'Approve')
@@ -491,7 +491,7 @@ export function financeModule<S extends ZodRawShape>(def: FinModuleDef<S>) {
   })
   r.post('/', requireRight('Finance', 'Create'), validate({ body: createBody }), async (req, res) => {
     // overriding a calculated value is an edit of server figures: Finance Edit right as well
-    if (req.valid.body.overrides && Object.keys(req.valid.body.overrides).length && !(await canIn('Finance', 'Edit', req.auth!.role)))
+    if (req.valid.body.overrides && Object.keys(req.valid.body.overrides).length && !(await moduleRight(req.auth!, 'Finance', 'Edit')))
       throw forbidden(`Your role (${req.auth!.role}) cannot override calculated values.`, 'FORBIDDEN', { module: 'Finance', action: 'Edit' })
     res.status(201).json(view(await create(req.valid.body)))
   })

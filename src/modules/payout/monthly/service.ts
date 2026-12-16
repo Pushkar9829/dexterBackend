@@ -1,6 +1,7 @@
 // Monthly payout (§9): batch per month; inputs from file upload, manual entry or auto-reconciliation (txnForMonth);
 // per-site calculation in paise; reconciliation across sources; maker-checker approval (locks the batch); controlled
 // post-approval adjustments; release through the bank-payout provider; bank status callback → paid; history.
+import { allowed } from '../../access/enforce.js'
 import { createHash } from 'node:crypto'
 import { nextId } from '../../../db/counter.js'
 import { sess, withTransaction } from '../../../db/transaction.js'
@@ -600,7 +601,7 @@ export async function decideAdjustment(batchId: string, lineId: string, adjId: s
     if (decision === 'Rejected' && !remark?.trim()) throw badRequest('A rejection remark is required', undefined, 'REASON_REQUIRED')
     if (decision === 'Approved') {
       assertAdjustable(l)
-      if (Math.abs(adj.delta) > env.PAYOUT_ADJ_ADMIN_THRESHOLD_PAISE && !['Super Admin', 'Admin'].includes(a.role)) throw forbidden(`Adjustments above ${env.PAYOUT_ADJ_ADMIN_THRESHOLD_PAISE} paise need a Super Admin / Admin approver`, 'ADMIN_APPROVAL_REQUIRED', { thresholdPaise: env.PAYOUT_ADJ_ADMIN_THRESHOLD_PAISE })
+      if (Math.abs(adj.delta) > env.PAYOUT_ADJ_ADMIN_THRESHOLD_PAISE && !(await allowed(a, 'finance.payout-large-adjustment', 'Approve'))) throw forbidden(`Adjustments above ${env.PAYOUT_ADJ_ADMIN_THRESHOLD_PAISE} paise need a Super Admin / Admin approver`, 'ADMIN_APPROVAL_REQUIRED', { thresholdPaise: env.PAYOUT_ADJ_ADMIN_THRESHOLD_PAISE })
       // the request is valid only against the line as it was when requested
       if (effNet(l) !== adj.before) throw conflict('The line changed since this adjustment was requested — reject it and request a new one', 'STALE_ADJUSTMENT')
       if (adj.after < 0) throw badRequest('An adjustment cannot make the net payout negative', undefined, 'NEGATIVE_NET')

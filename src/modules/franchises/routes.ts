@@ -11,7 +11,7 @@ import { User } from '../users/model.js'
 import { ENTITY_TYPES, Franchise, KYC_STATUSES, NETWORK_STATUSES, PARENT_KINDS, TIERS } from './model.js'
 import * as svc from './service.js'
 import { dossierBody } from './dossier.js'
-import { addDocument, documentBody, listDocuments, profileFields, viewFranchise } from './profile.js'
+import { addDocument, documentBody, listDocuments, profileFields, seesFullAccount, viewFranchise } from './profile.js'
 import { franchiseRequestsRouter, listForFranchiseHandler, raiseBody, raiseHandler } from './requests.js'
 
 export const franchisesRouter = Router()
@@ -109,7 +109,7 @@ franchisesRouter.get('/:frId', requireRight('Franchise', 'View'), async (req, re
   if (!f) throw notFound('Franchise')
   const creator = f.createdBy ? await User.findOne({ userId: f.createdBy }, { name: 1 }).lean<{ name?: string }>() : null
   // createdBy holds the user id; the record shows the person's name
-  res.json({ ...viewFranchise(f, req.auth!.role), createdByName: creator?.name, appGst: (await gstOfFranchises([f.frId])).get(f.frId) })
+  res.json({ ...viewFranchise(f, await seesFullAccount(req.auth)), createdByName: creator?.name, appGst: (await gstOfFranchises([f.frId])).get(f.frId) })
 })
 // 09.12: full read-only report of the franchise — every site / ATM with each step up to handover + merged status history
 franchisesRouter.get('/:frId/report', requireRight('Franchise', 'View'), async (req, res) => {
@@ -128,7 +128,7 @@ franchisesRouter.post('/', requireRight('Franchise', 'Create'), validate({ body:
   res.status(201).json(await svc.createFranchise(req.valid.body))
 })
 franchisesRouter.patch('/:frId', requireRight('Franchise', 'Edit'), validate({ body: updateBody }), async (req, res) => {
-  res.json(viewFranchise(await svc.updateFranchise(String(req.params.frId), req.valid.body), req.auth!.role))
+  res.json(viewFranchise(await svc.updateFranchise(String(req.params.frId), req.valid.body), await seesFullAccount(req.auth)))
 })
 franchisesRouter.post('/:frId/status', requireRight('Franchise', 'Approve'), validate({ body: z.object({ status: z.enum(NETWORK_STATUSES), reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(await svc.changeStatus(String(req.params.frId), req.valid.body.status, req.valid.body.reason))

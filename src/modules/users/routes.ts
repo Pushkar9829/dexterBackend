@@ -1,10 +1,11 @@
 import { Router } from 'express'
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { z } from 'zod'
 import { ROLES } from '../../config/constants.js'
 import { notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
-import { requireRight, requireSecurityAdmin } from '../../middleware/rbac.js'
+import { requireRight } from '../../middleware/rbac.js'
 import { MFA_METHODS, USER_STATUSES, User, publicUser } from './model.js'
 import * as svc from './service.js'
 
@@ -39,22 +40,25 @@ usersRouter.patch('/:userId', requireRight('Users', 'Edit'), validate({ body: up
   res.json(await svc.updateUser(String(req.params.userId), req.valid.body))
 })
 const reason = validate({ body: z.object({ reason: z.string().max(300).optional() }) })
-usersRouter.post('/:userId/disable', requireSecurityAdmin, reason, async (req, res) => {
+// phase 4: account security through identity.user-security (Control = disable / enable / block / unblock, Edit = MFA / password reset)
+const ACCOUNT_CONTROL = requireAccess('identity.user-security', 'Control', limitedTo(['Super Admin', 'Admin']))
+const CREDENTIAL_RESET = requireAccess('identity.user-security', 'Edit', limitedTo(['Super Admin', 'Admin']))
+usersRouter.post('/:userId/disable', ACCOUNT_CONTROL, reason, async (req, res) => {
   res.json(await svc.setUserStatus(String(req.params.userId), 'Disabled', req.valid.body.reason))
 })
-usersRouter.post('/:userId/enable', requireSecurityAdmin, reason, async (req, res) => {
+usersRouter.post('/:userId/enable', ACCOUNT_CONTROL, reason, async (req, res) => {
   res.json(await svc.setUserStatus(String(req.params.userId), 'Active', req.valid.body.reason))
 })
 const mandatoryReason = validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) })
-usersRouter.post('/:userId/block', requireSecurityAdmin, mandatoryReason, async (req, res) => {
+usersRouter.post('/:userId/block', ACCOUNT_CONTROL, mandatoryReason, async (req, res) => {
   res.json(await svc.blockUser(String(req.params.userId), req.valid.body.reason))
 })
-usersRouter.post('/:userId/unblock', requireSecurityAdmin, mandatoryReason, async (req, res) => {
+usersRouter.post('/:userId/unblock', ACCOUNT_CONTROL, mandatoryReason, async (req, res) => {
   res.json(await svc.unblockUser(String(req.params.userId), req.valid.body.reason))
 })
-usersRouter.post('/:userId/mfa/reset', requireSecurityAdmin, validate({ body: z.object({ reason: z.string().trim().min(3).max(300), mfaMethod: z.enum(MFA_METHODS).optional() }) }), async (req, res) => {
+usersRouter.post('/:userId/mfa/reset', CREDENTIAL_RESET, validate({ body: z.object({ reason: z.string().trim().min(3).max(300), mfaMethod: z.enum(MFA_METHODS).optional() }) }), async (req, res) => {
   res.json(await svc.resetMfa(String(req.params.userId), req.valid.body))
 })
-usersRouter.post('/:userId/reset-password', requireSecurityAdmin, async (req, res) => {
+usersRouter.post('/:userId/reset-password', CREDENTIAL_RESET, async (req, res) => {
   res.json(await svc.adminResetPassword(String(req.params.userId)))
 })

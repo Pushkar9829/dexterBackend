@@ -1,10 +1,10 @@
 import { Router, type Request } from 'express'
+import { moduleRight } from '../access/enforce.js'
 import { z } from 'zod'
 import { badRequest, forbidden, notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate, zIstDateTime } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
-import { canIn } from '../rbac/service.js'
 import { sendCsv } from '../projects/common.js'
 import { APPROVAL_STAGES, ATTENDANCE_STATUSES, CLAIM_STATUSES, EXPENSE_SEGMENTS, EXPENSE_SOURCES, HrmsAttendance, HrmsExpenseClaim, PAYMENT_MODES } from './model.js'
 import * as heads from './heads.js'
@@ -22,7 +22,7 @@ async function attFilter(req: Request) {
   const filter: Record<string, unknown> = { ...pickFilters(q, ['date', 'department', 'status', 'employeeId']), ...textFilter(q.q, ['empName', 'employeeId', 'department']) }
   if (q.from || q.to) filter.date = { ...(q.from ? { $gte: q.from } : {}), ...(q.to ? { $lte: q.to } : {}) }
   // roles without HRMS Edit see their own attendance only
-  if (q.mine === 'true' || !(await canIn('HRMS', 'Edit', req.auth!.role))) filter.employeeId = req.auth!.employeeId ?? '__none__'
+  if (q.mine === 'true' || !(await moduleRight(req.auth!, 'HRMS', 'Edit'))) filter.employeeId = req.auth!.employeeId ?? '__none__'
   return filter
 }
 hrmsRouter.get('/attendance', requireRight('HRMS', 'View'), validate({ query: attQ }), async (req, res) => {
@@ -54,7 +54,7 @@ async function claimFilter(req: Request) {
   const q = req.valid.query
   const filter: Record<string, unknown> = { ...pickFilters(q, ['status', 'stage', 'segment', 'source', 'month']), ...textFilter(q.q, ['claimNo', 'empName', 'empCode', 'department', 'refId']) }
   // approvers see every claim; everyone else only their own
-  if (q.mine === 'true' || !(await canIn('HRMS', 'Approve', req.auth!.role))) filter.claimantUserId = req.auth!.userId
+  if (q.mine === 'true' || !(await moduleRight(req.auth!, 'HRMS', 'Approve'))) filter.claimantUserId = req.auth!.userId
   return filter
 }
 hrmsRouter.get('/expenses', requireRight('HRMS', 'View'), validate({ query: claimQ }), async (req, res) => {
@@ -73,7 +73,7 @@ hrmsRouter.get('/expenses/export.csv', requireRight('HRMS', 'Export'), validate(
   sendCsv(res, 'expense-claims', ['Claim No', 'Employee', 'Code', 'Department', 'Type', 'Source', 'Ref', 'Items', 'Amount (INR)', 'Stage', 'Status', 'Submitted', 'Decided by'], rows.map((c) => [c.claimNo, c.empName, c.empCode, c.department, c.segment, c.source, c.refId, c.items.length, (c.amountPaise / 100).toFixed(2), c.stage, c.status, c.submittedAt, c.decidedBy]))
 })
 hrmsRouter.get('/expenses/:claimNo', requireRight('HRMS', 'View'), async (req, res) => {
-  const c = await HrmsExpenseClaim.findOne({ claimNo: p(req.params.claimNo), ...(await canIn('HRMS', 'Approve', req.auth!.role) ? {} : { claimantUserId: req.auth!.userId }) }).lean()
+  const c = await HrmsExpenseClaim.findOne({ claimNo: p(req.params.claimNo), ...(await moduleRight(req.auth!, 'HRMS', 'Approve') ? {} : { claimantUserId: req.auth!.userId }) }).lean()
   if (!c) throw notFound('Expense claim')
   res.json(c)
 })
@@ -114,7 +114,7 @@ const reqQ = paginationQuery.extend({ status: z.enum(leave.REQUEST_STATUSES).opt
 async function requestFilter(req: Request, extra: string[] = []) {
   const q = req.valid.query
   const filter: Record<string, unknown> = { ...pickFilters(q, ['status', 'employeeId', ...extra]), ...textFilter(q.q, ['empName', 'employeeId', 'department']) }
-  if (q.mine === 'true' || !(await canIn('HRMS', 'Approve', req.auth!.role))) filter.userId = req.auth!.userId
+  if (q.mine === 'true' || !(await moduleRight(req.auth!, 'HRMS', 'Approve'))) filter.userId = req.auth!.userId
   return filter
 }
 hrmsRouter.get('/leaves', requireRight('HRMS', 'View'), validate({ query: reqQ.extend({ type: zLeaveType.optional(), fy: z.string().optional() }) }), async (req, res) => {
@@ -123,11 +123,11 @@ hrmsRouter.get('/leaves', requireRight('HRMS', 'View'), validate({ query: reqQ.e
 hrmsRouter.get('/leaves/balance', requireRight('HRMS', 'View'), validate({ query: z.object({ employeeId: z.string().optional(), fy: z.string().regex(/^\d{4}-\d{2}$/).optional() }) }), async (req, res) => {
   const q = req.valid.query
   const other = q.employeeId && q.employeeId !== req.auth!.employeeId
-  if (other && !(await canIn('HRMS', 'Approve', req.auth!.role)) && !(await canIn('HRMS', 'Edit', req.auth!.role))) throw forbidden('You can only see your own leave balance', 'FORBIDDEN')
+  if (other && !(await moduleRight(req.auth!, 'HRMS', 'Approve')) && !(await moduleRight(req.auth!, 'HRMS', 'Edit'))) throw forbidden('You can only see your own leave balance', 'FORBIDDEN')
   res.json(await leave.leaveBalance(other ? q.employeeId! : self(req), q.fy))
 })
 hrmsRouter.get('/leaves/:leaveId', requireRight('HRMS', 'View'), async (req, res) => {
-  const l = await leave.HrmsLeave.findOne({ leaveId: p(req.params.leaveId), ...((await canIn('HRMS', 'Approve', req.auth!.role)) ? {} : { userId: req.auth!.userId }) }).lean()
+  const l = await leave.HrmsLeave.findOne({ leaveId: p(req.params.leaveId), ...((await moduleRight(req.auth!, 'HRMS', 'Approve')) ? {} : { userId: req.auth!.userId }) }).lean()
   if (!l) throw notFound('Leave request')
   res.json(l)
 })

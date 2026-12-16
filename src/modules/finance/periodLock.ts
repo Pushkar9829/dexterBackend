@@ -1,11 +1,12 @@
 // Closed-period lock (Finance spec §8 / §9): once a month is closed, finance records dated in it cannot be created,
 // edited or corrected. Super Admin / Admin close a month; only Super Admin reopens it, with a reason. Audited.
+import { assertAccess } from '../access/enforce.js'
 import { Router } from 'express'
 import mongoose, { Schema } from 'mongoose'
 import { z } from 'zod'
 import { sess } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
-import { conflict, forbidden } from '../../lib/errors.js'
+import { conflict } from '../../lib/errors.js'
 import { validate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { audit } from '../audit/service.js'
@@ -33,7 +34,7 @@ export function periodLockRouter() {
   r.post('/:period/close', requireRight('Finance', 'Approve'), validate({ body: z.object({ reason: z.string().trim().max(300).optional() }) }), async (req, res) => {
     const ym = String(req.params.period)
     if (!YM.test(ym)) throw conflict('Period must be YYYY-MM', 'BAD_PERIOD')
-    if (!req.auth || !['Super Admin', 'Admin'].includes(req.auth.role)) throw forbidden('Only Super Admin or Admin can close a finance period')
+    await assertAccess(req.auth, 'finance.period-lock', 'Close', { message: 'Only Super Admin or Admin can close a finance period' })
     const a = currentActor()
     await PeriodLockModel.updateOne({ _id: ym }, { $set: { closed: true, closedAt: new Date(), closedBy: a.userId, closedByName: a.name, reason: req.valid.body.reason } }, { upsert: true })
     await audit({ entity: 'Finance:period', ref: ym, action: 'Finance period closed', detail: req.valid.body.reason })
@@ -41,7 +42,7 @@ export function periodLockRouter() {
   })
   r.post('/:period/reopen', validate({ body: z.object({ reason: z.string().trim().min(5).max(300) }) }), async (req, res) => {
     const ym = String(req.params.period)
-    if (!req.auth || req.auth.role !== 'Super Admin') throw forbidden('Only Super Admin can reopen a closed finance period')
+    await assertAccess(req.auth, 'finance.period-lock', 'Control', { message: 'Only Super Admin can reopen a closed finance period' })
     const a = currentActor()
     await PeriodLockModel.updateOne({ _id: ym }, { $set: { closed: false, reopenedAt: new Date(), reopenedBy: a.userId, reason: req.valid.body.reason } }, { upsert: true })
     await audit({ entity: 'Finance:period', ref: ym, action: 'Finance period reopened', detail: req.valid.body.reason })

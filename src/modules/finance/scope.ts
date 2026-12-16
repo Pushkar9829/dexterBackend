@@ -1,12 +1,12 @@
 // Finance staff data scope (Finance spec §9 "staff see only their assigned sites / PAN groups"). A Super Admin or
 // Admin can restrict a staff user to franchises, PAN groups or sites; users without a scope keep the company-wide
 // view (today's behaviour). Applied to every finance register list and record read (engine) and to the summaries.
+import { assertAccess } from '../access/enforce.js'
 import { Router, type Request } from 'express'
 import mongoose, { Schema } from 'mongoose'
 import { z } from 'zod'
 import { sess } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
-import { forbidden } from '../../lib/errors.js'
 import { validate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { audit } from '../audit/service.js'
@@ -32,15 +32,14 @@ export const scopeOfReq = (req: Request) => financeScopeFilter(req.auth?.userId 
 
 export function financeScopeRouter() {
   const r = Router()
-  const admin = (req: Request) => {
-    if (!req.auth || !['Super Admin', 'Admin'].includes(req.auth.role)) throw forbidden('Only Super Admin or Admin can set finance data scopes')
-  }
+  // phase 4: catalogue key finance.data-scopes (legacy: Super Admin / Admin)
+  const admin = (req: Request, action: 'View' | 'Edit') => assertAccess(req.auth, 'finance.data-scopes', action, { message: 'Only Super Admin or Admin can set finance data scopes' })
   r.get('/', requireRight('Finance', 'View'), async (req, res) => {
-    admin(req)
+    await admin(req, 'View')
     res.json({ items: await FinanceScope.find({}).lean() })
   })
   r.put('/:userId', validate({ body: z.object({ userName: z.string().max(120).optional(), frIds: z.array(z.string()).default([]), groupIds: z.array(z.string()).default([]), siteIds: z.array(z.string()).default([]) }) }), async (req, res) => {
-    admin(req)
+    await admin(req, 'Edit')
     const id = String(req.params.userId)
     const before = await FinanceScope.findById(id).lean()
     const b = req.valid.body

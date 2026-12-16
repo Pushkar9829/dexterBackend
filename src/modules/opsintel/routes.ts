@@ -144,7 +144,7 @@ opsIntelRouter.get('/overview', opsGuard('AI Overview', ['View']), validate({ qu
 })
 
 // ── RP Rolls ────────────────────────────────────────────────────────────
-const RP_VIEW = opsGuard('MIS & Reports', ['View'])
+const RP_VIEW = opsGuard('MIS & Reports', ['View'], 'ops.rp-rolls') // phase 4: own catalogue key, same legacy source
 // RP roll / HAMP dispatch entries are dak-desk work: Postal / Courier Create / Process (or Control)
 const RP_WRITE = opsGuard('Postal / Courier', ['Create', 'Process'])
 // client UAT 16.12.2026: "Despatch Challan No." is shown as "POD Number" (podNumber is accepted as an alias and stored in
@@ -247,7 +247,7 @@ opsIntelRouter.patch('/rp-rolls/:id', RP_WRITE, validate({ body: rpPatch }), asy
 })
 
 /** Soft delete (Super Admin / Admin, reason mandatory): the row is hidden from the register but kept for audit. */
-opsIntelRouter.delete('/rp-rolls/:id', opsGuard('MIS & Reports', ['Control']), validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+opsIntelRouter.delete('/rp-rolls/:id', opsGuard('MIS & Reports', ['Control'], 'ops.rp-rolls'), validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   await withTransaction(async () => {
     const r = await RpRoll.findOne({ rpId: String(req.params.id), deleted: { $ne: true } }, null, sess())
     if (!r) throw notFound('RP roll dispatch')

@@ -1,17 +1,16 @@
 // Site Closure & FNF Settlement — /api/v1/site-closures (client spec 14.11.2026).
 // Rights: Project / Franchise teams initiate + update + return cheques (Franchise Edit); Finance calculates the FNF and
 // records the payment (Finance Edit); Admin / Super Admin give the Final Approval (never the maker).
+import { limitedTo, moduleRight, requireAccess } from '../access/enforce.js'
 import { Router, type NextFunction, type Request, type Response } from 'express'
 import { z } from 'zod'
 import type { Action, AppModule } from '../../config/constants.js'
 import { forbidden, unauthorized } from '../../lib/errors.js'
 import { paginate, paginationQuery } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
-import { requireRole } from '../../middleware/rbac.js'
 import { DAK_DEPARTMENTS, PAID_BY_KINDS } from '../courier/model.js'
 import { sendCsv } from '../opsintel/shared.js'
 import { zDate, zPaise } from '../payout/common.js'
-import { canIn } from '../rbac/service.js'
 import { CHECKLIST_ITEMS, CLOSURE_REASONS, CLOSURE_STATUSES, DEDUCTION_HEADS, FNF_PAYMENT_MODES, OUTSTANDING_HEADS, RETURN_STATUSES, SiteClosure, type ChecklistKey } from './model.js'
 import * as svc from './service.js'
 
@@ -22,7 +21,7 @@ function anyRight(...pairs: [AppModule, Action][]) {
   return async (req: Request, _res: Response, next: NextFunction) => {
     const a = req.auth
     if (!a) throw unauthorized()
-    for (const [m, act] of pairs) if (await canIn(m, act, a.role)) return next()
+    for (const [m, act] of pairs) if (await moduleRight(a, m, act)) return next()
     throw forbidden(`Your role (${a.role}) cannot use Site Closure here.`, 'FORBIDDEN', { needs: pairs })
   }
 }
@@ -31,7 +30,7 @@ const EXPORT = anyRight(['Franchise', 'Export'], ['Finance', 'Export'])
 const PROJECT = anyRight(['Franchise', 'Edit'])
 const FINANCE = anyRight(['Finance', 'Edit'])
 const EITHER = anyRight(['Franchise', 'Edit'], ['Finance', 'Edit'])
-const APPROVER = requireRole('Super Admin', 'Admin')
+const APPROVER = requireAccess('projects.site-closure', 'Approve', limitedTo(['Super Admin', 'Admin']))
 const id = (req: Request) => String(req.params.closureId)
 const rs = (p?: number | null) => (p == null ? '' : (p / 100).toFixed(2))
 

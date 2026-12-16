@@ -1,10 +1,10 @@
 import { Router } from 'express'
+import { moduleRight } from '../access/enforce.js'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
-import { canIn } from '../rbac/service.js'
 import { franchiseeOnly, requireAnyRight, sendCsv } from '../projects/common.js'
 import {
   AUDIT_SOURCES, NOTICE_TYPES, CHEQUE_ACK, CHEQUE_ALLOTTED, CHEQUE_DISPATCH_TO, CHEQUE_TYPES, COURIER_STATUSES, DOC_KINDS, DOC_META, LEGAL_STATUSES, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc,
@@ -206,8 +206,7 @@ legalRouter.post('/other-docs', requireRight('Legal', 'Create'), validate({ body
 /** Edit details (Legal Edit) and / or set the status (Legal Edit or Approve; Verified needs Approve; reason for Returned / Archived). */
 const otherPatch = otherBase.omit({ siteId: true, atmId: true }).partial().extend({ status: z.enum(OTHER_STATUSES).optional(), statusReason: z.string().trim().max(500).optional() }).strict()
 legalRouter.patch('/other-docs/:id', requireAnyRight(['Legal', 'Edit'], ['Legal', 'Approve']), validate({ body: otherPatch }), async (req, res) => {
-  const role = req.auth!.role
-  const [edit, approve] = await Promise.all([canIn('Legal', 'Edit', role), canIn('Legal', 'Approve', role)])
+  const [edit, approve] = await Promise.all([moduleRight(req.auth!, 'Legal', 'Edit'), moduleRight(req.auth!, 'Legal', 'Approve')])
   res.json(await svc.updateOtherDoc(p(req.params.id), req.valid.body, { edit, approve }))
 })
 legalRouter.delete('/other-docs/:id', softDeleter, deleteBody, async (req, res) => {

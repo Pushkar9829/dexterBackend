@@ -14,6 +14,7 @@
 //     GET  /pending                         invoices waiting for the signed copy (app popup)
 //     GET  /invoices · GET /invoices/:id
 //     POST /invoices/:id/signed             upload the signed + stamped copy against the ERP invoice (→ Finance queue)
+import { moduleRight } from '../../access/enforce.js'
 import { Router, type Request } from 'express'
 import { z } from 'zod'
 import { sess, withTransaction } from '../../../db/transaction.js'
@@ -22,7 +23,6 @@ import { paginationQuery } from '../../../lib/pagination.js'
 import { validate } from '../../../lib/validate.js'
 import { requireRight } from '../../../middleware/rbac.js'
 import { audit } from '../../audit/service.js'
-import { canIn } from '../../rbac/service.js'
 import { StoredFile } from '../../files/model.js'
 import { bindFiles } from '../../files/access.js'
 import { trail, zDate, zMonth, zPaise } from '../../payout/common.js'
@@ -111,7 +111,7 @@ export function gstStaffRouter() {
   r.post('/exceptions/:excId/resolve', E, validate({ body: z.object({ action: z.enum(['recheck', 'override', 'dismiss']), reason, basicAmount: zPaise.optional() }) }), async (req, res) => {
     const b = req.valid.body
     // overriding a failed check or closing an exception without an invoice is a checker decision
-    if (b.action !== 'recheck' && !(await canIn('Finance', 'Approve', req.auth!.role))) throw forbidden(`Your role (${req.auth!.role}) cannot override or dismiss GST exceptions.`, 'FORBIDDEN', { module: 'Finance', action: 'Approve' })
+    if (b.action !== 'recheck' && !(await moduleRight(req.auth!, 'Finance', 'Approve'))) throw forbidden(`Your role (${req.auth!.role}) cannot override or dismiss GST exceptions.`, 'FORBIDDEN', { module: 'Finance', action: 'Approve' })
     if (b.basicAmount !== undefined && b.action !== 'override') throw badRequest('A corrected amount is given only with an override', undefined, 'INVALID_INPUT')
     res.json(await resolveException(String(req.params.excId), b))
   })

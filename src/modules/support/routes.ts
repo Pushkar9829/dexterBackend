@@ -1,20 +1,21 @@
 // /support — support tickets. Mounted for every signed-in user (Franchisee included: they raise and see only their own
-// tickets). Desk-only routes (assign, export) are guarded with requireRole(SUPPORT_ROLES); the rest decide per ticket
+// tickets). Desk-only routes (assign, export) are guarded with the catalogue key comm.support-desk (Assign / Export); the rest decide per ticket
 // in service.ts (see the rules at the top of that file).
 import { Router } from 'express'
 import { z } from 'zod'
 import { sendCsv } from '../projects/common.js'
 import { validate } from '../../lib/validate.js'
 import { notFound } from '../../lib/errors.js'
-import { requireRole } from '../../middleware/rbac.js'
+import { allowed, limitedTo, requireAccess } from '../access/enforce.js'
 import { providers } from '../../providers/index.js'
 import { audit } from '../audit/service.js'
 import { PRIORITY_SLA_HOURS, REOPEN_WINDOW_DAYS, SUPPORT_ROLES, TICKET_CATEGORIES, TICKET_PRIORITIES, TICKET_STATUSES } from './model.js'
 import { addComment, assignTicket, attachmentOf, changeStatus, createTicket, deskUsers, exportRows, isDesk, listTickets, loadVisible, view, type Me } from './service.js'
 
 export const supportRouter = Router()
-const me = (req: { auth?: Me }) => req.auth as Me
-const deskOnly = requireRole(...SUPPORT_ROLES)
+/** The caller, with the desk flag decided through the access flag (comm.support-desk · View). */
+const me = async (req: { auth?: Me }): Promise<Me> => ({ ...(req.auth as Me), desk: await allowed(req.auth!, 'comm.support-desk', 'View') })
+const deskOnly = (action: 'Assign' | 'Export') => requireAccess('comm.support-desk', action, limitedTo(SUPPORT_ROLES))
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date as YYYY-MM-DD')
 const SORTS = ['createdAt', '-createdAt', 'lastActivityAt', '-lastActivityAt', 'dueAt', '-dueAt', 'priorityRank', '-priorityRank', 'ticketNo', '-ticketNo', 'status', '-status'] as const
@@ -51,7 +52,7 @@ const ticketParam = z.object({ ticketNo: z.string().trim().regex(/^TKT-\d{4}-\d{
 
 /** Options for the screens: statuses, categories, priorities with SLA, the rules, and (desk) the assignee list. */
 supportRouter.get('/meta', async (req, res) => {
-  const desk = isDesk(me(req))
+  const desk = isDesk(await me(req))
   res.json({
     statuses: TICKET_STATUSES,
     categories: TICKET_CATEGORIES,
@@ -64,11 +65,11 @@ supportRouter.get('/meta', async (req, res) => {
 })
 
 supportRouter.get('/tickets', validate({ query: listQuery }), async (req, res) => {
-  res.json(await listTickets(req.valid.query, me(req)))
+  res.json(await listTickets(req.valid.query, (await me(req))))
 })
 
-supportRouter.get('/tickets/export.csv', deskOnly, validate({ query: listQuery }), async (req, res) => {
-  const rows = await exportRows(req.valid.query, me(req))
+supportRouter.get('/tickets/export.csv', deskOnly('Export'), validate({ query: listQuery }), async (req, res) => {
+  const rows = await exportRows(req.valid.query, (await me(req)))
   const d = (v?: Date | null) => (v ? new Date(v).toISOString() : '')
   await audit({ entity: 'SupportTicket', ref: 'export', action: 'Tickets exported', detail: `${rows.length} row(s)` })
   sendCsv(
@@ -80,33 +81,33 @@ supportRouter.get('/tickets/export.csv', deskOnly, validate({ query: listQuery }
 })
 
 supportRouter.post('/tickets', validate({ body: createBody }), async (req, res) => {
-  const m = me(req)
+  const m = (await me(req))
   res.status(201).json(view(await createTicket(req.valid.body, m), m))
 })
 
 supportRouter.get('/tickets/:ticketNo', validate({ params: ticketParam }), async (req, res) => {
-  const m = me(req)
+  const m = (await me(req))
   res.json(view(await loadVisible(req.valid.params.ticketNo, m), m))
 })
 
 supportRouter.post('/tickets/:ticketNo/comments', validate({ params: ticketParam, body: commentBody }), async (req, res) => {
-  const m = me(req)
+  const m = (await me(req))
   res.status(201).json(view(await addComment(req.valid.params.ticketNo, req.valid.body, m), m))
 })
 
 supportRouter.post('/tickets/:ticketNo/status', validate({ params: ticketParam, body: statusBody }), async (req, res) => {
-  const m = me(req)
+  const m = (await me(req))
   res.json(view(await changeStatus(req.valid.params.ticketNo, req.valid.body, m), m))
 })
 
-supportRouter.post('/tickets/:ticketNo/assign', deskOnly, validate({ params: ticketParam, body: assignBody }), async (req, res) => {
-  const m = me(req)
+supportRouter.post('/tickets/:ticketNo/assign', deskOnly('Assign'), validate({ params: ticketParam, body: assignBody }), async (req, res) => {
+  const m = (await me(req))
   res.json(view(await assignTicket(req.valid.params.ticketNo, req.valid.body, m), m))
 })
 
 /** Download an attachment of a ticket the caller can see (internal ones: desk only). */
 supportRouter.get('/tickets/:ticketNo/attachments/:fileId', validate({ params: ticketParam.extend({ fileId: z.string().trim().min(1).max(40) }) }), async (req, res) => {
-  const f = await attachmentOf(req.valid.params.ticketNo, req.valid.params.fileId, me(req))
+  const f = await attachmentOf(req.valid.params.ticketNo, req.valid.params.fileId, (await me(req)))
   const body = await providers.storage.get(f.storageKey).catch((e: { code?: string }) => {
     if (e?.code === 'ENOENT') throw notFound('File content', 'FILE_CONTENT_MISSING')
     throw e

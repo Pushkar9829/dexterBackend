@@ -1,4 +1,4 @@
-import type { Role } from '../../config/constants.js'
+import { moduleRight } from '../access/enforce.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
@@ -6,7 +6,6 @@ import { HOUR, MIN } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
 import { Employee } from '../employees/model.js'
 import { bizId, notifyRecipients } from '../projects/common.js'
-import { canIn } from '../rbac/service.js'
 import { assertPvcCompliance } from '../legal/pvcService.js'
 import { activeEmployee, getConfig, emitWorkflow } from '../workflow/service.js'
 import { DEPTS, REGIONS, WorkTask, type PersonRef, type TaskStatus, type WorkTaskDoc } from './model.js'
@@ -202,7 +201,7 @@ export type TaskAction = 'assign' | 'start' | 'submit' | 'approve' | 'return' | 
 
 async function canApprove(t: WorkTaskDoc) {
   const a = currentActor()
-  return (!!a.employeeId && t.approver?.employeeId === a.employeeId) || (await canIn('Tasks', 'Approve', a.role as Role))
+  return (!!a.employeeId && t.approver?.employeeId === a.employeeId) || (await moduleRight(a, 'Tasks', 'Approve'))
 }
 
 /** Lifecycle engine: New → Assigned → In Progress → Pending Approval → Closed. SLA never pauses. */

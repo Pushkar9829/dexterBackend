@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { globalRight } from '../access/enforce.js'
 import { Router } from 'express'
 import multer from 'multer'
 import { z } from 'zod'
@@ -62,7 +63,7 @@ const meta = z.object({ purpose: z.string().max(60).optional(), entity: z.string
 /** Upload one PDF / JPG / PNG (multipart field "file"). Needs the Create or Edit global right. */
 filesRouter.post('/', upload.single('file'), validate({ body: meta }), async (req, res) => {
   const a = req.auth!
-  if (!(await can(a.role, 'Create')) && !(await can(a.role, 'Edit'))) throw forbidden('Your role cannot upload documents', 'FORBIDDEN')
+  if (!(await globalRight(a, 'Create')) && !(await globalRight(a, 'Edit'))) throw forbidden('Your role cannot upload documents', 'FORBIDDEN')
   const f = req.file
   if (!f) throw badRequest('Attach a file in the "file" field', undefined, 'FILE_REQUIRED')
   const ext = f.originalname.split('.').pop()!.toLowerCase()

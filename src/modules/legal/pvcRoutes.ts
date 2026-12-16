@@ -1,6 +1,6 @@
 import { Router, type Request } from 'express'
+import { assertAccess } from '../access/enforce.js'
 import { z } from 'zod'
-import { forbidden } from '../../lib/errors.js'
 import { escapeRegex } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
@@ -34,9 +34,8 @@ export const pvcComplianceRouter = Router()
 pvcComplianceRouter.get('/policy', requireRight('Legal', 'View'), async (_req, res) => {
   res.json(await pvc.getPvcPolicy())
 })
-const adminOnly = (req: Request) => {
-  if (!['Super Admin', 'Admin'].includes(req.auth!.role)) throw forbidden('The PVC compliance policy is changed by Super Admin and Admin.', 'FORBIDDEN')
-}
+/** Phase 4: catalogue key legal.pvc-policy · Edit (legacy: Super Admin / Admin). */
+const adminOnly = (req: Request) => assertAccess(req.auth, 'legal.pvc-policy', 'Edit', { message: 'The PVC compliance policy is changed by Super Admin and Admin.' })
 const lvl = z.enum(BLOCK_LEVELS)
 const roles = z.array(z.enum(ROLES)).max(ROLES.length)
 const policyBody = z.object({
@@ -62,7 +61,7 @@ const policyBody = z.object({
   complianceEmployeeIds: z.array(z.string().max(40)).max(20),
 }).partial().strict()
 pvcComplianceRouter.put('/policy', requireRight('Legal', 'View'), validate({ body: policyBody }), async (req, res) => {
-  adminOnly(req)
+  await adminOnly(req)
   res.json(await pvc.updatePvcPolicy(req.valid.body))
 })
 
@@ -183,7 +182,7 @@ pvcComplianceRouter.post('/notifications/:id/acknowledge', requireRight('Legal',
 })
 /** Run the daily job now (Super Admin / Admin): expiry, reminders, escalation. */
 pvcComplianceRouter.post('/run-daily', requireRight('Legal', 'View'), async (req, res) => {
-  adminOnly(req)
+  await adminOnly(req)
   res.json(await pvc.runPvcDaily())
 })
 
@@ -193,7 +192,7 @@ pvcComplianceRouter.post('/run-daily', requireRight('Legal', 'View'), async (req
  * a franchisee also manages the PVC of the franchise's own staff.
  */
 export const myPvcRouter = Router()
-const me = (req: Request) => ({ userId: req.auth!.userId, role: req.auth!.role, employeeId: req.auth!.employeeId, franchiseId: req.auth!.franchiseId, name: req.auth!.name, email: req.auth!.email })
+const me = (req: Request) => ({ userId: req.auth!.userId, role: req.auth!.role, employeeId: req.auth!.employeeId, franchiseId: req.auth!.franchiseId, name: req.auth!.name, email: req.auth!.email, ownFranchiseOnly: req.auth!.ownFranchiseOnly })
 myPvcRouter.get('/', async (req, res) => {
   res.json(await pvc.myPvc(me(req)))
 })

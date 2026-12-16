@@ -157,7 +157,7 @@ historyRouter.get('/', canView, validate({ query: z.object({ atmId: z.string().o
 /** Franchisee self-service: own franchise's released / paid payout lines only. */
 export const selfRouter = Router()
 const franchiseeOnly = (req: Request, _res: Response, next: NextFunction) => {
-  if (req.auth?.role !== 'Franchisee') throw forbidden('Self-service payout statements are for franchise users', 'FRANCHISEE_ONLY')
+  if (!(req.auth?.ownFranchiseOnly ?? req.auth?.role === 'Franchisee')) throw forbidden('Self-service payout statements are for franchise users', 'FRANCHISEE_ONLY')
   next()
 }
 selfRouter.get('/payouts', franchiseeOnly, validate({ query: z.object({ fromMonth: zMonth.optional(), toMonth: zMonth.optional() }) }), async (req, res) => {

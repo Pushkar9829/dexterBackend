@@ -3,9 +3,9 @@
 // masked (last 4) except to the roles that see full account numbers elsewhere (Super Admin, Admin, Finance Team —
 // Master Data account mapping `seeAccounts`). A masked value echoed back on save keeps the stored number
 // (onboarding `mergeKeepingMasked` rule).
+import { allowed, type Who } from '../access/enforce.js'
 import mongoose, { Schema } from 'mongoose'
 import { z } from 'zod'
-import type { Role } from '../../config/constants.js'
 import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
@@ -44,13 +44,13 @@ export const profileFields = {
 export const PROFILE_KEYS = ['pan', 'gstin', 'registeredAddress', 'pin', 'bank'] as const
 export type ProfilePatch = { pan?: string; gstin?: string; registeredAddress?: string; pin?: string; bank?: { name?: string; ifsc?: string; accountNo?: string } }
 
-export const FULL_ACCOUNT_ROLES: Role[] = ['Super Admin', 'Admin', 'Finance Team']
-export const seesFullAccount = (role?: string) => !!role && (FULL_ACCOUNT_ROLES as string[]).includes(role)
+/** Unmasked account numbers: catalogue key franchise.bank-account · View (legacy: Super Admin / Admin / Finance Team). */
+export const seesFullAccount = (who?: Who) => (who ? allowed(who, 'franchise.bank-account', 'View') : Promise.resolve(false))
 export const maskAccountNo = (n?: string) => (n ? `${'X'.repeat(Math.max(2, n.length - 4))}${n.slice(-4)}` : n)
 
-/** API view of a franchise: account number masked unless the role sees full numbers. */
-export function viewFranchise<T extends Record<string, any>>(f: T, role?: string): T {
-  if (!f?.bank?.accountNo || seesFullAccount(role)) return f
+/** API view of a franchise: account number masked unless `full` (the caller sees full numbers — seesFullAccount). */
+export function viewFranchise<T extends Record<string, any>>(f: T, full = false): T {
+  if (!f?.bank?.accountNo || full) return f
   return { ...f, bank: { ...f.bank, accountNo: maskAccountNo(f.bank.accountNo), accountNoMasked: true } }
 }
 /** Audit snapshot: account number always masked. */

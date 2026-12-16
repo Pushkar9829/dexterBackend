@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Role } from '../config/constants.js'
 
-export type Actor = { userId: string; name: string; role: Role | 'System'; employeeId?: string; franchiseId?: string }
+export type Actor = { userId: string; name: string; role: Role | 'System'; employeeId?: string; franchiseId?: string; ownFranchiseOnly?: boolean }
 export type RequestContext = {
   requestId: string
   ip?: string

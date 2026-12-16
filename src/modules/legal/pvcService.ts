@@ -909,7 +909,7 @@ export async function listOverrides(filter: Record<string, unknown> = {}) {
 }
 
 // ───────────────────────── self-service ─────────────────────────
-type Me = { userId: string; role: string; employeeId?: string; franchiseId?: string; name: string; email?: string }
+type Me = { userId: string; role: string; employeeId?: string; franchiseId?: string; name: string; email?: string; ownFranchiseOnly?: boolean }
 export async function myPerson(me: Me) {
   return (
     (await PvcPerson.findOne({ userId: me.userId }).lean()) ??
@@ -970,7 +970,7 @@ export async function myUpload(me: Me, input: CertInput & { personId?: string; s
 }
 /** Franchisee adds a staff member of the own franchise (then uploads the staff member's PVC). */
 export async function myAddStaff(me: Me, x: { name: string; mobile?: string; personType?: 'Employee' | 'Vendor' }) {
-  if (me.role !== 'Franchisee' || !me.franchiseId) throw forbidden('Only franchise users add franchise staff', 'FRANCHISEE_ONLY')
+  if (!(me.ownFranchiseOnly ?? me.role === 'Franchisee') || !me.franchiseId) throw forbidden('Only franchise users add franchise staff', 'FRANCHISEE_ONLY')
   return createPerson({ personType: x.personType ?? 'Employee', name: x.name, mobile: x.mobile, frId: me.franchiseId })
 }
 export async function myAcknowledge(me: Me, notificationId: string, note?: string) {

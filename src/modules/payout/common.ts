@@ -6,13 +6,14 @@
 //  • a percentage is applied as basis points (pct × 100, itself rounded to an integer) with BigInt arithmetic and
 //    rounded HALF-UP (away from zero) to the paisa — `pctOf`.
 //  • totals are always the sum of already-rounded line amounts (never re-rounded).
+import { assertAccess, globalRight } from '../access/enforce.js'
+import type { AccessAction } from '../access/catalog.js'
 import type { NextFunction, Request, Response } from 'express'
 import { z } from 'zod'
 import type { Action, Role } from '../../config/constants.js'
 import { sess } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, forbidden, notFound, unauthorized } from '../../lib/errors.js'
-import { can } from '../rbac/service.js'
 import { Franchise, type FranchiseDoc } from '../franchises/model.js'
 import { Site, type SiteDoc } from '../sites/model.js'
 
@@ -65,22 +66,26 @@ const need = (req: Request) => {
   if (!req.auth) throw unauthorized()
   return req.auth
 }
-/** Role list AND the global action right (frontend `can`). */
-export function payoutGuard(roles: Role[], action: Action, what = 'Payout Management') {
+/**
+ * Catalogue key (phase 4; legacy rule = the role list) AND the global action right (frontend `can`), both through the
+ * ACCESS_ENGINE flag.
+ */
+export function payoutGuard(key: string, keyAction: AccessAction, roles: Role[], action: Action, what = 'Payout Management') {
+  const deny = { message: `${what} is limited to ${roles.join(' / ')}.`, code: 'ROLE_REQUIRED', details: { roles } }
   return async (req: Request, _res: Response, next: NextFunction) => {
     const a = need(req)
-    if (!roles.includes(a.role)) throw forbidden(`${what} is limited to ${roles.join(' / ')}.`, 'ROLE_REQUIRED', { roles })
-    if (!(await can(a.role, action))) throw forbidden(`Your role (${a.role}) cannot ${action.toLowerCase()}.`, 'FORBIDDEN', { action })
+    await assertAccess(a, key, keyAction, deny)
+    if (!(await globalRight(a, action))) throw forbidden(`Your role (${a.role}) cannot ${action.toLowerCase()}.`, 'FORBIDDEN', { action })
     next()
   }
 }
-export const canView = payoutGuard(PAYOUT_VIEW, 'View')
-export const canCreate = payoutGuard(PAYOUT_MAKER, 'Create')
-export const canEdit = payoutGuard(PAYOUT_MAKER, 'Edit')
+export const canView = payoutGuard('finance.payouts', 'View', PAYOUT_VIEW, 'View')
+export const canCreate = payoutGuard('finance.payouts', 'Create', PAYOUT_MAKER, 'Create')
+export const canEdit = payoutGuard('finance.payouts', 'Edit', PAYOUT_MAKER, 'Edit')
 /** Checker decisions (approve AND reject) need the Approve right — Finance Team has no global Reject right. */
-export const canApprove = payoutGuard(PAYOUT_CHECKER, 'Approve')
+export const canApprove = payoutGuard('finance.payouts', 'Approve', PAYOUT_CHECKER, 'Approve')
 /** §21 rules sign-off: Super Admin / Admin / Finance Team with Approve. */
-export const canSignOffRules = payoutGuard(PAYOUT_CHECKER, 'Approve', 'Finance rule sign-off')
+export const canSignOffRules = payoutGuard('finance.payout-rules', 'Approve', PAYOUT_CHECKER, 'Approve', 'Finance rule sign-off')
 
 // ── maker-checker ────────────────────────────────────────────────────────
 export function assertChecker(makerUserId: string | undefined, what: string) {

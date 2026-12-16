@@ -1,9 +1,10 @@
 // Transfers & portability (§6) and franchise exit (§27) — approval chain with final Super Admin approval,
 // remap on completion, mapping history preserved.
+import { assertAccess } from '../access/enforce.js'
 import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
-import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
 import { COMPANY, Franchise, type FranchiseDoc, type ParentRef, type Tier } from '../franchises/model.js'
 import { ALLOWED_PARENT, remapParent, resolveParent } from '../franchises/service.js'
@@ -350,6 +351,5 @@ export async function rejectExit(exitId: string, remark: string) {
   })
 }
 
-export const assertSuperAdmin = () => {
-  if (currentActor().role !== 'Super Admin') throw forbidden('Only Super Admin can give the final approval.', 'SUPER_ADMIN_ONLY')
-}
+/** Final approval right (catalogue key franchise.transfer-final-approval · Approve; legacy: Super Admin). */
+export const assertSuperAdmin = () => assertAccess(currentActor(), 'franchise.transfer-final-approval', 'Approve', { message: 'Only Super Admin can give the final approval.', code: 'SUPER_ADMIN_ONLY' })

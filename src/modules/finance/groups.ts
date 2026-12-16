@@ -134,7 +134,7 @@ const view = (g: any) => (g ? { ...g, _id: undefined } : g)
 /** Director view (/my/finance/group): the logged-in franchise's group; the money summary only for a director. */
 export async function myGroup(req: Request, res: Response) {
   const frId = currentActor().franchiseId
-  if (!req.auth || req.auth.role !== 'Franchisee' || !frId) throw forbidden('Only franchise users have a group view')
+  if (!req.auth || !(req.auth.ownFranchiseOnly ?? req.auth.role === 'Franchisee') || !frId) throw forbidden('Only franchise users have a group view')
   const g = await FranchiseGroup.findOne({ members: frId, status: 'Verified' }).lean()
   if (!g) return res.json({ group: null })
   if (!g.directorFrIds.includes(frId)) return res.json({ group: { groupId: g.groupId, name: g.name, director: false } })

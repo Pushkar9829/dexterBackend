@@ -1,10 +1,11 @@
 import { Router, type NextFunction, type Request, type Response } from 'express'
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { z } from 'zod'
 import { withTransaction } from '../../db/transaction.js'
 import { badRequest, notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
-import { requireAction, requireRight, requireRole } from '../../middleware/rbac.js'
+import { requireAction, requireRight } from '../../middleware/rbac.js'
 import { PROJECT_FUNCTIONAL_ROLES } from '../rbac/defaults.js'
 import { COMPLETION_STEPS } from '../sites/model.js'
 import { EmailTemplate } from '../workflow/model.js'
@@ -20,8 +21,9 @@ import { requirePermissionAdmin } from '../access/superAdmin.js'
 import { INSTALL_STAGE_KEYS, PHOTO_MIMES, SITE_MODELS, getProjectSettings, setFunctionalRoles, setProjectSettings } from './settings.js'
 
 const p = (v: unknown) => String(v)
-const crm = requireRole(...svc.CRM_ROLES)
-const who = (req: Request) => ({ role: req.auth!.role, employeeId: req.auth!.employeeId })
+// phase 4: the CRM desk role list is the catalogue key projects.crm-desk
+const crmDeny = limitedTo(svc.CRM_ROLES)
+const who = (req: Request) => ({ role: req.auth!.role, employeeId: req.auth!.employeeId, userId: req.auth!.userId })
 
 /** Record-level scope on /:id routes: staff without full access only reach installations assigned to them. */
 async function installInScope(req: Request, _res: Response, next: NextFunction) {
@@ -93,16 +95,16 @@ projectsRouter.get('/export.csv', requireAction('Export'), validate({ query: lis
 projectsRouter.get('/:siteId', requireAction('View'), async (req, res) => {
   res.json(await svc.projectDetail(p(req.params.siteId)))
 })
-projectsRouter.patch('/:siteId', crm, requireAction('Edit'), validate({ body: z.object({ loiNumber: z.string().trim().max(40).optional(), siteName: z.string().trim().min(2).max(150).optional(), siteCategory: z.enum(SITE_CATEGORIES).optional(), startDate: zIsoDate.optional(), targetDate: zIsoDate.optional() }).strict() }), async (req, res) => {
+projectsRouter.patch('/:siteId', requireAccess('projects.crm-desk', 'Edit', crmDeny), requireAction('Edit'), validate({ body: z.object({ loiNumber: z.string().trim().max(40).optional(), siteName: z.string().trim().min(2).max(150).optional(), siteCategory: z.enum(SITE_CATEGORIES).optional(), startDate: zIsoDate.optional(), targetDate: zIsoDate.optional() }).strict() }), async (req, res) => {
   res.json(await svc.saveProject(p(req.params.siteId), req.valid.body))
 })
-projectsRouter.post('/:siteId/ownership', crm, requireAction('Assign'), validate({ body: z.object({ field: z.enum(['Project Executive', 'Site Owner']), to: z.string().trim().min(2).max(100), reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+projectsRouter.post('/:siteId/ownership', requireAccess('projects.crm-desk', 'Assign', crmDeny), requireAction('Assign'), validate({ body: z.object({ field: z.enum(['Project Executive', 'Site Owner']), to: z.string().trim().min(2).max(100), reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(await svc.changeOwnership(p(req.params.siteId), req.valid.body.field, req.valid.body.to, req.valid.body.reason))
 })
-projectsRouter.post('/:siteId/close', requireRole('Super Admin', 'Admin', 'Project Head'), validate({ body: z.object({ status: z.enum(['Closed', 'Archived']), reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+projectsRouter.post('/:siteId/close', requireAccess('projects.project-lifecycle', 'Close', limitedTo(['Super Admin', 'Admin', 'Project Head'])), validate({ body: z.object({ status: z.enum(['Closed', 'Archived']), reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(await svc.closeProject(p(req.params.siteId), req.valid.body.status, req.valid.body.reason))
 })
-projectsRouter.post('/:siteId/restore', requireRole('Super Admin', 'Admin', 'Project Head'), validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+projectsRouter.post('/:siteId/restore', requireAccess('projects.project-lifecycle', 'Control', limitedTo(['Super Admin', 'Admin', 'Project Head'])), validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(await svc.restoreProject(p(req.params.siteId), req.valid.body.reason))
 })
 

@@ -2,6 +2,7 @@
 //   Submitted (pending at Finance) ──verify──▶ Verified (pending at Admin) ──approve──▶ Approved
 // Which roles may verify and which may give the final approval is configurable per register (Super Admin / Admin),
 // stored in `finance_approval_chain`. Maker, verifier and approver are always three different people (engine).
+import { assertAccess } from '../access/enforce.js'
 import { Router } from 'express'
 import mongoose, { Schema } from 'mongoose'
 import { z } from 'zod'
@@ -54,7 +55,7 @@ export function approvalChainRouter() {
   })
   r.put('/:key', validate({ body: putBody }), async (req, res) => {
     const key = String(req.params.key)
-    if (!req.auth || !['Super Admin', 'Admin'].includes(req.auth.role)) throw forbidden('Only Super Admin or Admin can change the approval chain')
+    await assertAccess(req.auth, 'finance.approval-chain', 'Edit', { message: 'Only Super Admin or Admin can change the approval chain' })
     if (!(TWO_STAGE_REGISTERS as readonly string[]).includes(key)) throw forbidden('This register has a single approval step')
     const before = await getChain(key)
     const a = currentActor()

@@ -10,6 +10,7 @@ import { recordAiRun, SERVER_RULE_VERSION } from '../opsintel/aiRuns.js'
 import { audit } from '../audit/service.js'
 import { complaintGuard, type ComplaintAccess } from './access.js'
 import { Site } from '../sites/model.js'
+import { assignedComplaintsOnly } from '../access/enforce.js'
 import { assertVisible, frScope, hist, isFranchisee, resolveSite, sendCsv } from '../opsintel/shared.js'
 import { COMPONENTS, Complaint, complaintSubject, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, FlmLog, IMPACTS, LEGACY_REPORTING_AUTHORITIES, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
 import { complaintSlaHours, complaintSlaHoursFor } from './sla.js'
@@ -57,22 +58,22 @@ const listQuery = paginationQuery.extend({
   /** UAT 15.12.2026: app-raised complaints waiting for the CRM check (Pending) / submitted ones. */
   crmCheck: z.enum(['Pending', 'Submitted']).optional(),
 })
-function filterOf(req: Request) {
+async function filterOf(req: Request) {
   const q = req.valid.query
   const f: Record<string, unknown> = { ...pickFilters(q, ['status', 'priority', 'category', 'department', 'atmId', 'frId', 'owner', 'state']), ...textFilter(q.q, ['complaintId', 'atmId', 'title', 'franchiseName', 'docket']), ...frScope(req) }
   if (q.slaBreached) f.slaBreached = q.slaBreached === 'true'
   if (q.crmCheck) f.crmCheck = q.crmCheck === 'Pending' ? 'Pending' : { $ne: 'Pending' }
   if (q.mine) f.owner = req.auth!.employeeId ?? '__none__'
-  if (req.auth!.role === 'Engineer') f.owner = req.auth!.employeeId ?? '__none__' // engineers see their own queue
+  if (await assignedComplaintsOnly(req.auth)) f.owner = req.auth!.employeeId ?? '__none__' // engineers see their own queue
   if (q.from || q.to) f.receivedAt = { ...(q.from ? { $gte: new Date(`${q.from}T00:00:00+05:30`) } : {}), ...(q.to ? { $lte: new Date(`${q.to}T23:59:59+05:30`) } : {}) }
   return f
 }
 complaintsRouter.get('/', VIEW, validate({ query: listQuery }), async (req, res) => {
-  const page = await paginate(Complaint, filterOf(req), req.valid.query, { defaultSort: '-receivedAt', projection: { ...HIDE, history: 0 } })
+  const page = await paginate(Complaint, await filterOf(req), req.valid.query, { defaultSort: '-receivedAt', projection: { ...HIDE, history: 0 } })
   res.json({ ...page, items: page.items.map((c) => ({ ...c, slaState: slaState(c) })) })
 })
 complaintsRouter.get('/export.csv', guard('export'), validate({ query: listQuery }), async (req, res) => {
-  const rows = await Complaint.find(filterOf(req), HIDE).sort('-receivedAt').limit(20_000).lean()
+  const rows = await Complaint.find(await filterOf(req), HIDE).sort('-receivedAt').limit(20_000).lean()
   sendCsv(res, 'complaints', [
     { key: 'complaintId', label: 'Complaint' }, { key: 'receivedAt', label: 'Received' }, { key: 'reportingAuthority', label: 'Reporting authority' }, { key: 'siteId', label: 'Site ID' }, { key: 'atmId', label: 'ATM ID' }, { key: 'franchiseName', label: 'Complainant / FR' }, { key: 'frMobile', label: 'FR mobile' }, { key: 'project', label: 'Project' }, { key: 'category', label: 'Category' }, { key: 'subcategory', label: 'Issue category' },
     { key: 'flm', label: 'FLM status' }, { key: 'title', label: 'Email subject' }, { key: 'priority', label: 'Priority' }, { key: 'slaHours', label: 'SLA (h)' }, { key: 'slaState', label: 'SLA status' }, { key: 'department', label: 'Department' }, { key: 'ownerName', label: 'Assigned to' }, { key: 'status', label: 'Status' }, { key: 'escalationLevel', label: 'Escalation' },
@@ -154,7 +155,7 @@ complaintsRouter.post('/flm', guard('raise', 'raise'), validate({ body: z.object
 })
 complaintsRouter.get('/flm', guard('view'), validate({ query: paginationQuery.extend({ atmId: z.string().toUpperCase().optional(), category: z.string().optional() }) }), async (req, res) => {
   const q = req.valid.query
-  const scope = req.auth!.role === 'Franchisee' ? { frId: req.auth!.franchiseId ?? '__none__' } : {}
+  const scope = isFranchisee(req) ? { frId: req.auth!.franchiseId ?? '__none__' } : {}
   res.json(await paginate(FlmLog, { ...scope, ...pickFilters(q, ['atmId', 'category']) }, q, { defaultSort: '-at', projection: { _id: 0 } }))
 })
 /**
@@ -181,7 +182,7 @@ complaintsRouter.post('/:id/ticket', guard('work'), validate({ body: z.object({ 
 complaintsRouter.get('/:id', VIEW, async (req, res) => {
   const c = await Complaint.findOne({ complaintId: String(req.params.id) }, HIDE).lean()
   assertVisible(req, c, 'Complaint')
-  if (req.auth!.role === 'Engineer' && c.owner !== req.auth!.employeeId) throw notFound('Complaint')
+  if ((await assignedComplaintsOnly(req.auth)) && c.owner !== req.auth!.employeeId) throw notFound('Complaint')
   const repeats = await Complaint.countDocuments({ atmId: c.atmId, category: c.category, complaintId: { $ne: c.complaintId } })
   res.json({ ...c, slaState: slaState(c), repeatCount: repeats })
 })
@@ -191,7 +192,7 @@ complaintsRouter.get('/:id/ai', guard('view'), async (req, res) => {
   const c = await Complaint.findOne({ complaintId: String(req.params.id) }).lean()
   // same visibility as GET /:id (franchise scope; an Engineer only sees complaints they own)
   assertVisible(req, c, 'Complaint')
-  if (req.auth!.role === 'Engineer' && c.owner !== req.auth!.employeeId) throw notFound('Complaint')
+  if ((await assignedComplaintsOnly(req.auth)) && c.owner !== req.auth!.employeeId) throw notFound('Complaint')
   const repeatCount = await Complaint.countDocuments({ atmId: c.atmId, category: c.category })
   const advice = await aiProvider().adviseComplaint({ complaintId: c.complaintId, atmId: c.atmId, category: c.category, subcategory: c.subcategory, priority: c.priority, title: c.title, details: c.details, status: c.status, updates: c.updates.slice(-5).map((u) => `${u.kind}: ${u.text}`), repeatCount, slaBreached: c.slaBreached })
   const runId = await recordAiRun({

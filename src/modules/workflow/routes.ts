@@ -1,9 +1,10 @@
 import { Router } from 'express'
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
-import { requireRight, requireSecurityAdmin, scopeFilter } from '../../middleware/rbac.js'
+import { requireRight, scopeFilter } from '../../middleware/rbac.js'
 import { Employee } from '../employees/model.js'
 import { User } from '../users/model.js'
 import { EmailLog, EmailTemplate, Notification, PRIORITIES, Task, TASK_STATUSES, TEMPLATE_TIMING, TEMPLATE_TO, TEMPLATE_VARS, WF_EVENTS, WF_MODULES } from './model.js'
@@ -140,7 +141,7 @@ workflowRouter.get('/config', requireRight('Setup', 'View'), async (_req, res) =
 })
 workflowRouter.patch(
   '/config',
-  requireSecurityAdmin,
+  requireAccess('system.setup-config', 'Edit', limitedTo(['Super Admin', 'Admin'])),
   validate({
     body: z.object({
       moduleOwners: z.record(z.enum(WF_MODULES), z.string()).optional(),
@@ -152,7 +153,7 @@ workflowRouter.patch(
     res.json(await svc.updateConfig(req.valid.body))
   },
 )
-workflowRouter.post('/escalations/run', requireSecurityAdmin, async (_req, res) => {
+workflowRouter.post('/escalations/run', requireAccess('system.setup-config', 'Edit', limitedTo(['Super Admin', 'Admin'])), async (_req, res) => {
   res.json(await svc.runEscalations())
 })
 

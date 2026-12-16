@@ -1,4 +1,6 @@
 import { Router } from 'express'
+import { moduleRight } from '../access/enforce.js'
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import rateLimit from 'express-rate-limit'
 import { z } from 'zod'
 import { env } from '../../config/env.js'
@@ -6,9 +8,8 @@ import { forbidden, notFound } from '../../lib/errors.js'
 import { escapeRegex, paginate, paginationQuery } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { authenticate } from '../../middleware/auth.js'
-import { blockFranchisee, requireRight, requireRole } from '../../middleware/rbac.js'
+import { blockFranchisee, requireRight } from '../../middleware/rbac.js'
 import { audit } from '../audit/service.js'
-import { canIn } from '../rbac/service.js'
 import { ENTITY_TYPES, PARENT_KINDS, TIERS } from '../franchises/model.js'
 import { sendCsv } from '../projects/common.js'
 import { IN_PROGRESS_STAGES, NETREG_METHODS, NETREG_STAGES, NetworkRegistration, type NetRegDoc_ } from './model.js'
@@ -130,7 +131,7 @@ netregRouter.get('/export.csv', requireRight('Franchise', 'Export'), validate({ 
 /** `?unmask=1` (Franchise › Edit, audited) returns PAN and bank account in full for editing; Aadhaar is only ever the last 4. */
 netregRouter.get('/:id', requireRight('Franchise', 'View'), validate({ query: z.object({ unmask: z.enum(['0', '1']).optional() }) }), async (req, res) => {
   const unmask = req.valid.query.unmask === '1'
-  if (unmask && !(await canIn('Franchise', 'Edit', req.auth!.role))) throw forbidden(`Your role (${req.auth!.role}) cannot see unmasked registration details.`, 'FORBIDDEN', { module: 'Franchise', action: 'Edit' })
+  if (unmask && !(await moduleRight(req.auth!, 'Franchise', 'Edit'))) throw forbidden(`Your role (${req.auth!.role}) cannot see unmasked registration details.`, 'FORBIDDEN', { module: 'Franchise', action: 'Edit' })
   const r = await NetworkRegistration.findOne({ regId: p(req.params.id) }, NO_TOKEN).lean()
   if (!r) throw notFound('Registration')
   if (unmask) await audit({ category: 'security', entity: 'NetworkRegistration', ref: r.regId, action: 'Sensitive registration fields viewed (PAN, bank account)' })
@@ -164,7 +165,7 @@ netregRouter.post('/:id/verify-docs', requireRight('Franchise', 'Edit'), async (
 netregRouter.post('/:id/submit', requireRight('Franchise', 'Edit'), async (req, res) => {
   res.json(await svc.submitRegistration(p(req.params.id)))
 })
-const approver = [requireRole('Super Admin', 'Admin'), requireRight('Franchise', 'Approve')] as const
+const approver = [requireAccess('franchise.network-final-approval', 'Approve', limitedTo(['Super Admin', 'Admin'])), requireRight('Franchise', 'Approve')] as const
 netregRouter.post('/:id/approve', ...approver, validate({ body: z.object({ remark: z.string().trim().max(300).optional() }).strict() }), async (req, res) => {
   res.json(await svc.decideRegistration(p(req.params.id), 'Approved', req.valid.body.remark ?? ''))
 })

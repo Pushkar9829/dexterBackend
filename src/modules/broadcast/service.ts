@@ -1,10 +1,9 @@
 import { env } from '../../config/env.js'
+import { moduleRight } from '../access/enforce.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
-import type { Role } from '../../config/constants.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { escapeRegex, textFilter } from '../../lib/pagination.js'
-import { canIn } from '../rbac/service.js'
 import { logger } from '../../lib/logger.js'
 import { pushProvider } from '../../providers/push.js'
 import { providers } from '../../providers/index.js'
@@ -158,7 +157,7 @@ export async function decideBroadcast(id: string, decision: 'Approve' | 'Reject'
 async function assertCanChangeSchedule(b: InstanceType<typeof Broadcast>) {
   if (b.status !== 'Scheduled' && b.status !== 'Approved') throw conflict(b.status === 'Published' ? 'Broadcast is already published' : `A ${b.status} broadcast cannot be rescheduled or cancelled`, 'INVALID_STATE')
   const a = currentActor()
-  if (b.createdBy !== a.userId && !(await canIn('Broadcast', 'Approve', a.role as Role))) throw forbidden('Only the author or a Broadcast approver can reschedule or cancel this broadcast', 'NOT_ALLOWED')
+  if (b.createdBy !== a.userId && !(await moduleRight(a, 'Broadcast', 'Approve'))) throw forbidden('Only the author or a Broadcast approver can reschedule or cancel this broadcast', 'NOT_ALLOWED')
 }
 
 /** Move the publish time. Only the time changes (content untouched), so the approval is kept and it stays Scheduled. */

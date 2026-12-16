@@ -16,6 +16,8 @@ export type AuthInfo = {
   sessionId: string
   employeeId?: string
   franchiseId?: string
+  /** Own-franchise data scope (RBAC phase 4; legacy: role Franchisee). Set by authenticate. */
+  ownFranchiseOnly?: boolean
 }
 
 declare module 'express-serve-static-core' {
@@ -72,8 +74,11 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
   }
   // sliding idle window (written at most every 15 s)
   if (Date.now() - new Date(s.lastSeenAt).getTime() > 15_000) await Session.updateOne({ sessionId: s.sessionId }, { lastSeenAt: new Date() })
-  req.auth = { userId: user.userId, name: user.name, role: user.role, email: user.email, sessionId: s.sessionId, employeeId: user.employeeId, franchiseId: user.franchiseId }
+  const who = { userId: user.userId, role: user.role, employeeId: user.employeeId }
+  const { ownFranchiseOnly: scoped } = await import('../modules/access/enforce.js')
+  const ownFranchiseOnly = await scoped(who)
+  req.auth = { userId: user.userId, name: user.name, role: user.role, email: user.email, sessionId: s.sessionId, employeeId: user.employeeId, franchiseId: user.franchiseId, ownFranchiseOnly }
   const ctx = getContext()
-  if (ctx) ctx.actor = { userId: user.userId, name: user.name, role: user.role, employeeId: user.employeeId, franchiseId: user.franchiseId }
+  if (ctx) ctx.actor = { userId: user.userId, name: user.name, role: user.role, employeeId: user.employeeId, franchiseId: user.franchiseId, ownFranchiseOnly }
   next()
 }

@@ -3,7 +3,7 @@
 // Every module names its LEGACY source — the check the server makes today — so the first-boot migration can build
 // the new grants with exactly today's effective access (parity), and the parity test can compare both engines.
 // See docs/access-control-design.md.
-import { ACTIONS, type Action, type AppModule, type MasterAccess, type Role } from '../../config/constants.js'
+import { ACTIONS, ROLES, type Action, type AppModule, type MasterAccess, type Role } from '../../config/constants.js'
 import { OPS_ACTIONS, type OpsAction, type OpsModule } from '../rbac/defaults.js'
 
 /**
@@ -83,6 +83,16 @@ const MOD_ACTIONS = [...ACTIONS] as AccessAction[]
 const OPS_ACTS = [...OPS_ACTIONS] as AccessAction[]
 const SA_ADMIN: Role[] = ['Super Admin', 'Admin']
 const PRIVACY_OFFICERS: Role[] = ['Super Admin', 'Admin', 'Legal Team']
+// phase 4: role lists of the former hard-coded checks (requireRole / inline role comparisons), kept verbatim for parity
+const SUPPORT_DESK: Role[] = ['Super Admin', 'Admin', 'Sub-Admin']
+const PAYOUT_VIEWERS: Role[] = ['Super Admin', 'Admin', 'Sub-Admin', 'Finance Team', 'MIS Team']
+const PAYOUT_MAKERS: Role[] = ['Super Admin', 'Admin', 'Sub-Admin', 'Finance Team']
+const PAYOUT_CHECKERS: Role[] = ['Super Admin', 'Admin', 'Finance Team']
+const PROJECT_CRM: Role[] = ['Super Admin', 'Admin', 'Project Head', 'Project Team', 'Operations Team']
+const PROJECT_CLOSERS: Role[] = ['Super Admin', 'Admin', 'Project Head']
+const FINANCE_APPROVERS: Role[] = ['Super Admin', 'Admin', 'Finance Team']
+const ENTITY_REQUESTERS: Role[] = ROLES.filter((r) => !['Franchisee', 'Engineer', 'MIS Team'].includes(r))
+const RP_ROLL_READERS: Role[] = ['Super Admin', 'Admin', 'Sub-Admin', 'MIS Team', 'Operations Team']
 
 const mod = (key: string, section: SectionKey, label: string, module: AppModule, paths?: string[], description?: string): CatalogModule => ({
   key, section, label, actions: MOD_ACTIONS, legacy: { kind: 'module', module }, group: 'erp', paths, description,
@@ -112,7 +122,7 @@ export const CATALOG: CatalogModule[] = [
   mod('comm.tasks', 'communication', 'Tasks (team tasks, command centre)', 'Tasks', ['/tasks', '/tasks/command-center']),
   mod('comm.workflow-tasks', 'communication', 'Workflow tasks', 'Tasks', ['/work-management/workflow-tasks']),
   open('comm.mobile-demo', 'communication', 'Mobile app (demo)', 'staff', ['View'], ['/mobile']),
-  roles('comm.support-desk', 'communication', 'Support desk (tickets of others)', { View: ['Super Admin', 'Admin', 'Sub-Admin'], Edit: ['Super Admin', 'Admin', 'Sub-Admin'], Close: ['Super Admin', 'Admin', 'Sub-Admin'] }, ['/support']),
+  roles('comm.support-desk', 'communication', 'Support desk (tickets of others)', { View: SUPPORT_DESK, Edit: SUPPORT_DESK, Close: SUPPORT_DESK, Assign: SUPPORT_DESK, Export: SUPPORT_DESK }, ['/support'], 'Desk staff see every ticket and internal notes; Edit = may be the assignee of a ticket.'),
 
   // ── Franchise Network ──
   mod('franchise.master', 'franchise', 'Franchise master data', 'Franchise', ['/franchise']),
@@ -120,7 +130,12 @@ export const CATALOG: CatalogModule[] = [
   mod('franchise.kyc', 'franchise', 'KYC', 'Onboarding', ['/kyc']),
   roles('franchise.uploads', 'franchise', 'Franchise uploads (app photos / KYC review)', { View: ['Super Admin', 'Admin', 'Sub-Admin', 'Operations Team'], Verify: ['Super Admin', 'Admin', 'Sub-Admin', 'Operations Team'] }, ['/operations/franchise-uploads']),
   mod('franchise.transfers', 'franchise', 'Franchise mapping / transfers', 'Franchise', ['/franchise/transfers']),
-  roles('franchise.transfer-final-approval', 'franchise', 'Transfer final approval', { Approve: ['Super Admin'] }),
+  roles('franchise.transfer-final-approval', 'franchise', 'Final approval: transfers, exits, mapping changes', { Approve: ['Super Admin'], Control: ['Super Admin'] }, undefined, 'Approve = transfer / exit / mapping-change final approval; Control = transfer NOC override.'),
+  roles('franchise.network-final-approval', 'franchise', 'Network registration decision (approve / return / reject)', { Approve: SA_ADMIN }),
+  roles('franchise.mapping-requests', 'franchise', 'Franchise mapping change requests (raise)', { Raise: SA_ADMIN }, undefined, 'The decision is Final approval · Approve (franchise.transfer-final-approval).'),
+  roles('franchise.entity-requests', 'franchise', 'Entity type change requests', { Raise: ENTITY_REQUESTERS, Approve: SA_ADMIN }, undefined, 'Raise also needs Franchise master data · Edit.'),
+  roles('franchise.staff-remap-requests', 'franchise', 'Staff / team mapping change requests (decision)', { Approve: SA_ADMIN }, undefined, 'Raise needs Master data overview · View (full Master Data access).'),
+  roles('franchise.bank-account', 'franchise', 'Franchise bank account number (unmasked)', { View: ['Super Admin', 'Admin', 'Finance Team'] }),
   mod('franchise.exits', 'franchise', 'Franchise exits', 'Franchise', ['/franchise/exits']),
   mod('franchise.network-registrations', 'franchise', 'Network registrations', 'Franchise'),
 
@@ -134,7 +149,9 @@ export const CATALOG: CatalogModule[] = [
   },
   { key: 'projects.site-creation', section: 'projects', label: 'Site master creation (onboarding step)', group: 'project', actions: ['Create'], legacy: { kind: 'install', map: { Create: 'CreateSite' } } },
   mod('projects.apna-app', 'projects', 'Apna App registration', 'Franchise', ['/franchise/apna-app']),
-  roles('projects.site-closure', 'projects', 'Site Closure & FNF', { View: SA_ADMIN, Create: SA_ADMIN, Edit: SA_ADMIN, Approve: SA_ADMIN, Close: SA_ADMIN }, ['/projects/site-closure']),
+  roles('projects.site-closure', 'projects', 'Site Closure & FNF', { View: SA_ADMIN, Create: SA_ADMIN, Edit: SA_ADMIN, Approve: SA_ADMIN, Close: SA_ADMIN }, ['/projects/site-closure'], 'Approve = final closure approval. Lists / FNF edits follow Franchise / Finance module rights.'),
+  roles('projects.crm-desk', 'projects', 'Project CRM desk (project edits, ownership changes)', { Edit: PROJECT_CRM, Assign: PROJECT_CRM }),
+  roles('projects.project-lifecycle', 'projects', 'Close / archive / restore projects', { Close: PROJECT_CLOSERS, Control: PROJECT_CLOSERS }, undefined, 'Close = close or archive; Control = restore.'),
   roles('projects.atm-audit-trail', 'projects', 'ATM audit trail', { View: SA_ADMIN, Download: SA_ADMIN }, ['/governance/atm-audit-trail']),
 
   // ── Operations (Operations permission matrix, §17) ──
@@ -154,6 +171,7 @@ export const CATALOG: CatalogModule[] = [
   ops('ops.calling', 'operations', 'Calling Module', 'Calling', ['/operations/calling']),
   ops('ops.penalty', 'operations', 'Non-TXN Sites & Penalty', 'Penalty', ['/operations/non-txn']),
   ops('ops.dms', 'operations', 'DMS Database', 'DMS', ['/operations/dms'], undefined, ['web', 'franchiseApp']),
+  roles('ops.complaints-assigned', 'operations', 'Complaints assigned to me (engineer queue)', { View: ['Engineer'], Process: ['Engineer'] }, undefined, 'Without Complaints · View the user only sees and works the complaints assigned to them.'),
   roles('ops.dms-admin', 'operations', 'DMS Database edits (add / edit / delete / upload / report mail)', { Create: SA_ADMIN, Edit: SA_ADMIN, Delete: SA_ADMIN, Import: SA_ADMIN }),
   ops('ops.complaints', 'operations', 'Complaints', 'Complaint', ['/operations/complaints'], undefined, ['web', 'franchiseApp', 'fieldApp']),
   mod('ops.complaints-dashboard', 'operations', 'Complaints operations dashboard', 'Complaints', ['/operations/complaints/operations']),
@@ -166,7 +184,12 @@ export const CATALOG: CatalogModule[] = [
   mod('finance.clf', 'finance', 'Cash Loading Funds (CLF)', 'Finance', ['/finance/clf']),
   mod('finance.gst', 'finance', 'GST', 'Finance', ['/finance/gst']),
   mod('finance.account-management', 'finance', 'Account Management (settlement bank, payout account)', 'Finance', ['/finance/account-management', '/finance/settlement-bank', '/finance/settlement-account', '/finance/payout-account']),
-  roles('finance.payouts', 'finance', 'Payouts (read)', { View: ['Super Admin', 'Admin', 'Sub-Admin', 'Finance Team', 'MIS Team'] }, ['/finance/payouts']),
+  roles('finance.payouts', 'finance', 'Payouts', { View: PAYOUT_VIEWERS, Create: PAYOUT_MAKERS, Edit: PAYOUT_MAKERS, Approve: PAYOUT_CHECKERS }, ['/finance/payouts'], 'Also needs the baseline action right (legacy ceiling).'),
+  roles('finance.payout-rules', 'finance', 'Payout rule sign-off', { Approve: PAYOUT_CHECKERS }),
+  roles('finance.payout-large-adjustment', 'finance', 'Approve payout adjustments above the threshold', { Approve: SA_ADMIN }),
+  roles('finance.approval-chain', 'finance', 'Finance approval chain (who verifies / approves)', { Edit: SA_ADMIN }),
+  roles('finance.period-lock', 'finance', 'Finance period close / reopen', { Close: SA_ADMIN, Control: ['Super Admin'] }, undefined, 'Close = close a period (also needs Finance · Approve); Control = reopen.'),
+  roles('finance.data-scopes', 'finance', 'Finance data scopes (per user)', { View: SA_ADMIN, Edit: SA_ADMIN }),
   mod('finance.tds-compliance', 'finance', 'TDS compliance', 'Finance', ['/finance/tds-compliance']),
   mod('finance.hr-payments', 'finance', 'HR Payments', 'Finance', ['/finance/hr-payments']),
   mod('finance.overage', 'finance', 'Overage / Shortage Payment', 'Finance', ['/finance/overage-payments']),
@@ -178,6 +201,7 @@ export const CATALOG: CatalogModule[] = [
   mod('legal.fm-checks', 'legal', 'FM checks (cheques)', 'Legal', ['/legal/fm-checks']),
   mod('legal.other-documents', 'legal', 'Other legal documents', 'Legal', ['/legal/other-documents']),
   mod('legal.pvc', 'legal', 'Police Verification Report (PVC)', 'Legal', ['/legal/pvc']),
+  roles('legal.pvc-policy', 'legal', 'PVC compliance policy (edit)', { Edit: SA_ADMIN }),
   open('legal.my-pvc', 'legal', 'My PVC (own record)', 'all', ['View', 'Upload']),
 
   // ── MIS & Reports ──
@@ -190,10 +214,13 @@ export const CATALOG: CatalogModule[] = [
   mod('hr.attendance', 'hr', 'Attendance', 'HRMS', ['/hrms/attendance']),
   mod('hr.leave', 'hr', 'Leave', 'HRMS', ['/hrms/leave']),
   mod('hr.expenses', 'hr', 'Expenses', 'HRMS', ['/hrms/expenses']),
+  roles('hr.expense-admin-stage', 'hr', 'Expense claims: Admin stage sign-off', { Approve: SA_ADMIN }),
+  roles('hr.expense-finance-stage', 'hr', 'Expense claims: Finance stage sign-off', { Approve: FINANCE_APPROVERS }),
 
   // ── Identity & Access ──
   mod('identity.user-accounts', 'identity', 'User accounts (list / create / edit)', 'Users', ['/governance/users-access']),
-  roles('identity.user-security', 'identity', 'Account security (block, unlock, disable, MFA / password reset)', { View: SA_ADMIN, Edit: SA_ADMIN, Control: SA_ADMIN }),
+  roles('identity.user-security', 'identity', 'Account security (block, unlock, disable, MFA / password reset)', { View: SA_ADMIN, Edit: SA_ADMIN, Control: SA_ADMIN }, undefined, 'Control = disable / enable / block / unblock / unlock; Edit = MFA / password reset, privileged fields and sign-in contact changes.'),
+  roles('identity.admin-accounts', 'identity', 'Administrative accounts (give the Admin role, edit Admin accounts)', { Edit: SA_ADMIN }, undefined, 'The Super Admin account itself stays protected (transfer only).'),
   roles('identity.roles', 'identity', 'Roles & permissions (view)', { View: SA_ADMIN, Export: SA_ADMIN }, ['/governance/roles', '/governance/access']),
   {
     key: 'identity.manage-permissions', section: 'identity', label: 'Access Control › Manage permissions', group: 'access', actions: ['Control'], legacy: { kind: 'none' },
@@ -216,8 +243,13 @@ export const CATALOG: CatalogModule[] = [
   master('system.master-accounts', 'system', 'Master data: account mapping', ['finance'], ['/master-data/accounts']),
   master('system.master-legal', 'system', 'Master data: legal tracking', ['legal'], ['/master-data/legal-tracking']),
   master('system.categories', 'system', 'Categories (dropdown masters)', []),
+  master('system.master-funding', 'system', 'Master data: funding type change', ['project', 'finance']),
+  roles('system.master-columns', 'system', 'Master data columns (custom / hidden)', { Edit: SA_ADMIN }),
   mod('system.setup', 'system', 'Setup', 'Setup', ['/setup']),
-  roles('system.setup-config', 'system', 'SLA rules / escalation / org units (edit)', { Edit: SA_ADMIN }),
+  roles('system.setup-config', 'system', 'Configuration edits (SLA rules, escalation, org units, workflow config, run escalations)', { Edit: SA_ADMIN }),
+  roles('system.schedulers', 'system', 'Run schedulers now (broadcast, mail)', { Control: SA_ADMIN }),
+  roles('system.all-documents', 'system', 'Every stored document (security administration)', { Download: SA_ADMIN }, undefined, 'Other users open a document through the right of the module that owns it.'),
+  roles('system.rp-roll-documents', 'system', 'RP roll documents (extra readers)', { Download: RP_ROLL_READERS }),
   mod('system.ops-masters', 'system', 'Operations master data', 'Setup', ['/operations/masters', '/operations/complaint-master']),
   roles('system.company-settings', 'system', 'Company settings', { View: 'staff', Edit: SA_ADMIN }, ['/finance/company-settings']),
   roles('system.security-policy', 'system', 'Security policy', { View: SA_ADMIN, Edit: SA_ADMIN }, ['/governance/security-admin']),
@@ -225,6 +257,7 @@ export const CATALOG: CatalogModule[] = [
 
   // ── Data Privacy (DPDP) ──
   roles('privacy.compliance', 'privacy', 'DPDP compliance', { View: PRIVACY_OFFICERS }, ['/governance/privacy', '/governance/compliance']),
+  roles('privacy.settings', 'privacy', 'Privacy settings (DPO, SLAs, breach recipients)', { Edit: SA_ADMIN }),
   roles('privacy.consent', 'privacy', 'Consent & notices', { View: PRIVACY_OFFICERS, Edit: PRIVACY_OFFICERS }, ['/governance/privacy/consent']),
   roles('privacy.retention', 'privacy', 'Data retention & deletion', { View: PRIVACY_OFFICERS, Edit: PRIVACY_OFFICERS, Approve: PRIVACY_OFFICERS }, ['/governance/privacy/retention']),
   roles('privacy.vendors', 'privacy', 'Vendors & processors', { View: PRIVACY_OFFICERS, Create: PRIVACY_OFFICERS, Edit: PRIVACY_OFFICERS }, ['/governance/privacy/vendors']),

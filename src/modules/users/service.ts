@@ -1,4 +1,5 @@
 import { randomInt } from 'node:crypto'
+import { allowed } from '../access/enforce.js'
 import type { Role } from '../../config/constants.js'
 import { nextId } from '../../db/counter.js'
 import { afterCommit, sess, withTransaction } from '../../db/transaction.js'
@@ -28,11 +29,12 @@ export function temporaryPassword() {
 }
 
 const PRIVILEGED: Role[] = ['Super Admin', 'Admin']
-function assertCanAssignRole(role: Role) {
+async function assertCanAssignRole(role: Role) {
   const actor = currentActor()
   // RBAC phase 1: exactly one Super Admin — the role moves only by the OTP-confirmed transfer (/access/super-admin/transfer)
   if (role === 'Super Admin') throw forbidden('There is exactly one Super Admin. Use Identity & Access › Access control › Super Admin › Transfer.', 'SUPER_ADMIN_UNIQUE')
-  if (PRIVILEGED.includes(role) && !PRIVILEGED.includes(actor.role as Role)) throw forbidden('Only Super Admin / Admin can grant administrative roles', 'ROLE_ESCALATION')
+  // phase 4: giving an administrative role = identity.admin-accounts · Edit (legacy: Super Admin / Admin)
+  if (PRIVILEGED.includes(role) && !(await allowed(actor, 'identity.admin-accounts', 'Edit'))) throw forbidden('Only Super Admin / Admin can grant administrative roles', 'ROLE_ESCALATION')
 }
 
 async function assertFranchise(role: Role, franchiseId?: string) {
@@ -43,7 +45,7 @@ async function assertFranchise(role: Role, franchiseId?: string) {
 export type CreateUserInput = { name: string; email: string; mobile: string; role: Role; franchiseId?: string; employeeId?: string; mfaMethod?: MfaMethod; temporaryPassword?: string }
 
 export async function createUser(input: CreateUserInput) {
-  assertCanAssignRole(input.role)
+  await assertCanAssignRole(input.role)
   await assertFranchise(input.role, input.franchiseId)
   const temp = input.temporaryPassword ?? temporaryPassword()
   if (input.temporaryPassword) await preparePassword(temp, {}, await getSettings())
@@ -65,6 +67,7 @@ export type UpdateUserInput = Partial<Pick<UserDoc, 'name' | 'email' | 'mobile' 
 /** Fields only a security admin (Super Admin / Admin) may change on any account. */
 const PRIVILEGED_FIELDS = ['role', 'employeeId', 'franchiseId', 'mfaMethod'] as const
 const CONTACT_FIELDS = ['email', 'mobile'] as const
+/** Target account is administrative (Super Admin / Admin login role) — a property of the account, not a permission. */
 const isSecAdmin = (role: string) => PRIVILEGED.includes(role as Role)
 
 /**
@@ -86,19 +89,19 @@ export async function updateUser(userId: string, patch: UpdateUserInput) {
     const self = userId === actor.userId
     const changed = (k: keyof UpdateUserInput) => patch[k] !== undefined && patch[k] !== (u as unknown as Record<string, unknown>)[k]
     if (u.role === 'Super Admin' && actor.role !== 'Super Admin') throw forbidden('Only a Super Admin can edit a Super Admin account', 'ROLE_ESCALATION')
-    if (isSecAdmin(u.role) && !isSecAdmin(actor.role)) throw forbidden('Only Super Admin / Admin can edit an administrative account', 'ROLE_ESCALATION')
+    if (isSecAdmin(u.role) && !(await allowed(actor, 'identity.admin-accounts', 'Edit'))) throw forbidden('Only Super Admin / Admin can edit an administrative account', 'ROLE_ESCALATION')
     if (patch.role && patch.role !== u.role) {
       if (self) throw forbidden('You cannot change your own role', 'SELF_ROLE_CHANGE')
       assertNotProtectedSuperAdmin(u, 'demoted')
       // RBAC phase 1: role changes are permission management — Super Admin, or a user granted Manage permissions
       if (!(await actorIsPermissionAdmin())) throw forbidden('Only the Super Admin (or a user granted Access Control › Manage permissions) can change roles.', 'PERMISSION_ADMIN_REQUIRED')
-      assertCanAssignRole(patch.role)
+      await assertCanAssignRole(patch.role)
     }
     if (self && changed('employeeId')) throw forbidden('You cannot change your own employee link', 'SELF_EMPLOYEE_CHANGE')
     const privileged = PRIVILEGED_FIELDS.filter((k) => changed(k))
-    if (privileged.length && !isSecAdmin(actor.role)) throw forbidden(`Only Super Admin / Admin can change ${privileged.join(', ')}`, 'PRIVILEGED_FIELD')
+    if (privileged.length && !(await allowed(actor, 'identity.user-security', 'Edit'))) throw forbidden(`Only Super Admin / Admin can change ${privileged.join(', ')}`, 'PRIVILEGED_FIELD')
     const contact = CONTACT_FIELDS.filter((k) => changed(k))
-    if (contact.length && !isSecAdmin(actor.role)) throw forbidden('Only Super Admin / Admin can change a sign-in email / mobile', 'CONTACT_CHANGE_RESTRICTED')
+    if (contact.length && !(await allowed(actor, 'identity.user-security', 'Edit'))) throw forbidden('Only Super Admin / Admin can change a sign-in email / mobile', 'CONTACT_CHANGE_RESTRICTED')
     if (changed('employeeId') && patch.employeeId) {
       if (!(await Employee.findOne({ employeeId: patch.employeeId }, { _id: 1 }, sess()).lean())) throw badRequest('Employee not found', undefined, 'EMPLOYEE_NOT_FOUND')
       if (await User.findOne({ employeeId: patch.employeeId, userId: { $ne: userId } }, { _id: 1 }, sess()).lean()) throw conflict('That employee is already linked to another login', 'EMPLOYEE_LINKED')

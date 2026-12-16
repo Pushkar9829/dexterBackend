@@ -6,10 +6,11 @@
 //   GET    /reminders           Task-department reminders (newest first)                            — Master Data 'full'
 //   POST   /reminders           send reminders for pending work (toUserId preferred; importKey = one-time browser import) — Master Data 'full'
 //   GET    /drafts              my drafts; GET/PUT/DELETE /drafts/:key one draft (per user)          — any Master Data part
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { Router, type Request } from 'express'
 import { z } from 'zod'
 import { validate } from '../../lib/validate.js'
-import { requireAction, requireMasterAccess, requireSecurityAdmin } from '../../middleware/rbac.js'
+import { requireAction, requireMasterAccess } from '../../middleware/rbac.js'
 import { DEPARTMENTS } from './model.js'
 import * as svc from './service.js'
 
@@ -34,7 +35,7 @@ const columnsBody = z
   })
   .strict()
   .refine((b) => b.custom || b.hidden, 'Send custom and/or hidden')
-siteMetaRouter.put('/columns', requireSecurityAdmin, validate({ body: columnsBody }), async (req, res) => {
+siteMetaRouter.put('/columns', requireAccess('system.master-columns', 'Edit', limitedTo(['Super Admin', 'Admin'])), validate({ body: columnsBody }), async (req, res) => {
   const cfg = await svc.saveColumns(req.valid.body)
   res.json({ custom: cfg.custom, hidden: cfg.hidden, stuckDays: cfg.stuckDays })
 })

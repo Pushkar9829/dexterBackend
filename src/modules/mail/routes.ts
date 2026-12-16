@@ -1,9 +1,10 @@
 import { Router } from 'express'
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
 import { paginationQuery } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
-import { requireRight, requireRole } from '../../middleware/rbac.js'
+import { requireRight } from '../../middleware/rbac.js'
 import { MAIL_PRIORITIES, MAIL_STATUSES, MailMessage } from './model.js'
 import * as svc from './service.js'
 
@@ -58,7 +59,7 @@ mailRouter.post('/send', requireRight('Email', 'Create'), validate({ body: compo
   const { draftId, ...rest } = req.valid.body
   res.status(201).json(await svc.send(draftId ?? null, rest))
 })
-mailRouter.post('/run-scheduler', requireRole('Super Admin', 'Admin'), async (_req, res) => {
+mailRouter.post('/run-scheduler', requireAccess('system.schedulers', 'Control', limitedTo(['Super Admin', 'Admin'])), async (_req, res) => {
   res.json(await svc.deliverDue())
 })
 mailRouter.patch('/:id', requireRight('Email', 'Edit'), validate({ body: z.object({ read: z.boolean(), starred: z.boolean(), archived: z.boolean(), status: z.enum(MAIL_STATUSES), priority: z.enum(MAIL_PRIORITIES), link: zLink.nullable(), followUp: z.boolean(), followUpAt: z.string().datetime({ offset: true }).nullable(), assignedTo: z.string().trim().min(1).max(40).nullable() }).partial().strict() }), async (req, res) => {

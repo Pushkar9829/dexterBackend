@@ -1,10 +1,11 @@
 import { Router } from 'express'
+import { limitedTo, requireAccess } from '../access/enforce.js'
 import { z } from 'zod'
 import { ROLES } from '../../config/constants.js'
 import { notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
-import { requireRight, requireRole } from '../../middleware/rbac.js'
+import { requireRight } from '../../middleware/rbac.js'
 import { franchiseeOnly, sendCsv } from '../projects/common.js'
 import { BROADCAST_PRIORITIES, BROADCAST_STATUSES, Broadcast, BroadcastDelivery, CHANNELS, PushCampaign } from './model.js'
 import * as svc from './service.js'
@@ -67,7 +68,7 @@ broadcastRouter.get('/export.csv', requireRight('Broadcast', 'View'), validate({
   const rows = await Broadcast.find(svc.listFilter(q), { history: 0 }).sort(q.sort ?? 'broadcastId').lean()
   sendCsv(res, 'broadcasts', ['ID', 'Title', 'Type', 'Audience', 'Recipients', 'Priority', 'Status', 'Publish', 'Scheduled for', 'Published at', 'Channels', 'Ack required', 'Created by'], rows.map((b) => [b.broadcastId, b.title, b.type, b.audienceLabel, b.recipientsCount, b.priority, b.status, b.publishType, b.scheduledFor, b.publishedAt, b.channels.join(' | '), b.ackRequired ? 'Yes' : 'No', b.createdByName]))
 })
-broadcastRouter.post('/run-scheduler', requireRole('Super Admin', 'Admin'), async (_req, res) => {
+broadcastRouter.post('/run-scheduler', requireAccess('system.schedulers', 'Control', limitedTo(['Super Admin', 'Admin'])), async (_req, res) => {
   res.json(await svc.publishDue())
 })
 

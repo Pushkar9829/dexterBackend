@@ -1,4 +1,5 @@
 import { Router, type Request } from 'express'
+import { assignedComplaintsOnly } from '../access/enforce.js'
 import { z } from 'zod'
 import { nextSeq } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
@@ -73,7 +74,7 @@ const OPEN_FILTER = { $or: [{ kind: 'task', done: { $ne: true } }, { kind: 'visi
 
 /** Engineers work their own complaints only: the complaint ids they may see (null = no restriction). */
 async function engineerScope(req: Request): Promise<string[] | null> {
-  if (req.auth!.role !== 'Engineer') return null
+  if (!(await assignedComplaintsOnly(req.auth))) return null
   const own = await Complaint.find({ owner: req.auth!.employeeId ?? '__none__' }, { complaintId: 1 }).lean()
   return own.map((c) => c.complaintId)
 }

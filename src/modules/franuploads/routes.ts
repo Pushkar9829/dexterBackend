@@ -1,4 +1,5 @@
 import { Router, type Request } from 'express'
+import { allowed } from '../access/enforce.js'
 import { z } from 'zod'
 import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
@@ -17,16 +18,17 @@ const HIDE = { _id: 0 } as const
 
 /** Staff who verify franchise uploads: CRM (Sub-Admin), Operations, Admin, Super Admin. */
 export const UPLOAD_REVIEWERS = ['Super Admin', 'Admin', 'Sub-Admin', 'Operations Team'] as const
-const isReviewer = (req: Request) => (UPLOAD_REVIEWERS as readonly string[]).includes(req.auth?.role ?? '')
-function canSee(req: Request) {
-  if (!isFranchisee(req) && !isReviewer(req)) throw forbidden(`Your role (${req.auth?.role}) cannot view franchise uploads.`, 'FORBIDDEN')
+/** Phase 4: catalogue key franchise.uploads (View / Verify; legacy rule: UPLOAD_REVIEWERS). */
+const isReviewer = (req: Request, action: 'View' | 'Verify' = 'View') => !!req.auth && allowed(req.auth, 'franchise.uploads', action)
+async function canSee(req: Request) {
+  if (!isFranchisee(req) && !(await isReviewer(req))) throw forbidden(`Your role (${req.auth?.role}) cannot view franchise uploads.`, 'FORBIDDEN')
 }
 
 franchiseUploadsRouter.get(
   '/',
   validate({ query: paginationQuery.extend({ status: z.enum(UPLOAD_STATUSES).optional(), kind: z.enum(UPLOAD_KINDS).optional(), frId: z.string().optional(), siteId: z.string().optional() }) }),
   async (req, res) => {
-    canSee(req)
+    await canSee(req)
     const q = req.valid.query
     const f = { ...pickFilters(q, ['status', 'kind', 'frId', 'siteId']), ...textFilter(q.q, ['uploadId', 'title', 'category', 'franchiseName', 'atmId', 'siteId', 'docType']), ...frScope(req) }
     res.json(await paginate(FranchiseUpload, f, q, { defaultSort: '-uploadedAt', projection: HIDE }))
@@ -34,7 +36,7 @@ franchiseUploadsRouter.get(
 )
 
 franchiseUploadsRouter.get('/:uploadId', async (req, res) => {
-  canSee(req)
+  await canSee(req)
   const u = await FranchiseUpload.findOne({ uploadId: String(req.params.uploadId) }, HIDE).lean()
   assertVisible(req, u, 'Upload')
   res.json(u)
@@ -96,7 +98,7 @@ franchiseUploadsRouter.post(
   '/:uploadId/review',
   validate({ body: z.object({ decision: z.enum(['Approved', 'Rejected']), remark: z.string().trim().max(500).default('') }).refine((b) => b.decision === 'Approved' || b.remark.length >= 3, { path: ['remark'], message: 'A reason is required to reject' }) }),
   async (req, res) => {
-    if (!isReviewer(req)) throw forbidden(`Your role (${req.auth?.role}) cannot verify franchise uploads.`, 'FORBIDDEN')
+    if (!(await isReviewer(req, 'Verify'))) throw forbidden(`Your role (${req.auth?.role}) cannot verify franchise uploads.`, 'FORBIDDEN')
     const { decision, remark } = req.valid.body
     const actor = currentActor()
     const out = await withTransaction(async () => {

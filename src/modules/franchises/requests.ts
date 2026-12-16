@@ -8,6 +8,7 @@
 //   entity       raise: Franchise › Edit (not Engineer / MIS Team)   decide: Admin / Super Admin
 //   staff-remap  raise: Master Data full access (Admin, Project Head, Super Admin)   decide: Admin / Super Admin
 //   view         Franchise › View (staff-remap also: any Master Data access)
+import { allowed, moduleRight } from '../access/enforce.js'
 import type { Request } from 'express'
 import { Router } from 'express'
 import mongoose, { Schema } from 'mongoose'
@@ -20,7 +21,6 @@ import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { escapeRegex, paginationQuery } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { audit } from '../audit/service.js'
-import { canIn, masterAccessOf } from '../rbac/service.js'
 import { assertNotOwnRecord } from '../workflow/service.js'
 import { ENTITY_TYPES, Franchise, PARENT_KINDS, TIERS, type EntityType, type ParentRef, type Tier } from './model.js'
 import { FranchiseDocument } from './profile.js'
@@ -86,17 +86,20 @@ ChangeRequestSchema.index({ type: 1, status: 1, requestedAt: -1 })
 export const FranchiseChangeRequest = mongoose.model<ChangeRequestDoc>('FranchiseChangeRequest', ChangeRequestSchema, 'franchise_change_requests')
 
 // ── rights ──────────────────────────────────────────────────────────────
-const isAdmin = (r: string) => r === 'Admin' || r === 'Super Admin'
-export async function rightsFor(type: RequestType, role: Role) {
-  const frView = await canIn('Franchise', 'View', role)
-  if (type === 'mapping') return { view: frView, raise: isAdmin(role), decide: role === 'Super Admin' }
-  if (type === 'entity') return { view: frView, raise: (await canIn('Franchise', 'Edit', role)) && !['Franchisee', 'Engineer', 'MIS Team'].includes(role), decide: isAdmin(role) }
-  const ma = await masterAccessOf(role)
-  return { view: frView || ma !== 'none', raise: ma === 'full', decide: isAdmin(role) }
+// phase 4: catalogue keys franchise.mapping-requests / franchise.entity-requests / franchise.staff-remap-requests
+// (legacy rules verbatim: mapping raised by Super Admin / Admin, decided by Super Admin; entity type raised with
+// Franchise Edit by staff other than Engineer / MIS Team, decided by Super Admin / Admin; staff remap viewed with
+// Franchise View or any Master Data access, raised with full Master Data access, decided by Super Admin / Admin).
+type Who = NonNullable<Request['auth']>
+export async function rightsFor(type: RequestType, who: Who) {
+  const frView = await moduleRight(who, 'Franchise', 'View')
+  if (type === 'mapping') return { view: frView, raise: await allowed(who, 'franchise.mapping-requests', 'Raise'), decide: await allowed(who, 'franchise.transfer-final-approval', 'Approve') }
+  if (type === 'entity') return { view: frView, raise: (await moduleRight(who, 'Franchise', 'Edit')) && (await allowed(who, 'franchise.entity-requests', 'Raise')), decide: await allowed(who, 'franchise.entity-requests', 'Approve') }
+  return { view: frView || (await allowed(who, 'projects.site-master', 'View')), raise: await allowed(who, 'system.master-overview', 'View'), decide: await allowed(who, 'franchise.staff-remap-requests', 'Approve') }
 }
-async function viewableTypes(role: Role): Promise<RequestType[]> {
+async function viewableTypes(who: Who): Promise<RequestType[]> {
   const out: RequestType[] = []
-  for (const t of REQUEST_TYPES) if ((await rightsFor(t, role)).view) out.push(t)
+  for (const t of REQUEST_TYPES) if ((await rightsFor(t, who)).view) out.push(t)
   return out
 }
 
@@ -145,11 +148,11 @@ export async function raiseRequest(frId: string, input: RaiseInput) {
   })
 }
 
-export async function decideRequest(requestId: string, approve: boolean, remark: string | undefined, role: Role) {
+export async function decideRequest(requestId: string, approve: boolean, remark: string | undefined, who: Who) {
   return withTransaction(async () => {
     const r = await FranchiseChangeRequest.findOne({ requestId }, null, sess())
     if (!r) throw notFound('Change request')
-    if (!(await rightsFor(r.type, role)).decide) throw forbidden(r.type === 'mapping' ? 'Mapping changes are approved by Super Admin only.' : 'Only Admin / Super Admin can decide this request.', 'FORBIDDEN', { type: r.type })
+    if (!(await rightsFor(r.type, who)).decide) throw forbidden(r.type === 'mapping' ? 'Mapping changes are approved by Super Admin only.' : 'Only Admin / Super Admin can decide this request.', 'FORBIDDEN', { type: r.type })
     if (r.status !== 'Pending') throw conflict(`This request is already ${r.status}`, 'ALREADY_DECIDED', { status: r.status })
     assertNotOwnRecord({ requestedBy: r.requestedBy?.userId }, 'a change request')
     const by = me()
@@ -192,12 +195,12 @@ export const raiseBody = z
 /** POST /franchises/:frId/requests — raise (rights checked per type). */
 export async function raiseHandler(req: Request, res: import('express').Response) {
   const b = req.valid.body as z.infer<typeof raiseBody>
-  if (!(await rightsFor(b.type, role(req))).raise) throw forbidden(`Your role (${role(req)}) cannot raise a ${LABEL[b.type].toLowerCase()} request.`, 'FORBIDDEN', { type: b.type })
+  if (!(await rightsFor(b.type, req.auth!)).raise) throw forbidden(`Your role (${role(req)}) cannot raise a ${LABEL[b.type].toLowerCase()} request.`, 'FORBIDDEN', { type: b.type })
   res.status(201).json(await raiseRequest(String(req.params.frId), b))
 }
 /** GET /franchises/:frId/requests — this franchise's requests (types the role may view). */
 export async function listForFranchiseHandler(req: Request, res: import('express').Response) {
-  const types = await viewableTypes(role(req))
+  const types = await viewableTypes(req.auth!)
   const q = req.query as Record<string, string | undefined>
   const want = q.type && (REQUEST_TYPES as readonly string[]).includes(q.type) ? types.filter((t) => t === q.type) : types
   const items = await FranchiseChangeRequest.find({ frId: String(req.params.frId), type: { $in: want } }, { _id: 0 }).sort({ requestedAt: -1 }).limit(500).lean()
@@ -215,7 +218,7 @@ const queueQuery = paginationQuery.extend({
 export const franchiseRequestsRouter = Router()
 franchiseRequestsRouter.get('/', validate({ query: queueQuery }), async (req, res) => {
   const q = req.valid.query as z.infer<typeof queueQuery>
-  const types = await viewableTypes(role(req))
+  const types = await viewableTypes(req.auth!)
   if (q.type && !types.includes(q.type)) throw forbidden(`Your role (${role(req)}) cannot view ${LABEL[q.type].toLowerCase()} requests.`, 'FORBIDDEN', { type: q.type })
   if (!types.length) throw forbidden(`Your role (${role(req)}) cannot view franchise change requests.`)
   const rx = q.q ? new RegExp(escapeRegex(q.q), 'i') : null
@@ -239,17 +242,17 @@ franchiseRequestsRouter.get('/', validate({ query: queueQuery }), async (req, re
     c[a._id.status] = a.n
     c.total += a.n
   }
-  const rights = Object.fromEntries(await Promise.all(types.map(async (t) => [t, await rightsFor(t, role(req))]))) as Record<RequestType, { view: boolean; raise: boolean; decide: boolean }>
+  const rights = Object.fromEntries(await Promise.all(types.map(async (t) => [t, await rightsFor(t, req.auth!)]))) as Record<RequestType, { view: boolean; raise: boolean; decide: boolean }>
   res.json({ items, total, page: q.page, limit: q.limit, pages: Math.max(1, Math.ceil(total / q.limit)), counts, rights })
 })
 franchiseRequestsRouter.get('/:id', async (req, res) => {
   const r = await FranchiseChangeRequest.findOne({ requestId: String(req.params.id) }, { _id: 0 }).lean()
-  if (!r || !(await rightsFor(r.type, role(req))).view) throw notFound('Change request')
+  if (!r || !(await rightsFor(r.type, req.auth!)).view) throw notFound('Change request')
   res.json(r)
 })
 franchiseRequestsRouter.post('/:id/approve', validate({ body: z.object({ remark: z.string().trim().max(300).optional() }).strict() }), async (req, res) => {
-  res.json(await decideRequest(String(req.params.id), true, req.valid.body.remark, role(req)))
+  res.json(await decideRequest(String(req.params.id), true, req.valid.body.remark, req.auth!))
 })
 franchiseRequestsRouter.post('/:id/reject', validate({ body: z.object({ remark: z.string().trim().min(5, 'Enter a reason (at least 5 characters)').max(300) }).strict() }), async (req, res) => {
-  res.json(await decideRequest(String(req.params.id), false, req.valid.body.remark, role(req)))
+  res.json(await decideRequest(String(req.params.id), false, req.valid.body.remark, req.auth!))
 })

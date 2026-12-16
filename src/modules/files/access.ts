@@ -1,19 +1,21 @@
 // File download authorization (IDOR fix). A file is readable by:
-//  - its uploader, and security admins (Super Admin / Admin);
-//  - a Franchisee user: files of their own franchise only;
+//  - its uploader, and security admins (catalogue key system.all-documents · Download; legacy Super Admin / Admin);
+//  - a franchise user (own-franchise data scope): files of their own franchise only;
 //  - other staff: only with the right of the module that OWNS the file — resolved from the file's `entity`
 //    (set by the uploader, or bound when a record first references the file) and then its `purpose`.
 // Files of an unknown owner are readable by the uploader and security admins only.
+// Phase 4: every domain rule is a list of catalogue key + action alternatives (the owning module's keys), decided
+// through the ACCESS_ENGINE flag (enforce.ts allowed) — legacy mode answers exactly as before.
 import { randomBytes } from 'node:crypto'
 import type { Request } from 'express'
-import { SECURITY_ADMIN_ROLES, type Action, type AppModule, type Role } from '../../config/constants.js'
+import type { Action, AppModule, Role } from '../../config/constants.js'
 import { sess } from '../../db/transaction.js'
-import { opsAllowed } from '../opsperm/service.js'
+import { LEGACY_MODULE_KEY, LEGACY_OPS_KEY, type AccessAction } from '../access/catalog.js'
+import { allowed, ownFranchiseOnly } from '../access/enforce.js'
 import type { OpsModule } from '../rbac/defaults.js'
-import { canIn, masterAccessOf } from '../rbac/service.js'
 import { StoredFile, type FileDoc as StoredFileDoc } from './model.js'
 
-type Who = { role: Role; userId: string; employeeId?: string; franchiseId?: string }
+type Who = { role: Role; userId: string; employeeId?: string; franchiseId?: string; ownFranchiseOnly?: boolean }
 type Check = (w: Who) => Promise<boolean>
 
 /**
@@ -22,29 +24,24 @@ type Check = (w: Who) => Promise<boolean>
  * Create / Edit / Approve (the people who handle its records). `Approve` alone for HRMS (claimant = uploader).
  */
 const DOC_ACTIONS: Action[] = ['Download', 'Create', 'Edit', 'Approve']
+const key = (k: string, a: AccessAction): Check => (w) => allowed(w, k, a, `file ${k}/${a}`)
 const app = (module: AppModule, only?: Action): Check => async (w) => {
-  for (const a of only ? [only] : DOC_ACTIONS) if (await canIn(module, a, w.role)) return true
+  for (const a of only ? [only] : DOC_ACTIONS) if (await allowed(w, LEGACY_MODULE_KEY[module], a, `file ${module}/${a}`)) return true
   return false
 }
-const ops = (module: OpsModule): Check => (w) => opsAllowed({ role: w.role, employeeId: w.employeeId }, module, 'View')
-const master = (...parts: ('project' | 'finance' | 'legal')[]): Check => async (w) => {
-  const ma = await masterAccessOf(w.role)
-  return ma === 'full' || (ma !== 'none' && (parts.length === 0 || parts.includes(ma)))
-}
+const ops = (module: OpsModule): Check => key(LEGACY_OPS_KEY[module], 'View')
+/** Master Data: any level (projects.site-master) / a part (system.master-legal, system.master-project). */
+const master = (k: 'projects.site-master' | 'system.master-legal' | 'system.master-project'): Check => key(k, 'View')
 const any = (...checks: Check[]): Check => async (w) => {
   for (const c of checks) if (await c(w)) return true
   return false
 }
-const PAYOUT_VIEW: Role[] = ['Super Admin', 'Admin', 'Sub-Admin', 'Finance Team', 'MIS Team']
-/** Role list check (mirrors routes guarded by requireRole / opsGuard extra roles). */
-const roleIs = (...roles: string[]): Check => async (w) => roles.includes(w.role)
-const payout: Check = async (w) => PAYOUT_VIEW.includes(w.role)
 
 export type FileDomain = { name: string; check: Check }
 const D = {
-  finance: { name: 'Finance', check: any(app('Finance'), payout) },
-  legal: { name: 'Legal', check: any(app('Legal'), master('legal')) },
-  site: { name: 'Master Data', check: master() },
+  finance: { name: 'Finance', check: any(app('Finance'), key('finance.payouts', 'View')) },
+  legal: { name: 'Legal', check: any(app('Legal'), master('system.master-legal')) },
+  site: { name: 'Master Data', check: master('projects.site-master') },
   onboarding: { name: 'Onboarding', check: app('Onboarding') },
   franchise: { name: 'Franchise', check: app('Franchise') },
   hrms: { name: 'HRMS', check: app('HRMS', 'Approve') },
@@ -52,7 +49,7 @@ const D = {
   complaints: { name: 'Complaints', check: any(app('Complaints'), ops('Complaint')) },
   setup: { name: 'Setup', check: app('Setup') },
   broadcast: { name: 'Broadcast', check: app('Broadcast') },
-  projects: { name: 'Projects', check: any(master('project'), app('Reports')) },
+  projects: { name: 'Projects', check: any(master('system.master-project'), app('Reports')) },
   chargeback: { name: 'Chargeback Dispute', check: ops('Chargeback Dispute') },
   ftd: { name: 'Field Transaction Dispute', check: ops('Field Transaction Dispute') },
   tds: { name: 'TDS Letter', check: ops('TDS Letter') },
@@ -64,9 +61,9 @@ const D = {
   alf: { name: 'ALF', check: ops('ALF') },
   wlaIndent: { name: 'WLA Indent', check: ops('WLA Indent') }, // client spec 14.11.2026 WLA Indent documents
   txn: { name: 'Transaction Data', check: ops('Transaction Data') },
-  rpRolls: { name: 'RP Rolls', check: any(ops('MIS & Reports'), roleIs('MIS Team', 'Operations Team', 'Sub-Admin')) },
-  privacy: { name: 'Privacy (DPDP)', check: roleIs('Legal Team') }, // privacy officers; Super / Admin pass as security admins
-  franchiseUploads: { name: 'Franchise Uploads', check: roleIs('Sub-Admin', 'Operations Team') }, // CRM / Operations verify; Super / Admin pass as security admins
+  rpRolls: { name: 'RP Rolls', check: any(ops('MIS & Reports'), key('system.rp-roll-documents', 'Download')) },
+  privacy: { name: 'Privacy (DPDP)', check: key('privacy.grievances', 'View') }, // privacy officers
+  franchiseUploads: { name: 'Franchise Uploads', check: key('franchise.uploads', 'View') }, // CRM / Operations verify
 } satisfies Record<string, FileDomain>
 
 /** Owning entity (lower-case, as tagged on the file) → module right. */
@@ -129,13 +126,14 @@ export type FileAccess = { ok: true; via: string } | { ok: false; hide: boolean;
 /** Decide whether `w` may read `doc` (metadata, download, link). `hide` → answer 404 (do not confirm the id exists). */
 export async function fileAccess(doc: Pick<StoredFileDoc, 'entity' | 'purpose' | 'uploadedBy' | 'frId'>, w: Who): Promise<FileAccess> {
   if (doc.uploadedBy === w.userId) return { ok: true, via: 'uploader' }
-  if (w.role === 'Franchisee') return doc.frId && doc.frId === w.franchiseId ? { ok: true, via: 'own franchise' } : { ok: false, hide: true, reason: 'not your franchise' }
-  if (SECURITY_ADMIN_ROLES.includes(w.role)) return { ok: true, via: 'security admin' }
+  const own = w.ownFranchiseOnly ?? (await ownFranchiseOnly(w))
+  if (own) return doc.frId && doc.frId === w.franchiseId ? { ok: true, via: 'own franchise' } : { ok: false, hide: true, reason: 'not your franchise' }
+  if (await allowed(w, 'system.all-documents', 'Download', 'file all-documents')) return { ok: true, via: 'security admin' }
   const d = domainOf(doc)
   if (!d) return { ok: false, hide: true, reason: 'unknown owner — only the uploader and security admins' }
   return (await d.check(w)) ? { ok: true, via: d.name } : { ok: false, hide: false, reason: `needs ${d.name} access` }
 }
-export const whoOf = (req: Request): Who => ({ role: req.auth!.role, userId: req.auth!.userId, employeeId: req.auth!.employeeId, franchiseId: req.auth!.franchiseId })
+export const whoOf = (req: Request): Who => ({ role: req.auth!.role, userId: req.auth!.userId, employeeId: req.auth!.employeeId, franchiseId: req.auth!.franchiseId, ownFranchiseOnly: req.auth!.ownFranchiseOnly })
 
 /**
  * Bind still-untagged files to the record that references them, so the owning module's users can open them.
