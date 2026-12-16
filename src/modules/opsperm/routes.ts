@@ -1,7 +1,8 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import { validate } from '../../lib/validate.js'
-import { requireSecurityAdmin } from '../../middleware/rbac.js'
+import { requireAccessReader } from '../../middleware/rbac.js'
+import { requirePermissionAdmin } from '../access/superAdmin.js'
 import { OPS_ACTIONS, OPS_MODULES, OPS_ROLES } from '../rbac/defaults.js'
 import { Employee } from '../employees/model.js'
 import { addOpsOverride, getOpsPermissions, setOpsCell, setOpsUserRoles } from '../rbac/service.js'
@@ -17,7 +18,8 @@ opsPermRouter.get('/me', async (req, res) => {
   res.json(await effectiveOpsRights({ role: req.auth!.role, employeeId: req.auth!.employeeId }))
 })
 
-opsPermRouter.use(requireSecurityAdmin)
+// reads: Super Admin / Admin (+ permission managers); writes: Super Admin or Access Control › Manage permissions (RBAC phase 1)
+opsPermRouter.use(requireAccessReader)
 
 opsPermRouter.get('/', async (_req, res) => {
   res.json({ ...(await getOpsPermissions()), meta: { roles: OPS_ROLES, modules: OPS_MODULES, actions: OPS_ACTIONS } })
@@ -38,27 +40,29 @@ opsPermRouter.post(
 )
 opsPermRouter.put(
   '/matrix/:module/:opsRole',
+  requirePermissionAdmin,
   validate({ params: z.object({ module: z.enum(OPS_MODULES), opsRole: z.enum(OPS_ROLES) }), body: z.object({ actions: z.array(z.enum(OPS_ACTIONS)) }) }),
   async (req, res) => {
     res.json(await setOpsCell(req.valid.params.module, req.valid.params.opsRole, req.valid.body.actions))
   },
 )
-opsPermRouter.put('/user-roles/:employeeId', validate({ body: z.object({ roles: z.array(z.enum(OPS_ROLES)) }) }), async (req, res) => {
+opsPermRouter.put('/user-roles/:employeeId', requirePermissionAdmin, validate({ body: z.object({ roles: z.array(z.enum(OPS_ROLES)) }) }), async (req, res) => {
   const id = String(req.params.employeeId)
   if (!(await Employee.exists({ employeeId: id }))) throw notFound('Employee')
   res.json(await setOpsUserRoles(id, req.valid.body.roles))
 })
 opsPermRouter.post(
   '/overrides',
+  requirePermissionAdmin,
   validate({ body: z.object({ employeeId: z.string().min(1), module: z.enum(OPS_MODULES), action: z.enum(OPS_ACTIONS), effect: z.enum(['Grant', 'Revoke']), reason: z.string().trim().min(3).max(300) }) }),
   async (req, res) => {
     if (!(await Employee.exists({ employeeId: req.valid.body.employeeId }))) throw notFound('Employee')
     res.status(201).json(await addOpsOverride(req.valid.body))
   },
 )
-opsPermRouter.delete('/overrides/:overrideId', validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+opsPermRouter.delete('/overrides/:overrideId', requirePermissionAdmin, validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(await removeOpsOverride(String(req.params.overrideId), req.valid.body.reason))
 })
-opsPermRouter.post('/reset', validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
+opsPermRouter.post('/reset', requirePermissionAdmin, validate({ body: z.object({ reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(await resetOpsDefaults(req.valid.body.reason))
 })

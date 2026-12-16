@@ -109,14 +109,19 @@ describe('Franchisee data scope', () => {
 })
 
 describe('matrix admin', () => {
-  it('Admin edits a module right (audited) and it takes effect', async () => {
+  // RBAC phase 1 (intentional change): only the Super Admin (or a user granted Access Control › Manage permissions)
+  // edits permissions; Admin keeps read access. Was: "Admin edits a module right".
+  it('Super Admin edits a module right (audited) and it takes effect; Admin is refused', async () => {
+    const sa = await login(EMAIL.superAdmin)
     const admin = await login(EMAIL.admin)
     const mis = await login(EMAIL.mis)
-    const r = await api().put(`${P}/rbac/module-rights/Franchise/MIS Team`).set(auth(admin.token)).send({ actions: [] })
+    expect((await api().put(`${P}/rbac/module-rights/Franchise/MIS Team`).set(auth(admin.token)).send({ actions: [] })).status).toBe(403)
+    expect((await api().get(`${P}/rbac/module-rights`).set(auth(admin.token))).status).toBe(200)
+    const r = await api().put(`${P}/rbac/module-rights/Franchise/MIS Team`).set(auth(sa.token)).send({ actions: [] })
     expect(r.status).toBe(200)
     expect((await api().get(`${P}/franchises`).set(auth(mis.token))).status).toBe(403)
     const audit = await api().get(`${P}/audit?entity=ModuleRights`).set(auth(admin.token))
     expect(audit.body.items[0].diff[0]).toMatchObject({ path: 'actions' })
-    expect((await api().put(`${P}/rbac/roles/Super Admin/actions`).set(auth(admin.token)).send({ actions: ['View'] })).status).toBe(400)
+    expect((await api().put(`${P}/rbac/roles/Super Admin/actions`).set(auth(sa.token)).send({ actions: ['View'] })).status).toBe(400)
   })
 })

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import { EmailLog } from '../src/modules/workflow/model.js'
-import { P, api, auth, useSeededDb } from './helpers.js'
+import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
 import { ACK, FR, daysAgo, loginAll, prepareSites, uploadPdf, type Tokens } from './operations-a.fixtures.js'
 
 useSeededDb()
@@ -79,7 +79,9 @@ describe('ALF (Additional Loading Fund)', () => {
 
   it('maker-checker on ALF: a requester cannot verify their own request', async () => {
     // grant the CRM user the Request right, raise a request, then try to verify it
-    const o = await api().post(`${P}/ops-permissions/overrides`).set(auth(t.admin)).send({ employeeId: 'EMP-010', module: 'ALF', action: 'Request', effect: 'Grant', reason: 'Raise on behalf' })
+    // RBAC phase 1 (intentional change): permission edits are Super Admin only (was Admin)
+    const sa = (await login(EMAIL.superAdmin)).token
+    const o = await api().post(`${P}/ops-permissions/overrides`).set(auth(sa)).send({ employeeId: 'EMP-010', module: 'ALF', action: 'Request', effect: 'Grant', reason: 'Raise on behalf' })
     expect(o.status).toBe(201)
     const r = await api().post(`${P}/alf/records`).set(auth(t.crm)).send({ atmId: s.otherSf, requestDate: daysAgo(1), requestedAmountPaise: 5_000_000, purpose: 'Other', submit: true, onBehalfReason: 'Franchise app unavailable' })
     expect(r.status).toBe(201)

@@ -12,7 +12,7 @@ import {
   type OpsAction, type OpsModule, type OpsRole,
 } from '../rbac/defaults.js'
 import { OpsPermission } from '../rbac/model.js'
-import { can, getOpsPermissions } from '../rbac/service.js'
+import { can, getOpsPermissions, syncAccessLater } from '../rbac/service.js'
 
 export type OpsSubject = { role: Role; employeeId?: string }
 type PermState = Awaited<ReturnType<typeof getOpsPermissions>>
@@ -74,6 +74,7 @@ export async function removeOpsOverride(overrideId: string, reason: string) {
     doc.updatedBy = currentActor().name
     await doc.save(sess())
     await audit({ entity: 'OpsPermission', ref: hit.employeeId, action: 'Override removed', detail: reason, before: hit })
+    await syncAccessLater((s) => s.syncUserFromLegacy(hit.employeeId, `Legacy edit: Operations override removed for ${hit.employeeId}`))
     return doc.toObject()
   })
 }
@@ -85,6 +86,11 @@ export async function resetOpsDefaults(reason: string) {
     const next = { matrix: defaultOpsMatrix(), userRoles: DEFAULT_OPS_USER_ROLES, overrides: [], updatedBy: currentActor().name }
     await OpsPermission.updateOne({ _id: 'default' }, next, { upsert: true, ...sess() })
     await audit({ entity: 'OpsPermission', ref: 'ALL', action: 'Operations permissions reset to defaults', detail: reason, before: before ?? undefined, after: next })
+    await syncAccessLater(async (s) => {
+      await s.syncFromLegacy((_rk, key) => s.catalogModule(key)?.legacy.kind === 'ops', 'Legacy edit: Operations permissions reset to defaults')
+      const { User } = await import('../users/model.js')
+      for (const u of await User.find({ employeeId: { $exists: true, $ne: null } }, { employeeId: 1 }).lean()) await s.syncUserFromLegacy(u.employeeId!, 'Legacy edit: Operations permissions reset to defaults')
+    })
     return (await OpsPermission.findById('default', null, sess()).lean())!
   })
 }

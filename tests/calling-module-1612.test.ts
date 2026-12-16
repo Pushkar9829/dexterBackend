@@ -1,7 +1,7 @@
 // Client UAT 16.12.2026: Operations › Calling Module — add ATM (auto-fill SPOC / FR name / mobile), inline Call Status /
 // Next Calling Date / Call Summary edits with history, tiles, due follow-ups, export, rights and the Calling Report.
 import { beforeAll, describe, expect, it } from 'vitest'
-import { P, api, auth, useSeededDb } from './helpers.js'
+import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
 import { FR, loginAll, prepareSites, type Tokens } from './operations-a.fixtures.js'
 import { Franchise } from '../src/modules/franchises/model.js'
 import { HampRow } from '../src/modules/opsintel/model.js'
@@ -167,7 +167,9 @@ describe('Calling Module', () => {
     expect(perms.body.matrix['AI Overview']['Finance Executive']).toEqual([])
     expect((await api().get(`${P}/calling?date=${DAY}`).set(auth(t.ops))).status).toBe(200)
     // editing one cell of the missing row keeps the other roles' defaults
-    const put = await api().put(`${P}/ops-permissions/matrix/Calling/Finance%20Executive`).set(auth(t.admin)).send({ actions: [] })
+    // RBAC phase 1 (intentional change): permission edits are Super Admin only (was Admin)
+    const sa = (await login(EMAIL.superAdmin)).token
+    const put = await api().put(`${P}/ops-permissions/matrix/Calling/Finance%20Executive`).set(auth(sa)).send({ actions: [] })
     expect(put.status).toBe(200)
     const stored = (await OpsPermission.findById('default').lean())!.matrix
     expect(stored.Calling).toMatchObject({ 'Finance Executive': [], 'CRM Executive': ['View', 'Create', 'Process'], Franchise: [] })

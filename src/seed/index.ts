@@ -18,6 +18,8 @@ import { hashPassword } from '../modules/users/password.js'
 import { seedWorkflow } from '../modules/workflow/service.js'
 import { seedDemoFields } from './demoFields.js'
 import { ensureDefaults } from './ensureDefaults.js'
+import { ensureAccessModel } from '../modules/access/store.js'
+import { enforceSingleSuperAdmin } from '../modules/access/superAdmin.js'
 import { seedCategories, seedFranchises, seedNetwork, seedPortability, seedSites } from './frontendData.js'
 
 export const DEMO_PASSWORD = 'Dexter@2026'
@@ -151,6 +153,9 @@ export async function seedAll(opts: SeedOptions = {}) {
     // plain demo fields (contacts, mobiles, PVC / beneficiary documents, end-state consistency) — fills only what is missing
     Object.assign(counts, await seedDemoFields())
   }
+  // RBAC phases 1-2: one Super Admin + the access model built from the legacy rights (same steps as API startup)
+  await enforceSingleSuperAdmin()
+  await ensureAccessModel()
   invalidateSettingsCache()
   logger.info({ ms: Date.now() - t0, ...counts }, 'seed complete')
   return counts

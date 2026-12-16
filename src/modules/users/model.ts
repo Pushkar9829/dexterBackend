@@ -36,6 +36,9 @@ export type UserDoc = {
   employeeId?: string
   /** Franchise scope for Franchisee users (Franchise data scope). */
   franchiseId?: string
+  /** Set on boot when more than one Super Admin exists: this one is a duplicate awaiting resolution (access/superAdmin.ts). */
+  superAdminConflict?: boolean
+  superAdminConflictAt?: Date
   createdBy?: string
   createdAt: Date
   updatedAt: Date
@@ -68,6 +71,8 @@ const UserSchema = new Schema<UserDoc>(
     lastLoginAt: Date,
     employeeId: { type: String, index: true, sparse: true },
     franchiseId: { type: String, index: true, sparse: true },
+    superAdminConflict: Boolean,
+    superAdminConflictAt: Date,
     createdBy: String,
   },
   {

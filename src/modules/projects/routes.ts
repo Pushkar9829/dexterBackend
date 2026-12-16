@@ -16,6 +16,7 @@ import { ENTRY_STAGES, INSTALL_STATUSES, LIFECYCLES, PHOTO_STAGES, SITE_CATEGORI
 import { PHOTO_RULE_VERSION } from './photoChecks.js'
 import { accessSummary, inScope, requireInstall, requireInstallAny, scopeFilter, scopeOf } from './roles.js'
 import * as svc from './service.js'
+import { requirePermissionAdmin } from '../access/superAdmin.js'
 import { INSTALL_STAGE_KEYS, PHOTO_MIMES, SITE_MODELS, getProjectSettings, setFunctionalRoles, setProjectSettings } from './settings.js'
 
 const p = (v: unknown) => String(v)
@@ -154,7 +155,8 @@ installationsRouter.put(
     res.json(await setProjectSettings(req.valid.body))
   },
 )
-installationsRouter.put('/rules/roles/:employeeId', requireRight('Setup', 'Edit'), validate({ body: z.object({ roles: z.array(z.enum(PROJECT_FUNCTIONAL_ROLES)).max(3) }) }), async (req, res) => {
+// RBAC phase 1: assigning functional roles is permission management (Super Admin / Manage permissions), was Setup Edit
+installationsRouter.put('/rules/roles/:employeeId', requirePermissionAdmin, validate({ body: z.object({ roles: z.array(z.enum(PROJECT_FUNCTIONAL_ROLES)).max(3) }) }), async (req, res) => {
   res.json(await setFunctionalRoles(p(req.params.employeeId), req.valid.body.roles))
 })
 /** Employee replacement: move every open installation / project and their open tasks to another employee. */

@@ -205,7 +205,7 @@ const LoginEventSchema = new Schema<LoginEventDoc>(
 export const LoginEvent = mongoose.model<LoginEventDoc>('LoginEvent', LoginEventSchema)
 
 // ── Security alerts (§13) ──
-export const ALERT_KINDS = ['New device', 'Unusual IP', 'Unusual location', 'Repeated failed logins', 'Multiple unauthorized attempts', 'Suspicious session', 'Unauthorized device change', 'Attempt limit exceeded', 'Second-system login', 'Contact change', 'Payout account change'] as const
+export const ALERT_KINDS = ['New device', 'Unusual IP', 'Unusual location', 'Repeated failed logins', 'Multiple unauthorized attempts', 'Suspicious session', 'Unauthorized device change', 'Attempt limit exceeded', 'Second-system login', 'Contact change', 'Payout account change', 'Privilege conflict'] as const
 export type SecurityAlertDoc = {
   alertId: string
   at: Date

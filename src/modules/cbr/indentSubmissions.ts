@@ -13,7 +13,7 @@ import { paginate, paginationQuery } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { audit } from '../audit/service.js'
 import type { NextFunction, Response } from 'express'
-import { opsAllowed } from '../opsperm/service.js'
+import { opsDecision } from '../opsperm/middleware.js'
 import type { OpsAction } from '../rbac/defaults.js'
 import { findSite } from './shared.js'
 
@@ -106,7 +106,7 @@ async function list(q: ListQ, scope: Record<string, unknown>) {
 const cashOps = (...acts: OpsAction[]) => async (req: Request, _res: Response, next: NextFunction) => {
   const a = req.auth
   if (!a) throw unauthorized()
-  for (const m of ['CBR', 'Cash Loading'] as const) for (const act of acts) if (await opsAllowed({ role: a.role, employeeId: a.employeeId }, m, act)) return next()
+  for (const m of ['CBR', 'Cash Loading'] as const) for (const act of acts) if (await opsDecision(a, m, act)) return next()
   throw forbidden(`Your Operations role cannot ${acts.join(' / ').toLowerCase()} in CBR / Cash Loading.`, 'OPS_FORBIDDEN', { module: 'CBR', actions: acts })
 }
 

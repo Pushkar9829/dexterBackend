@@ -1,7 +1,22 @@
 import { ACTIONS, APP_MODULES, ROLES, type Action, type AppModule, type DataScope, type MasterAccess, type Role } from '../../config/constants.js'
 import { badRequest, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
-import { withTransaction, sess } from '../../db/transaction.js'
+import { afterCommit, withTransaction, sess } from '../../db/transaction.js'
+import { logger } from '../../lib/logger.js'
+
+/**
+ * A legacy edit keeps the new access model (access_grants / access_users) in step: after the commit, the affected
+ * role × key cells are re-derived (access/store syncFromLegacy, versioned). Lazy import avoids an import cycle.
+ */
+export function syncAccessLater(run: (store: typeof import('../access/store.js')) => Promise<unknown>) {
+  return afterCommit(async () => {
+    try {
+      await run(await import('../access/store.js'))
+    } catch (err) {
+      logger.error({ err }, 'access model sync after a legacy edit failed')
+    }
+  })
+}
 import { currentActor } from '../../lib/context.js'
 import { ModuleRight, OpsPermission, RoleDef } from './model.js'
 import {
@@ -90,6 +105,7 @@ export async function setRoleActions(role: Role, actions: Action[]) {
     const after = await RoleDef.findOneAndUpdate({ role }, { actions: [...new Set(actions)], updatedBy: currentActor().name }, { new: true, ...sess() }).lean()
     await audit({ entity: 'RoleRights', ref: role, action: 'Global action rights changed', before: { actions: before.actions }, after: { actions: after!.actions } })
     invalidateRbacCache()
+    await syncAccessLater((s) => s.syncFromLegacy(s.filters.role(role), `Legacy edit: global action rights of ${role}`))
     return after
   })
 }
@@ -102,6 +118,10 @@ export async function setRoleMeta(role: Role, patch: { masterAccess?: MasterAcce
     const after = await RoleDef.findOneAndUpdate({ role }, { ...patch, updatedBy: currentActor().name }, { new: true, ...sess() }).lean()
     await audit({ entity: 'RoleRights', ref: role, action: 'Role access changed', before: { masterAccess: before.masterAccess, dataScope: before.dataScope }, after: { masterAccess: after!.masterAccess, dataScope: after!.dataScope } })
     invalidateRbacCache()
+    await syncAccessLater(async (s) => {
+      await s.syncRoleMetaFromLegacy(role)
+      await s.syncFromLegacy(s.filters.role(role), `Legacy edit: Master Data / data scope of ${role}`)
+    })
     return after
   })
 }
@@ -113,6 +133,7 @@ export async function setModuleRight(module: AppModule, role: Role, actions: Act
     const after = await ModuleRight.findOneAndUpdate({ module, role }, { actions: [...new Set(actions)], updatedBy: currentActor().name }, { new: true, upsert: true, ...sess() }).lean()
     await audit({ entity: 'ModuleRights', ref: `${module}/${role}`, action: 'Module rights changed', before: { actions: before?.actions ?? [] }, after: { actions: after!.actions } })
     invalidateRbacCache()
+    await syncAccessLater((s) => s.syncFromLegacy(s.filters.moduleRight(module, role), `Legacy edit: ${module} module rights of ${role}`))
     return after
   })
 }
@@ -122,6 +143,7 @@ export async function resetRbacDefaults() {
     await seedRbac(true)
     await audit({ entity: 'RoleRights', ref: 'ALL', action: 'Roles & module rights reset to defaults' })
     invalidateRbacCache()
+    await syncAccessLater((s) => s.syncFromLegacy(s.filters.all(), 'Legacy edit: roles & module rights reset to defaults'))
   })
 }
 
@@ -152,6 +174,7 @@ export async function setOpsCell(module: OpsModule, opsRole: OpsRole, actions: O
     doc.markModified('matrix')
     await doc.save(sess())
     await audit({ entity: 'OpsPermission', ref: `${module}/${opsRole}`, action: 'Operations permission changed', before: { actions: before }, after: { actions } })
+    await syncAccessLater((s) => s.syncFromLegacy(s.filters.opsCell(module, opsRole), `Legacy edit: Operations matrix ${module} / ${opsRole}`))
     return doc.toObject()
   })
 }
@@ -164,6 +187,7 @@ export async function setOpsUserRoles(employeeId: string, roles: OpsRole[]) {
     doc.markModified('userRoles')
     await doc.save(sess())
     await audit({ entity: 'OpsPermission', ref: employeeId, action: 'Operations roles mapped', before: { roles: before }, after: { roles } })
+    await syncAccessLater((s) => s.syncUserFromLegacy(employeeId, `Legacy edit: Operations roles of ${employeeId}`))
     return doc.toObject()
   })
 }
@@ -175,6 +199,7 @@ export async function addOpsOverride(o: { employeeId: string; module: OpsModule;
     doc.overrides.push(entry)
     await doc.save(sess())
     await audit({ entity: 'OpsPermission', ref: o.employeeId, action: `Override ${o.effect}`, after: entry })
+    await syncAccessLater((s) => s.syncUserFromLegacy(o.employeeId, `Legacy edit: Operations override for ${o.employeeId}`))
     return entry
   })
 }

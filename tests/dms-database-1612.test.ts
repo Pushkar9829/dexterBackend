@@ -93,9 +93,10 @@ describe('DMS Database', () => {
     expect((await api().get(`${P}/dms?month=${MONTH}`).set(auth(t.fr))).status).toBe(403)
 
     // a matrix Control grant does not open writes for a non-admin login role
-    expect((await api().put(`${P}/ops-permissions/matrix/DMS/CRM%20Executive`).set(auth(t.admin)).send({ actions: ['Control'] })).status).toBe(200)
+    // RBAC phase 1 (intentional change): permission edits are Super Admin only (was Admin)
+    expect((await api().put(`${P}/ops-permissions/matrix/DMS/CRM%20Executive`).set(auth(sa)).send({ actions: ['Control'] })).status).toBe(200)
     expect((await api().post(`${P}/dms`).set(auth(t.crm)).send(row(s.ffm, '2026-12-06'))).status).toBe(403)
-    expect((await api().put(`${P}/ops-permissions/matrix/DMS/CRM%20Executive`).set(auth(t.admin)).send({ actions: ['View', 'Export'] })).status).toBe(200)
+    expect((await api().put(`${P}/ops-permissions/matrix/DMS/CRM%20Executive`).set(auth(sa)).send({ actions: ['View', 'Export'] })).status).toBe(200)
   })
 
   it('bulk upload: preview with row errors, commit upserts on ATM + Trans Date, header variants and both date formats', async () => {

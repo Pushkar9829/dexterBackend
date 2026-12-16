@@ -52,6 +52,12 @@ const lockedUntil = (user: Pick<UserDoc, 'lockedAt' | 'lockCount'>, p: SecurityS
 }
 /** Lock the account after too many failures (consecutive lockouts back off exponentially). */
 async function lockAccount(user: UserDoc, reason: string) {
+  // RBAC phase 1: the one Super Admin is never locked out (it is the only account that can manage access). Failed
+  // attempts still count (CAPTCHA keeps applying) and the security alert is still raised by the caller.
+  if (user.role === 'Super Admin' && !user.superAdminConflict) {
+    await securityEvent({ entity: 'User', ref: user.userId, action: 'Lockout skipped (Super Admin is never locked)', detail: reason, outcome: 'failure', actor: { userId: user.userId, name: user.name, role: user.role } })
+    return
+  }
   await User.updateOne({ userId: user.userId }, { $set: { status: 'Locked', lockedAt: new Date(), lockReason: reason }, $inc: { lockCount: 1 } })
 }
 

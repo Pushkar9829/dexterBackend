@@ -1,5 +1,5 @@
 // Shared helpers for the Operations B modules (txndata, wla, tds, courier, disputes, complaints, opsintel).
-import { opsAllowed as opsAllowedLive } from '../opsperm/service.js'
+import { opsDecision } from '../opsperm/middleware.js'
 import type { NextFunction, Request, Response } from 'express'
 import ExcelJS from 'exceljs'
 import { assertRowCap, assertSafeXlsx } from '../../lib/xlsxGuard.js'
@@ -38,7 +38,7 @@ export function opsGuard(module: OpsModule, actions: OpsAction[]) {
   return async (req: Request, _res: Response, next: NextFunction) => {
     const a = req.auth
     if (!a) throw unauthorized()
-    for (const act of actions.length ? actions : (['Control'] as OpsAction[])) if (await opsAllowedLive({ role: a.role, employeeId: a.employeeId }, module, act)) return next()
+    for (const act of actions.length ? actions : (['Control'] as OpsAction[])) if (await opsDecision(a, module, act)) return next()
     throw forbidden(`Your role (${a.role}) cannot ${(actions.length ? actions : ['Control']).join(' / ').toLowerCase()} in ${module}.`, 'OPS_FORBIDDEN', { module, actions })
   }
 }

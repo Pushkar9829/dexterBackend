@@ -27,6 +27,7 @@ import { myDevicesRouter } from './modules/devices/push.js'
 import { myRouter } from './modules/me/routes.js'
 import { myPvcRouter } from './modules/legal/pvcRoutes.js'
 import { rbacRouter } from './modules/rbac/routes.js'
+import { accessRouter } from './modules/access/routes.js'
 import { securityRouter } from './modules/security/routes.js'
 import { settingsRouter } from './modules/settings/routes.js'
 import { sitesRouter } from './modules/sites/routes.js'
@@ -79,7 +80,8 @@ export function createApp() {
   // everything below requires a live session
   api.use(authenticate)
   api.use('/live', blockFranchisee, liveRouter()) // real-time change feed (SSE) for the staff web panel
-  api.use('/rbac', rbacRouter) // /rbac/me open to all roles; the rest is security-admin only
+  api.use('/rbac', rbacRouter) // /rbac/me open to all roles; reads security-admin, writes Super Admin / Manage permissions
+  api.use('/access', accessRouter) // unified permission catalogue + engine + Super Admin administration (RBAC phases 1-3)
   api.use('/categories', categoriesRouter)
   api.use('/ifsc', ifscRouter()) // IFSC → bank / branch (UAT 07.12 §6)
   api.use('/files', filesRouter)

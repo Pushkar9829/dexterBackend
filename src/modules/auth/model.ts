@@ -93,7 +93,7 @@ ChallengeSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 })
 export const LoginChallenge = mongoose.model<LoginChallengeDoc>('LoginChallenge', ChallengeSchema)
 
 // ── OTP challenges ──
-export const OTP_PURPOSES = ['mfa', 'device', 'reset', 'login'] as const
+export const OTP_PURPOSES = ['mfa', 'device', 'reset', 'login', 'transfer'] as const
 export type OtpPurpose = (typeof OTP_PURPOSES)[number]
 export type OtpDoc = {
   userId: string

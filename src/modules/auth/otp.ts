@@ -16,6 +16,7 @@ const PURPOSE_TEXT: Record<OtpPurpose, string> = {
   device: 'new device verification',
   reset: 'password reset',
   login: 'sign-in',
+  transfer: 'Super Admin transfer confirmation',
 }
 
 export type IssuedOtp = { channel: 'Email' | 'SMS'; sentTo: string; expiresAt: Date; resendsLeft: number; devOtp?: string }

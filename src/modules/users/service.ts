@@ -13,6 +13,7 @@ import { Franchise } from '../franchises/model.js'
 import { getSettings, raiseAlert } from '../security/service.js'
 import { User, publicUser, type MfaMethod, type UserDoc } from './model.js'
 import { hashPassword, preparePassword } from './password.js'
+import { actorIsPermissionAdmin, assertNotProtectedSuperAdmin } from '../access/superAdmin.js'
 
 /** Temporary password that satisfies the default policy (upper, lower, digit, special, 12 chars). */
 export function temporaryPassword() {
@@ -29,7 +30,8 @@ export function temporaryPassword() {
 const PRIVILEGED: Role[] = ['Super Admin', 'Admin']
 function assertCanAssignRole(role: Role) {
   const actor = currentActor()
-  if (role === 'Super Admin' && actor.role !== 'Super Admin') throw forbidden('Only a Super Admin can grant the Super Admin role', 'ROLE_ESCALATION')
+  // RBAC phase 1: exactly one Super Admin — the role moves only by the OTP-confirmed transfer (/access/super-admin/transfer)
+  if (role === 'Super Admin') throw forbidden('There is exactly one Super Admin. Use Identity & Access › Access control › Super Admin › Transfer.', 'SUPER_ADMIN_UNIQUE')
   if (PRIVILEGED.includes(role) && !PRIVILEGED.includes(actor.role as Role)) throw forbidden('Only Super Admin / Admin can grant administrative roles', 'ROLE_ESCALATION')
 }
 
@@ -86,8 +88,10 @@ export async function updateUser(userId: string, patch: UpdateUserInput) {
     if (u.role === 'Super Admin' && actor.role !== 'Super Admin') throw forbidden('Only a Super Admin can edit a Super Admin account', 'ROLE_ESCALATION')
     if (isSecAdmin(u.role) && !isSecAdmin(actor.role)) throw forbidden('Only Super Admin / Admin can edit an administrative account', 'ROLE_ESCALATION')
     if (patch.role && patch.role !== u.role) {
-      if (!isSecAdmin(actor.role)) throw forbidden('Only Super Admin / Admin can change roles', 'ROLE_ESCALATION')
       if (self) throw forbidden('You cannot change your own role', 'SELF_ROLE_CHANGE')
+      assertNotProtectedSuperAdmin(u, 'demoted')
+      // RBAC phase 1: role changes are permission management — Super Admin, or a user granted Manage permissions
+      if (!(await actorIsPermissionAdmin())) throw forbidden('Only the Super Admin (or a user granted Access Control › Manage permissions) can change roles.', 'PERMISSION_ADMIN_REQUIRED')
       assertCanAssignRole(patch.role)
     }
     if (self && changed('employeeId')) throw forbidden('You cannot change your own employee link', 'SELF_EMPLOYEE_CHANGE')
@@ -143,6 +147,7 @@ export async function setUserStatus(userId: string, status: 'Active' | 'Disabled
     const u = await User.findOne({ userId }, null, sess())
     if (!u) throw notFound('User')
     if (u.role === 'Super Admin' && actor.role !== 'Super Admin') throw forbidden('Only a Super Admin can disable a Super Admin', 'ROLE_ESCALATION')
+    if (status === 'Disabled') assertNotProtectedSuperAdmin(u, 'disabled')
     if (u.status === status) throw conflict(`User is already ${status}`, 'INVALID_STATE')
     if (u.status === 'Blocked') throw conflict('This account is blocked — use unblock (with a reason) instead', 'USE_UNBLOCK')
     const before = u.status
@@ -183,6 +188,7 @@ export async function blockUser(userId: string, reason: string) {
     const u = await User.findOne({ userId }, null, sess())
     if (!u) throw notFound('User')
     if (u.role === 'Super Admin' && actor.role !== 'Super Admin') throw forbidden('Only a Super Admin can block a Super Admin', 'ROLE_ESCALATION')
+    assertNotProtectedSuperAdmin(u, 'blocked')
     if (u.status === 'Blocked') throw conflict('User is already blocked', 'INVALID_STATE')
     const before = { status: u.status }
     u.status = 'Blocked'

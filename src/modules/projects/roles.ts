@@ -11,6 +11,8 @@ import { Employee } from '../employees/model.js'
 import type { ProjectFunctionalRole } from '../rbac/defaults.js'
 import { can, masterAccessOf } from '../rbac/service.js'
 import { getProjectSettings } from './settings.js'
+import { flagged } from '../../middleware/rbac.js'
+import { INSTALL_KEY_FOR } from '../access/catalog.js'
 
 /** Installation actions (not global ACTIONS): each maps to an existing global right + the functional role(s) allowed. */
 export const INSTALL_ACTIONS = ['View', 'Start', 'Edit', 'Upload', 'Verify', 'Submit', 'Assign', 'Approve', 'Reopen', 'CreateSite'] as const
@@ -60,7 +62,8 @@ export function requireInstall(action: InstallAction) {
   return async (req: Request, _res: Response, next: NextFunction) => {
     const a = req.auth
     if (!a) throw unauthorized()
-    if (!(await installCan({ role: a.role, employeeId: a.employeeId }, action))) {
+    const k = INSTALL_KEY_FOR[action]
+    if (!(await flagged(a, k.key, k.action, await installCan({ role: a.role, employeeId: a.employeeId }, action), `requireInstall ${action}`))) {
       const rule = RULES[action]
       const who = rule.roles === 'admin' ? 'Admin' : rule.roles === 'any' ? 'your role' : rule.roles.join(' / ')
       throw forbidden(`This step needs the ${who} role (or full Projects access).`, 'FUNCTIONAL_ROLE_REQUIRED', { action, roles: rule.roles })
@@ -74,7 +77,10 @@ export function requireInstallAny(...actions: InstallAction[]) {
   return async (req: Request, _res: Response, next: NextFunction) => {
     const a = req.auth
     if (!a) throw unauthorized()
-    for (const action of actions) if (await installCan({ role: a.role, employeeId: a.employeeId }, action)) return next()
+    for (const action of actions) {
+      const k = INSTALL_KEY_FOR[action]
+      if (await flagged(a, k.key, k.action, await installCan({ role: a.role, employeeId: a.employeeId }, action), `requireInstall ${action}`)) return next()
+    }
     throw forbidden('This step needs the upload or verify right on installations (or full Projects access).', 'FUNCTIONAL_ROLE_REQUIRED', { actions })
   }
 }

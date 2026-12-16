@@ -8,11 +8,21 @@ const need = (req: Request) => {
   return req.auth
 }
 
+/**
+ * ACCESS_ENGINE flag (access_settings.engine): 'legacy' keeps the legacy answer, 'shadow' also logs where the new engine
+ * disagrees, 'new' answers from the new engine. The legacy answer is always computed first (cheap, cached).
+ */
+export async function flagged(a: { userId: string; role: Role; employeeId?: string }, key: string, action: string, legacy: boolean, source: string) {
+  const { decide } = await import('../modules/access/engine.js')
+  return decide({ userId: a.userId, role: a.role, employeeId: a.employeeId }, key, action as never, legacy, source)
+}
+
 /** Module rule AND global action right (frontend guard.tsx `canIn`). */
 export function requireRight(module: AppModule, action: Action) {
   return async (req: Request, _res: Response, next: NextFunction) => {
     const a = need(req)
-    if (!(await canIn(module, action, a.role))) throw forbidden(`Your role (${a.role}) cannot ${action.toLowerCase()} in ${module}.`, 'FORBIDDEN', { module, action })
+    const { LEGACY_MODULE_KEY } = await import('../modules/access/catalog.js')
+    if (!(await flagged(a, LEGACY_MODULE_KEY[module], action, await canIn(module, action, a.role), `requireRight ${module}/${action}`))) throw forbidden(`Your role (${a.role}) cannot ${action.toLowerCase()} in ${module}.`, 'FORBIDDEN', { module, action })
     next()
   }
 }
@@ -21,7 +31,7 @@ export function requireRight(module: AppModule, action: Action) {
 export function requireAction(action: Action) {
   return async (req: Request, _res: Response, next: NextFunction) => {
     const a = need(req)
-    if (!(await can(a.role, action))) throw forbidden(`Your role (${a.role}) cannot ${action.toLowerCase()}.`, 'FORBIDDEN', { action })
+    if (!(await flagged(a, 'identity.baseline-actions', action, await can(a.role, action), `requireAction ${action}`))) throw forbidden(`Your role (${a.role}) cannot ${action.toLowerCase()}.`, 'FORBIDDEN', { action })
     next()
   }
 }
@@ -36,6 +46,18 @@ export function requireRole(...roles: Role[]) {
 
 /** routeBlock: security administration only for Super Admin / Admin. */
 export const requireSecurityAdmin = requireRole('Super Admin', 'Admin')
+
+/**
+ * Reading the permission configuration (roles, matrices): Super Admin / Admin as before, plus any user granted
+ * Access Control › Manage permissions (they must see what they edit). Writes use access/superAdmin requirePermissionAdmin.
+ */
+export async function requireAccessReader(req: Request, _res: Response, next: NextFunction) {
+  const a = need(req)
+  if (a.role === 'Super Admin' || a.role === 'Admin') return next()
+  const { managerOf } = await import('../modules/access/superAdmin.js')
+  if (await managerOf(a)) return next()
+  throw forbidden('This action is limited to Super Admin / Admin.', 'ROLE_REQUIRED', { roles: ['Super Admin', 'Admin'] })
+}
 
 /**
  * routeBlock for Master Data. `parts` lists which access levels may use the route; 'full' is always allowed.

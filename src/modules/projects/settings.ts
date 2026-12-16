@@ -8,6 +8,7 @@ import { badRequest } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
 import { Employee } from '../employees/model.js'
 import { DEFAULT_PROJECT_USER_ROLES, type ProjectFunctionalRole } from '../rbac/defaults.js'
+import { syncAccessLater } from '../rbac/service.js'
 import { COMPLETION_STEPS } from '../sites/model.js'
 
 export const SITE_MODELS = ['FFM', 'SF', 'CRA', 'BM'] as const
@@ -123,6 +124,7 @@ export async function setFunctionalRoles(employeeId: string, roles: ProjectFunct
     const { _id: _i, updatedAt: _u, ...doc } = s
     await ProjectSettingsModel.findOneAndUpdate({ _id: 'default' }, { ...doc, functionalRoles, updatedBy: currentActor().name }, { upsert: true, new: true, ...sess() })
     await audit({ entity: 'ProjectSettings', ref: employeeId, action: 'Project functional roles mapped', before: { roles: before }, after: { roles } })
+    await syncAccessLater((st) => st.syncUserFromLegacy(employeeId, `Legacy edit: project functional roles of ${employeeId}`))
     return { employeeId, roles: functionalRoles[employeeId] ?? [] }
   })
 }

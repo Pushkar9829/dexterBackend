@@ -9,7 +9,7 @@
 // resolution — enforced per record in the service / routes (Operations spec §12: complaint assigned to the engineer).
 import type { NextFunction, Request, Response } from 'express'
 import { forbidden, unauthorized } from '../../lib/errors.js'
-import { opsAllowed } from '../opsperm/service.js'
+import { opsDecision } from '../opsperm/middleware.js'
 import type { OpsAction } from '../rbac/defaults.js'
 
 export type ComplaintAccess = 'view' | 'raise' | 'work' | 'assign' | 'verify' | 'export'
@@ -28,12 +28,11 @@ export async function complaintAllowed(req: Request, what: ComplaintAccess): Pro
   const a = req.auth
   if (!a) return false
   if (a.role === 'Engineer') return ENGINEER_OK.includes(what)
-  const subj = { role: a.role, employeeId: a.employeeId }
   // franchise users only ever raise / view their own (Raise / View Own in the matrix)
   const acts = a.role === 'Franchisee' ? (what === 'view' ? (['View Own'] as OpsAction[]) : what === 'raise' ? (['Raise'] as OpsAction[]) : []) : ACTIONS[what]
   let ok = false
-  for (const act of acts) if (await opsAllowed(subj, 'Complaint', act)) { ok = true; break }
-  if (ok && what === 'export') ok = await opsAllowed(subj, 'MIS & Reports', 'Export')
+  for (const act of acts) if (await opsDecision(a, 'Complaint', act)) { ok = true; break }
+  if (ok && what === 'export') ok = await opsDecision(a, 'MIS & Reports', 'Export')
   return ok
 }
 

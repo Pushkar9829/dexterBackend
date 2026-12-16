@@ -6,6 +6,7 @@ import { audit } from '../audit/service.js'
 import { Session } from '../auth/model.js'
 import { User } from '../users/model.js'
 import { Task, WorkflowConfig } from '../workflow/model.js'
+import { assertNotProtectedSuperAdmin } from '../access/superAdmin.js'
 import { Employee, type EmployeeDoc } from './model.js'
 
 const today = () => new Date().toISOString().slice(0, 10)
@@ -75,6 +76,8 @@ export async function exitEmployee(employeeId: string, replacementId: string, re
     const e = await Employee.findOne({ employeeId }, null, sess())
     if (!e) throw notFound('Employee')
     if (e.status === 'Exited') throw conflict('Employee already exited', 'EMPLOYEE_EXITED')
+    // RBAC phase 1: the exit would disable the linked login — never the Super Admin's
+    if (e.userId) assertNotProtectedSuperAdmin(await User.findOne({ userId: e.userId }, { role: 1, superAdminConflict: 1 }, sess()).lean(), 'exited / disabled')
     const rep = await assertActive(replacementId, 'Replacement')
     if (rep.reportsTo === employeeId) {
       // the replacement moves up into the exiting employee's line

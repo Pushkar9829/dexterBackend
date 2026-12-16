@@ -98,6 +98,10 @@ export async function decideDevice(deviceId: string, decision: 'approve' | 'reje
     if (!dev) throw notFound('Device')
     const actor = currentActor()
     if (dev.userId === actor.userId) throw forbidden('You cannot approve or reject your own device', 'MAKER_CHECKER')
+    if (decision !== 'approve') {
+      const owner = await User.findOne({ userId: dev.userId }, { role: 1, superAdminConflict: 1 }, sess()).lean()
+      if (owner?.role === 'Super Admin' && !owner.superAdminConflict) throw forbidden('A device of the Super Admin cannot be rejected or deactivated. Transfer the Super Admin role first.', 'SUPER_ADMIN_PROTECTED')
+    }
     const before = dev.toObject()
     if (decision === 'approve') {
       if (dev.status !== 'Pending Approval') throw conflict(`Device is ${dev.status}`, 'INVALID_STATE')

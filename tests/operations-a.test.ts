@@ -3,7 +3,7 @@ import { AuditLog } from '../src/modules/audit/model.js'
 import { findCashSource } from '../src/modules/cbr/lookup.js'
 import { CbrRecord } from '../src/modules/cbr/model.js'
 import { Task } from '../src/modules/workflow/model.js'
-import { P, api, auth, useSeededDb } from './helpers.js'
+import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
 import { ACK, FR, daysAgo, loginAll, prepareSites, uploadPdf, type Tokens } from './operations-a.fixtures.js'
 
 useSeededDb()
@@ -32,11 +32,14 @@ describe('Operations permissions (§17)', () => {
 
   it('admin edits are audited; overrides grant / revoke; non-admin cannot edit', async () => {
     expect((await api().put(`${P}/ops-permissions/matrix/CBR/Franchise`).set(auth(t.crm)).send({ actions: ['View Own'] })).status).toBe(403)
-    const o = await api().post(`${P}/ops-permissions/overrides`).set(auth(t.admin)).send({ employeeId: 'EMP-003', module: 'Forecasting', action: 'Analyze', effect: 'Grant', reason: 'Covering Finance' })
+    // RBAC phase 1 (intentional change): permission edits are Super Admin only (was Admin)
+    const sa = (await login(EMAIL.superAdmin)).token
+    expect((await api().post(`${P}/ops-permissions/overrides`).set(auth(t.admin)).send({ employeeId: 'EMP-003', module: 'Forecasting', action: 'Analyze', effect: 'Grant', reason: 'Covering Finance' })).status).toBe(403)
+    const o = await api().post(`${P}/ops-permissions/overrides`).set(auth(sa)).send({ employeeId: 'EMP-003', module: 'Forecasting', action: 'Analyze', effect: 'Grant', reason: 'Covering Finance' })
     expect(o.status).toBe(201)
     const me = await api().get(`${P}/ops-permissions/me`).set(auth(t.ops))
     expect(me.body.modules.Forecasting).toContain('Analyze')
-    const del = await api().delete(`${P}/ops-permissions/overrides/${o.body.id}`).set(auth(t.admin)).send({ reason: 'Cover ended' })
+    const del = await api().delete(`${P}/ops-permissions/overrides/${o.body.id}`).set(auth(sa)).send({ reason: 'Cover ended' })
     expect(del.status).toBe(200)
     expect((await api().get(`${P}/ops-permissions/me`).set(auth(t.ops))).body.modules.Forecasting).not.toContain('Analyze')
     expect(await AuditLog.countDocuments({ entity: 'OpsPermission', ref: 'EMP-003' })).toBeGreaterThanOrEqual(2)
@@ -44,11 +47,13 @@ describe('Operations permissions (§17)', () => {
 
   it('global action right is the ceiling (OPS_TO_GLOBAL)', async () => {
     // Sub-Admin loses the global Edit right → CRM "Verify" (→ Edit) is denied even though the matrix grants it
-    const r = await api().put(`${P}/rbac/roles/Sub-Admin/actions`).set(auth(t.admin)).send({ actions: ['View', 'Create', 'Assign', 'Export'] })
+    // RBAC phase 1 (intentional change): permission edits are Super Admin only (was Admin)
+    const sa = (await login(EMAIL.superAdmin)).token
+    const r = await api().put(`${P}/rbac/roles/Sub-Admin/actions`).set(auth(sa)).send({ actions: ['View', 'Create', 'Assign', 'Export'] })
     expect(r.status).toBe(200)
     const me = await api().get(`${P}/ops-permissions/me`).set(auth(t.crm))
     expect(me.body.modules.CBR).not.toContain('Verify')
-    await api().put(`${P}/rbac/roles/Sub-Admin/actions`).set(auth(t.admin)).send({ actions: ['View', 'Create', 'Edit', 'Assign', 'Export'] })
+    await api().put(`${P}/rbac/roles/Sub-Admin/actions`).set(auth(sa)).send({ actions: ['View', 'Create', 'Edit', 'Assign', 'Export'] })
     expect((await api().get(`${P}/ops-permissions/me`).set(auth(t.crm))).body.modules.CBR).toContain('Verify')
   })
 })
