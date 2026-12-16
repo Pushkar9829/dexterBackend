@@ -6,7 +6,7 @@ import { blockFranchisee } from '../../middleware/rbac.js'
 import { zDate, zPaise, zPosPaise } from '../cbr/shared.js'
 import { requireOps } from '../opsperm/middleware.js'
 import { Site } from '../sites/model.js'
-import { ALF_FC_STATUSES, ALF_FC_TYPES, CRA_OPTIONS, CashForecast, FORECAST_KINDS, FORECAST_STATUSES } from './model.js'
+import { ALF_EMAIL_STATUSES, ALF_FC_STATUSES, ALF_FC_TYPES, ALF_REQUESTED_TO, CRA_OPTIONS, CashForecast, FORECAST_KINDS, FORECAST_STATUSES } from './model.js'
 import * as svc from './service.js'
 
 const fcBody = z.object({
@@ -15,15 +15,22 @@ const fcBody = z.object({
 }).strict()
 const fcPatch = fcBody.omit({ kind: true, date: true, atmId: true }).partial().strict()
 const fcQuery = z.object({ kind: z.enum(FORECAST_KINDS).optional(), date: zDate.optional(), bank: z.string().max(80).optional(), state: z.string().max(80).optional(), city: z.string().max(80).optional(), atmId: z.string().max(40).optional(), status: z.enum(FORECAST_STATUSES).optional(), frId: z.string().max(40).optional() })
-const alfBody = z.object({ atmId: z.string().trim().min(1).max(40), type: z.enum(ALF_FC_TYPES), start: zDate, reversal: zDate, amountPaise: zPosPaise, purpose: z.string().trim().min(1).max(300) }).strict()
+// UAT 16.12.2026 (ALF Forecast): ALF Type Monthly / Weekend (Weekly kept for older clients), Requested To HPY / Bank,
+// issued / received fund. The new fields are optional so older clients and records stay valid.
+const alfBody = z.object({
+  atmId: z.string().trim().min(1).max(40), type: z.enum(ALF_FC_TYPES), start: zDate, reversal: zDate, amountPaise: zPosPaise, purpose: z.string().trim().min(1).max(300),
+  requestedTo: z.enum(ALF_REQUESTED_TO).optional(), issuedFundPaise: zPaise.optional(), receivedFundPaise: zPaise.optional(),
+}).strict()
 const alfQuery = z.object({ status: z.enum(ALF_FC_STATUSES).optional(), atmId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional(), frId: z.string().max(40).optional() })
+const alfSheetQuery = alfQuery.extend({ legacy: z.enum(['true', 'false']).transform((v) => v === 'true').optional() })
+const alfIdParam = z.object({ id: z.string().min(3).max(40) })
 const ids = (key: string) => z.object({ [key]: z.array(z.string().min(1).max(40)).min(1).max(500) })
 const own = (req: Request) => ({ frId: req.auth!.franchiseId ?? '__none__' })
 
 /** /forecast — BM / FFM cash forecast (required revised indent) and ALF forecast. */
 export const forecastRouter = Router()
 forecastRouter.use(blockFranchisee)
-forecastRouter.get('/meta', (_req, res) => res.json({ kinds: FORECAST_KINDS, statuses: FORECAST_STATUSES, cra: CRA_OPTIONS, alf: { types: ALF_FC_TYPES, statuses: ALF_FC_STATUSES } }))
+forecastRouter.get('/meta', (_req, res) => res.json({ kinds: FORECAST_KINDS, statuses: FORECAST_STATUSES, cra: CRA_OPTIONS, alf: { types: ALF_FC_TYPES, statuses: ALF_FC_STATUSES, requestedTo: ALF_REQUESTED_TO, emailStatuses: ALF_EMAIL_STATUSES } }))
 forecastRouter.get('/cash', requireOps('Forecasting', 'View'), validate({ query: fcQuery }), async (req, res) => res.json(await svc.listForecasts(req.valid.query, {})))
 forecastRouter.get('/cash/suggest', requireOps('Forecasting', 'View'), validate({ query: z.object({ kind: z.enum(FORECAST_KINDS), atmId: z.string().min(1).max(40), date: zDate, morningBalancePaise: z.coerce.number().int().nonnegative().optional() }) }), async (req, res) => {
   const q = req.valid.query
@@ -37,6 +44,14 @@ forecastRouter.post('/cash/approve', requireOps('Forecasting', 'Approve'), valid
 forecastRouter.post('/cash/reject', requireOps('Forecasting', 'Approve'), validate({ body: ids('ids') }), async (req, res) => res.json(await svc.bulkForecastStatus(req.valid.body.ids, 'Rejected')))
 
 forecastRouter.get('/alf', requireOps('Forecasting', 'View'), validate({ query: alfQuery }), async (req, res) => res.json(await svc.listAlfFc(req.valid.query, {})))
+/** UAT 16.12.2026 merged ALF Forecast list (ALF forecasts + older SF cash forecasts with the new fields blank). */
+forecastRouter.get('/alf/sheet', requireOps('Forecasting', 'View'), validate({ query: alfSheetQuery }), async (req, res) => res.json(await svc.alfSheet(req.valid.query, {})))
+/** ATM ID → FR name / mobile from the Site Master (form auto-fill). */
+forecastRouter.get('/alf/site-info', requireOps('Forecasting', 'View'), validate({ query: z.object({ atmId: z.string().trim().min(1).max(40) }) }), async (req, res) => res.json(await svc.alfSiteInfo(req.valid.query.atmId)))
+forecastRouter.get('/alf/:id', requireOps('Forecasting', 'View'), validate({ params: alfIdParam }), async (req, res) => res.json(await svc.getAlfFc(req.valid.params.id)))
+/** Save → View → Submit → Email: submit one record (emails on submit) / re-send a failed email. */
+forecastRouter.post('/alf/:id/submit', requireOps('Forecasting', 'Analyze'), validate({ params: alfIdParam }), async (req, res) => res.json(await svc.submitAlfFcOne(req.valid.params.id)))
+forecastRouter.post('/alf/:id/email', requireOps('Forecasting', 'Analyze'), validate({ params: alfIdParam }), async (req, res) => res.json(await svc.resendAlfFcEmail(req.valid.params.id)))
 forecastRouter.post('/alf', requireOps('Forecasting', 'Analyze'), validate({ body: alfBody }), async (req, res) => res.status(201).json(await svc.createAlfFc(req.valid.body)))
 forecastRouter.patch('/alf/:id', requireOps('Forecasting', 'Analyze'), validate({ body: alfBody.partial().strict() }), async (req, res) => res.json(await svc.updateAlfFc(String(req.params.id), req.valid.body)))
 forecastRouter.delete('/alf/:id', requireOps('Forecasting', 'Analyze'), async (req, res) => res.json(await svc.deleteAlfFc(String(req.params.id))))

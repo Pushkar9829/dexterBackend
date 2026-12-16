@@ -3,6 +3,11 @@ import { HistSchema, type Hist } from './shared.js'
 
 /** RP (receipt-paper) rolls dispatch register (frontend data/rpRolls.ts). */
 export const RP_DELIVERY_STATUSES = ['Delivered', 'In Transit', 'Dispatched', 'Out for Delivery', 'Pending', 'Delayed', 'RTO'] as const
+/** client UAT 16.12.2026: machine type on the dispatch (defaults from the Site Master machine). */
+export const RP_MACHINE_TYPES = ['NCR', 'CRM', 'Perto'] as const
+export type RpMachineType = (typeof RP_MACHINE_TYPES)[number]
+/** client UAT 16.12.2026: suggested logistics companies (the form also accepts a new name). */
+export const RP_COURIERS = ['DTDC', 'Blue Dart', 'Delhivery', 'India Post', 'Speed Post', 'Professional Couriers', 'Trackon', 'Ekart', 'Ecom Express', 'Tirupati Courier', 'Other'] as const
 export type RpRollDoc = {
   rpId: string
   atmId: string
@@ -14,8 +19,11 @@ export type RpRollDoc = {
   frNumber: string
   state: string
   pinCode: string
+  /** Shown as "POD Number" since client UAT 16.12.2026 (stored field kept; the API also returns it as podNumber). */
   despatchChallanNo: string
+  /** Logistics company (free text; RP_COURIERS are suggestions). */
   courierName: string
+  machineType?: RpMachineType | ''
   docketNo: string
   rolls: number
   dispatchDate: string
@@ -51,6 +59,7 @@ const RpSchema = new Schema<RpRollDoc>(
     pinCode: String,
     despatchChallanNo: String,
     courierName: String,
+    machineType: { type: String, enum: [...RP_MACHINE_TYPES, ''] },
     docketNo: String,
     rolls: { type: Number, min: 1, default: 1 },
     dispatchDate: { type: String, index: true },

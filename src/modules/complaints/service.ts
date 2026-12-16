@@ -29,6 +29,8 @@ export type ComplaintInput = {
   flm?: 'Done' | 'Not Done'; evidenceGeo?: { fileId?: string; kind: 'photo' | 'video'; lat: number; lng: number; accuracyM?: number; at?: Date }[]
   /** Staff only: the CRM Executive submits at once (web form). Default: CRM-raised → submitted, app-raised → CRM check. */
   submit?: boolean
+  /** UAT 16.12.2026 (staff only): Save → View → Submit. Saved as a draft awaiting POST /complaints/:id/submit (level-1 e-mail then). */
+  draft?: boolean
 }
 const vars = (c: Pick<ComplaintDoc, 'siteId' | 'atmId' | 'franchiseName' | 'status' | 'subStatus'> & { title?: string }) => ({ Site_ID: c.siteId, ATM_ID: c.atmId, Franchise_Name: c.franchiseName, Current_Status: `${c.status} · ${c.subStatus}`, ...(c.title ? { Email_Subject: c.title } : {}) })
 
@@ -60,6 +62,8 @@ async function crmExecutiveOf(frId: string) {
  */
 async function markSubmitted(c: InstanceType<typeof Complaint>, how: string) {
   const a = currentActor()
+  const wasDraft = c.draft === true
+  if (wasDraft) c.draft = undefined
   c.crmCheck = 'Submitted'
   c.submittedAt = new Date()
   c.submittedBy = a.userId
@@ -74,6 +78,11 @@ async function markSubmitted(c: InstanceType<typeof Complaint>, how: string) {
     nextAction: c.owner ? undefined : { title: `Assign complaint ${c.complaintId} (${c.atmId} · ${c.subcategory})`, dueHours: Math.max(1, RESPONSE_MIN[c.priority] / 60), priority: c.priority },
   })
   await audit({ entity: 'Complaint', ref: c.complaintId, action: 'Complaint submitted (level-1 e-mail)', detail: `${how} · L1 ${l1.to}${l1.contacts.length ? ` · cc ${l1.contacts.join(', ')}` : ''}` })
+  // UAT 16.12.2026: a saved draft registers with the franchise only when it is submitted
+  if (wasDraft) {
+    const frUsers = await User.find({ franchiseId: c.frId, role: 'Franchisee', status: 'Active' }, { userId: 1, email: 1 }).lean()
+    for (const u of frUsers) await Notification.create([{ notificationId: await nextId('NTF', 6), at: new Date(), to: u.email ?? '', userId: u.userId, channel: 'In-app', module: 'Complaint', refId: c.complaintId, text: `Your complaint has been registered: ${c.complaintId} · ${c.atmId} · ${c.subcategory}. The ticket number follows by e-mail within 3–5 hours.`, read: false }], sess())
+  }
 }
 
 export async function createComplaint(input: ComplaintInput, req: Request) {
@@ -90,7 +99,9 @@ export async function createComplaint(input: ComplaintInput, req: Request) {
     // UAT 15.12.2026: Franchise (by App) / CRM Executive (by CRM) / Field Officer (by App); old values are mapped
     const authority = fr ? 'Franchise (by App)' : (normalizeAuthority(input.reportingAuthority) ?? 'CRM Executive (by CRM)')
     // app complaints land with the CRM Executive (check / edit / submit); CRM complaints are submitted at once
-    const pendingCheck = fr || (APP_AUTHORITIES.includes(authority) && input.submit !== true)
+    // UAT 16.12.2026: a staff draft (Save → View → Submit) also waits for POST /:id/submit
+    const draft = !fr && input.draft === true && input.submit !== true
+    const pendingCheck = fr || draft || (APP_AUTHORITIES.includes(authority) && input.submit !== true)
     // priority "as per issue" (Complaint Type Master) unless given
     const priority = input.priority ?? priorityOf(type)
     const ctx = await complaintSiteContext({ siteId: site.siteId })
@@ -107,11 +118,14 @@ export async function createComplaint(input: ComplaintInput, req: Request) {
         department: input.department ?? type.department ?? DEPARTMENT_FOR[input.category] ?? 'HD Team', docket: `DKT-${complaintId.slice(4)}`, status: 'Open', subStatus: pendingCheck ? 'Pending CRM check' : 'New', impact: input.impact ?? 'None',
         ...(input.flm ? { flm: input.flm } : {}), evidenceGeo: (input.evidenceGeo ?? []).map((g) => ({ ...g, at: g.at ?? new Date() })),
         crmCheck: pendingCheck ? 'Pending' : undefined,
-        updates: [], proposedFix: '', frSignOff: false, hdValidation: false, slaBreached: false, escalationLevel: 1, escalations: [], reopens: [], history: [hist(`Complaint logged via ${channelFor(authority)} (${authority})`)],
+        ...(draft ? { draft: true } : {}),
+        updates: [], proposedFix: '', frSignOff: false, hdValidation: false, slaBreached: false, escalationLevel: 1, escalations: [], reopens: [], history: [hist(draft ? `Complaint saved as draft via ${channelFor(authority)} (${authority}) — not yet submitted` : `Complaint logged via ${channelFor(authority)} (${authority})`)],
       }],
       sess(),
     )
-    await audit({ entity: 'Complaint', ref: complaintId, action: 'Complaint created', after: c!.toObject() })
+    await audit({ entity: 'Complaint', ref: complaintId, action: draft ? 'Complaint draft saved' : 'Complaint created', after: c!.toObject() })
+    // a draft is the maker's own work in progress: no CRM-check task and no franchise alert until it is submitted
+    if (draft) return (await Complaint.findOne({ complaintId }, null, sess()))!.toObject()
     if (pendingCheck) {
       // with the CRM Executive (franchise reporting manager, else the Complaint module owner) to check / edit / submit
       await emitWorkflow({ module: 'Complaint', event: 'Pending', refId: complaintId, frId: site.frId, vars: { ...vars(c!), Pending_Action: 'CRM check, edit if required and submit' }, nextAction: { title: `Check and submit complaint ${complaintId} (${site.atmId} · ${input.subcategory}) raised in the app`, ownerId: await crmExecutiveOf(site.frId), dueHours: Math.max(1, RESPONSE_MIN[priority] / 60), priority } })
@@ -197,7 +211,7 @@ export async function setTicketNo(id: string, ticketNo: string) {
  * (the owner if assigned, plus the franchise's CRM executive / reporting manager) once, so they send a reminder.
  */
 export async function ticketOverdueJob(nowMs = Date.now()) {
-  const due = await Complaint.find({ status: 'Open', ticketNo: { $in: [null, ''] }, ticketAlertAt: null, receivedAt: { $lte: new Date(nowMs - 4 * HOUR) } }).limit(500)
+  const due = await Complaint.find({ status: 'Open', draft: { $ne: true }, ticketNo: { $in: [null, ''] }, ticketAlertAt: null, receivedAt: { $lte: new Date(nowMs - 4 * HOUR) } }).limit(500)
   let sent = 0
   for (const c of due) {
     const fr = await Franchise.findOne({ frId: c.frId }, { reportingManager: 1 }).lean()
@@ -370,7 +384,7 @@ export async function reopenComplaint(id: string, reason: string, req: Request) 
 
 /** SLA breach escalation: L2 at breach, L3 once half the SLA again has passed. Idempotent. */
 export async function runComplaintSla(nowMs = Date.now()) {
-  const due = await Complaint.find({ status: 'Open', slaDueAt: { $lte: new Date(nowMs) }, escalationLevel: { $lt: 3 } }, { complaintId: 1 }).lean()
+  const due = await Complaint.find({ status: 'Open', draft: { $ne: true }, slaDueAt: { $lte: new Date(nowMs) }, escalationLevel: { $lt: 3 } }, { complaintId: 1 }).lean()
   let escalated = 0
   for (const { complaintId } of due) {
     try {

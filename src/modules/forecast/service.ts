@@ -9,7 +9,10 @@ import { CashLoadingRecord } from '../cashloading/model.js'
 import { TxnRecord } from '../txndata/model.js'
 import { daysBetween, isoAdd } from '../cbr/shared.js'
 import { Site } from '../sites/model.js'
-import { ALF_MAX_DAYS, AlfForecast, CashForecast, type AlfForecastDoc, type CashForecastDoc, type ForecastKind, type ForecastStatus } from './model.js'
+import { Franchise } from '../franchises/model.js'
+import { EmailLog } from '../workflow/model.js'
+import { emitWorkflow } from '../workflow/service.js'
+import { ALF_MAX_DAYS, AlfForecast, CashForecast, type AlfEmailStatus, type AlfForecastDoc, type CashForecastDoc, type ForecastKind, type ForecastStatus } from './model.js'
 
 const inr = (p: number) => `₹${(p / 100).toLocaleString('en-IN')}`
 
@@ -125,7 +128,13 @@ export async function suggestIndent(kind: ForecastKind, atmId: string, date: str
 }
 
 // ── ALF forecast ──
-export type AlfFcInput = { atmId: string; type: 'Monthly' | 'Weekly'; start: string; reversal: string; amountPaise: number; purpose: string }
+// Client UAT 16.12.2026: "ALF Forecast" (the SF cash forecast and ALF register tiles merged). Form: ATM ID (FR name /
+// mobile from the Site Master), ALF Type Monthly / Weekend, Requested To HPY / Bank, requested amount, funding date,
+// reversal date, purpose / remark, issued fund, received fund. Save (Draft) → View → Submit → Email (status on the record).
+export type AlfFcInput = {
+  atmId: string; type: AlfForecastDoc['type']; start: string; reversal: string; amountPaise: number; purpose: string
+  requestedTo?: AlfForecastDoc['requestedTo']; issuedFundPaise?: number; receivedFundPaise?: number
+}
 async function validateAlfFc(i: AlfFcInput, ignoreId?: string) {
   const site = await Site.findOne({ atmId: i.atmId.trim().toUpperCase() }, null, sess()).lean()
   if (!site) throw badRequest(`${i.atmId} not found in Site Master`, undefined, 'SITE_NOT_FOUND')
@@ -136,11 +145,29 @@ async function validateAlfFc(i: AlfFcInput, ignoreId?: string) {
   return site
 }
 
+/** FR name / mobile of the site's franchise (Site Master → Franchise registry). */
+async function frContact(frId: string) {
+  const fr = await Franchise.findOne({ frId }, { name: 1, contactMobile: 1, contactEmail: 1 }, sess()).lean()
+  return { frName: fr?.name ?? '', mobile: fr?.contactMobile ?? '', email: fr?.contactEmail ?? '' }
+}
+
+/** Form auto-fill: ATM ID → site + FR name / mobile (Site Master → Franchise registry). */
+export async function alfSiteInfo(atmId: string) {
+  const site = await Site.findOne({ atmId: atmId.trim().toUpperCase() }, { atmId: 1, siteId: 1, frId: 1, siteType: 1, state: 1, district: 1 }).lean()
+  if (!site) throw notFound(`ATM ${atmId.trim().toUpperCase()} in the Site Master`)
+  const { frName, mobile } = await frContact(site.frId)
+  return { atmId: site.atmId, siteId: site.siteId, frId: site.frId, siteType: site.siteType, state: site.state, city: site.district, frName, mobile }
+}
+
 export async function createAlfFc(i: AlfFcInput) {
   return withTransaction(async () => {
     const actor = currentActor()
     const site = await validateAlfFc(i)
-    const [doc] = await AlfForecast.create([{ alfFcId: await nextId('ALFFC', 6), ...i, atmId: site.atmId, siteId: site.siteId, frId: site.frId, purpose: i.purpose.trim(), status: 'Draft', maker: actor.userId, makerName: actor.name, log: [{ at: new Date(), by: actor.name, text: 'Created' }] }], sess())
+    const { frName, mobile } = await frContact(site.frId)
+    const [doc] = await AlfForecast.create(
+      [{ alfFcId: await nextId('ALFFC', 6), ...i, atmId: site.atmId, siteId: site.siteId, frId: site.frId, frName, mobile, purpose: i.purpose.trim(), status: 'Draft', emailStatus: 'Not sent', maker: actor.userId, makerName: actor.name, log: [{ at: new Date(), by: actor.name, text: 'Created' }] }],
+      sess(),
+    )
     await audit({ entity: 'ALF Forecast', ref: doc!.alfFcId, action: 'ALF forecast created', after: doc!.toObject() })
     return doc!.toObject()
   })
@@ -158,9 +185,13 @@ export async function updateAlfFc(id: string, patch: Partial<AlfFcInput>) {
     const r = await loadFc(id)
     if (r.status !== 'Draft' && r.status !== 'Rejected') throw conflict(`${r.status} ALF cannot be edited — ask the approver to reject it first`, 'NOT_EDITABLE')
     const before = r.toObject()
-    const next = { atmId: r.atmId, type: r.type, start: r.start, reversal: r.reversal, amountPaise: r.amountPaise, purpose: r.purpose, ...patch }
+    const next: AlfFcInput = {
+      atmId: r.atmId, type: r.type, start: r.start, reversal: r.reversal, amountPaise: r.amountPaise, purpose: r.purpose,
+      requestedTo: r.requestedTo, issuedFundPaise: r.issuedFundPaise, receivedFundPaise: r.receivedFundPaise, ...patch,
+    }
     const site = await validateAlfFc(next, id)
-    Object.assign(r, { ...next, atmId: site.atmId, siteId: site.siteId, frId: site.frId, status: 'Draft', maker: actor.userId, makerName: actor.name })
+    const { frName, mobile } = await frContact(site.frId)
+    Object.assign(r, { ...next, atmId: site.atmId, siteId: site.siteId, frId: site.frId, frName, mobile, status: 'Draft', maker: actor.userId, makerName: actor.name })
     r.log.push({ at: new Date(), by: actor.name, text: 'Edited' })
     await r.save(sess())
     await audit({ entity: 'ALF Forecast', ref: id, action: 'ALF forecast edited', before, after: r.toObject() })
@@ -178,6 +209,26 @@ export async function deleteAlfFc(id: string) {
   })
 }
 
+/**
+ * Submit → Email: the workflow engine's email (ALF · Submit template, else GENERIC_SUBMIT → Approver; the franchise's
+ * contact e-mail in CC) is queued in the email log and dispatched after commit. The record keeps the email id and
+ * status (Pending until the provider answers; the list reads the live Sent / Failed from the email log).
+ */
+async function emailAlfFc(r: InstanceType<typeof AlfForecast>) {
+  const { frName, email } = await frContact(r.frId)
+  const ev = await emitWorkflow({
+    module: 'ALF', event: 'Submit', refId: r.alfFcId, frId: r.frId, franchiseEmail: email || undefined, cc: email ? [email] : undefined,
+    vars: {
+      Record_ID: r.alfFcId, Site_ID: r.siteId, ATM_ID: r.atmId, Franchise_Name: r.frName || frName || r.frId, Current_Status: 'Submitted', Pending_Action: 'ALF forecast approval',
+      Email_Subject: `ALF Forecast ${r.alfFcId} – ${r.atmId} – ${r.type} ${inr(r.amountPaise)}${r.requestedTo ? ` (to ${r.requestedTo})` : ''}`,
+    },
+  })
+  r.emailRef = ev.emailId
+  r.emailAt = new Date()
+  r.emailStatus = ev.emailId ? 'Pending' : 'Failed'
+  r.log.push({ at: new Date(), by: 'System', text: ev.emailId ? `Email queued (${ev.emailId})` : 'Email not sent: no active template' })
+}
+
 const FC_FROM: Record<'Submitted' | 'Approved' | 'Rejected' | 'Reversed', AlfForecastDoc['status'][]> = { Submitted: ['Draft', 'Rejected'], Approved: ['Submitted'], Rejected: ['Submitted'], Reversed: ['Approved'] }
 export async function alfFcStatus(ids: string[], to: 'Submitted' | 'Approved' | 'Rejected' | 'Reversed') {
   return withTransaction(async () => {
@@ -192,6 +243,10 @@ export async function alfFcStatus(ids: string[], to: 'Submitted' | 'Approved' | 
         r.status = to
         if (to === 'Approved' || to === 'Rejected') Object.assign(r, { checker: actor.userId, checkerName: actor.name, checkedAt: new Date() })
         r.log.push({ at: new Date(), by: actor.name, text: to })
+        if (to === 'Submitted') {
+          r.submittedAt = new Date()
+          await emailAlfFc(r)
+        }
         await r.save(sess())
         done.push(r.alfFcId)
       }
@@ -199,6 +254,59 @@ export async function alfFcStatus(ids: string[], to: 'Submitted' | 'Approved' | 
     if (done.length) await audit({ entity: 'ALF Forecast', ref: done.join(','), action: `${done.length} ALF forecast(s) ${to.toLowerCase()}` })
     return { updated: done, skipped }
   })
+}
+
+/** Submit one ALF forecast (the View step's Submit button) and return it with its email status. */
+export async function submitAlfFcOne(id: string) {
+  const res = await alfFcStatus([id], 'Submitted')
+  if (!res.updated.length) {
+    const why = res.skipped[0]?.reason ?? 'Not submitted'
+    if (why === 'Not found') throw notFound('ALF forecast')
+    throw conflict(why, 'INVALID_STATE')
+  }
+  return getAlfFc(id)
+}
+
+/** Re-send the email of a submitted / approved ALF forecast whose email failed or was never sent. */
+export async function resendAlfFcEmail(id: string) {
+  await withTransaction(async () => {
+    const r = await loadFc(id)
+    if (r.status === 'Draft' || r.status === 'Rejected') throw conflict('Submit the ALF forecast first — the email goes out on Submit.', 'INVALID_STATE')
+    const live = await liveEmailStatus([r.toObject()])
+    const cur = live.get(r.alfFcId) ?? r.emailStatus
+    if (cur === 'Sent' || cur === 'Pending') throw conflict(`Email already ${cur.toLowerCase()}.`, 'ALREADY_EMAILED')
+    await emailAlfFc(r)
+    await r.save(sess())
+    await audit({ entity: 'ALF Forecast', ref: id, action: 'ALF forecast email re-sent', detail: r.emailRef })
+  })
+  return getAlfFc(id)
+}
+
+/** Email status from the email log (Sent / Failed once the provider answered), else the stored one. */
+async function liveEmailStatus(rows: Pick<AlfForecastDoc, 'alfFcId' | 'emailRef' | 'emailStatus'>[]) {
+  const refs = rows.map((r) => r.emailRef).filter((x): x is string => !!x)
+  const logs = refs.length ? await EmailLog.find({ emailId: { $in: refs } }, { emailId: 1, status: 1 }).lean() : []
+  const byRef = new Map(logs.map((l) => [l.emailId, l.status as string]))
+  const out = new Map<string, AlfEmailStatus | undefined>()
+  for (const r of rows) {
+    const s = r.emailRef ? byRef.get(r.emailRef) : undefined
+    out.set(r.alfFcId, s === 'Sent' || s === 'Failed' || s === 'Pending' ? s : r.emailStatus)
+  }
+  return out
+}
+
+async function frContacts(frIds: string[]) {
+  const frs = await Franchise.find({ frId: { $in: [...new Set(frIds)] } }, { frId: 1, name: 1, contactMobile: 1 }).lean()
+  return new Map(frs.map((f) => [f.frId, { frName: f.name ?? '', mobile: f.contactMobile ?? '' }]))
+}
+
+/** One ALF forecast for the View step (FR name / mobile filled from the franchise when the record predates them). */
+export async function getAlfFc(id: string, scope: Record<string, unknown> = {}) {
+  const r = await AlfForecast.findOne({ alfFcId: id, ...scope }).lean()
+  if (!r) throw notFound('ALF forecast')
+  const fr = await frContact(r.frId)
+  const live = await liveEmailStatus([r])
+  return { ...r, frName: r.frName || fr.frName, mobile: r.mobile || fr.mobile, emailStatus: live.get(r.alfFcId) ?? r.emailStatus }
 }
 
 export async function listAlfFc(q: { status?: string; atmId?: string; from?: string; to?: string; frId?: string }, scope: Record<string, unknown>) {
@@ -213,6 +321,49 @@ export async function listAlfFc(q: { status?: string; atmId?: string; from?: str
   return {
     items,
     kpi: { total: items.length, pendingApproval: items.filter((r) => r.status === 'Submitted').length, approvedPaise: items.filter((r) => r.status === 'Approved').reduce((s, r) => s + r.amountPaise, 0), livePaise: live.reduce((s, r) => s + r.amountPaise, 0) },
+  }
+}
+
+/** One row of the merged "ALF Forecast" data table (UAT 16.12.2026 columns). */
+export type AlfSheetRow = {
+  id: string; source: 'ALF' | 'SF forecast'; atmId: string; siteId: string; frId: string; frName: string; mobile: string; type: string; requestedTo: string
+  requestedAmountPaise: number; fundingDate: string; reversalDate: string; purpose: string; issuedFundPaise: number | null; receivedFundPaise: number | null
+  emailStatus: string; status: string; makerName: string; updatedAt?: Date
+}
+
+/**
+ * The merged ALF Forecast list: ALF forecasts (with the UAT 16.12 fields) plus, read-only, the SF cash forecasts made
+ * before the rename (franchise app / old SF page) with the new fields blank — no data is lost or migrated.
+ */
+export async function alfSheet(q: { status?: string; atmId?: string; from?: string; to?: string; frId?: string; legacy?: boolean }, scope: Record<string, unknown>) {
+  const { items } = await listAlfFc(q, scope)
+  const sf: FilterQuery<CashForecastDoc> = { ...scope, kind: 'SF' }
+  if (q.status) sf.status = q.status as CashForecastDoc['status']
+  if (q.frId && !scope.frId) sf.frId = q.frId
+  if (q.atmId) sf.atmId = q.atmId.toUpperCase()
+  if (q.from || q.to) sf.date = { ...(q.from ? { $gte: q.from } : {}), ...(q.to ? { $lte: q.to } : {}) }
+  const legacy = q.legacy === false || (q.status && q.status === 'Reversed') ? [] : await CashForecast.find(sf).sort({ date: -1 }).limit(1000).lean()
+  const fr = await frContacts([...items.map((r) => r.frId), ...legacy.map((r) => r.frId)])
+  const live = await liveEmailStatus(items)
+  const rows: AlfSheetRow[] = [
+    ...items.map((r) => ({
+      id: r.alfFcId, source: 'ALF' as const, atmId: r.atmId, siteId: r.siteId, frId: r.frId, frName: r.frName || fr.get(r.frId)?.frName || '', mobile: r.mobile || fr.get(r.frId)?.mobile || '',
+      type: r.type, requestedTo: r.requestedTo ?? '', requestedAmountPaise: r.amountPaise, fundingDate: r.start, reversalDate: r.reversal, purpose: r.purpose ?? '',
+      issuedFundPaise: r.issuedFundPaise ?? null, receivedFundPaise: r.receivedFundPaise ?? null, emailStatus: live.get(r.alfFcId) ?? '', status: r.status, makerName: r.makerName ?? '', updatedAt: (r as { updatedAt?: Date }).updatedAt,
+    })),
+    ...legacy.map((r) => ({
+      id: r.forecastId, source: 'SF forecast' as const, atmId: r.atmId, siteId: r.siteId, frId: r.frId, frName: fr.get(r.frId)?.frName ?? '', mobile: fr.get(r.frId)?.mobile ?? '',
+      type: '', requestedTo: '', requestedAmountPaise: r.requiredIndentPaise, fundingDate: r.date, reversalDate: '', purpose: r.reason ?? '',
+      issuedFundPaise: null, receivedFundPaise: null, emailStatus: '', status: r.status, makerName: r.makerName ?? '', updatedAt: (r as { updatedAt?: Date }).updatedAt,
+    })),
+  ].sort((a, b) => b.fundingDate.localeCompare(a.fundingDate) || a.atmId.localeCompare(b.atmId))
+  const alf = rows.filter((r) => r.source === 'ALF')
+  return {
+    items: rows,
+    kpi: {
+      total: rows.length, alf: alf.length, legacySf: rows.length - alf.length, draft: alf.filter((r) => r.status === 'Draft').length, submitted: alf.filter((r) => r.status === 'Submitted').length,
+      requestedPaise: alf.filter((r) => r.status !== 'Rejected').reduce((s, r) => s + r.requestedAmountPaise, 0), emailFailed: alf.filter((r) => r.emailStatus === 'Failed').length,
+    },
   }
 }
 

@@ -20,7 +20,9 @@ import { CashLoadingRecord } from '../cashloading/model.js'
 import { CbrRecord } from '../cbr/model.js'
 import { EodRecord } from '../eod/model.js'
 import { recordAiRun, SERVER_RULE_VERSION } from './aiRuns.js'
-import { HAMP_STATUSES, HampRow, RP_DELIVERY_STATUSES, RpRoll } from './model.js'
+import { HAMP_STATUSES, HampRow, RP_COURIERS, RP_DELIVERY_STATUSES, RP_MACHINE_TYPES, RpRoll, type RpMachineType } from './model.js'
+import { Franchise } from '../franchises/model.js'
+import { Site } from '../sites/model.js'
 import { franchiseName, FUNDING_MODELS, hist, opsGuard, resolveSite, type FundingModel } from './shared.js'
 import { EXPORT_CAP, MIS_CATEGORIES, REPORTS, sendCsvFile, sendXlsx } from './mis.js'
 import { COMMON_STATUSES, STATUS_MAP } from './statuses.js'
@@ -145,24 +147,52 @@ opsIntelRouter.get('/overview', opsGuard('AI Overview', ['View']), validate({ qu
 const RP_VIEW = opsGuard('MIS & Reports', ['View'])
 // RP roll / HAMP dispatch entries are dak-desk work: Postal / Courier Create / Process (or Control)
 const RP_WRITE = opsGuard('Postal / Courier', ['Create', 'Process'])
+// client UAT 16.12.2026: "Despatch Challan No." is shown as "POD Number" (podNumber is accepted as an alias and stored in
+// despatchChallanNo, so old records read the same) and optional; machineType (NCR / CRM / Perto) defaults from the Site Master.
 const rpBody = z.object({
-  atmOrSite: z.string().min(1), hubLocation: z.string().default(''), frAddressWithPin: z.string().default(''), frNumber: z.string().default(''), despatchChallanNo: z.string().trim().min(1), courierName: z.string().trim().min(2),
+  atmOrSite: z.string().min(1), hubLocation: z.string().default(''), frAddressWithPin: z.string().default(''), frNumber: z.string().default(''),
+  despatchChallanNo: z.string().trim().max(80).optional(), podNumber: z.string().trim().max(80).optional(), courierName: z.string().trim().min(2).max(80), machineType: z.enum(RP_MACHINE_TYPES).optional(),
   docketNo: z.string().trim().min(2), rolls: z.number().int().min(1).max(500).default(1), dispatchDate: zIsoDate, deliveryStatus: z.enum(RP_DELIVERY_STATUSES).default('Dispatched'), deliveryStatusDate: zIsoDate.or(z.literal('')).default(''), remarks: z.string().default(''), documentFileId: z.string().optional(),
 })
-opsIntelRouter.get('/rp-rolls', RP_VIEW, validate({ query: paginationQuery.extend({ deliveryStatus: z.string().optional(), state: z.string().optional(), atmId: z.string().toUpperCase().optional() }) }), async (req, res) => {
+const siteMachine = (m?: string): RpMachineType | '' => RP_MACHINE_TYPES.find((x) => x.toLowerCase() === String(m ?? '').trim().toLowerCase()) ?? ''
+/** Body → stored fields: podNumber wins over despatchChallanNo, machine type falls back to the Site Master machine. */
+function rpFields(b: Omit<z.infer<typeof rpBody>, 'atmOrSite'>, s: { machineType?: string }) {
+  const { podNumber, despatchChallanNo, machineType, ...rest } = b
+  return { ...rest, despatchChallanNo: podNumber ?? despatchChallanNo ?? '', machineType: machineType ?? siteMachine(s.machineType) }
+}
+/** List rows: podNumber alias, machine type (stored or Site Master) and the franchise mobile (FR number or franchise contact). */
+async function withRpExtras<T extends { frId?: string; atmId?: string; frNumber?: string; despatchChallanNo?: string; machineType?: string }>(items: T[]) {
+  const frIds = [...new Set(items.map((r) => r.frId).filter(Boolean))] as string[]
+  const atms = [...new Set(items.filter((r) => !r.machineType).map((r) => r.atmId).filter(Boolean))] as string[]
+  const [frs, sites] = await Promise.all([
+    frIds.length ? Franchise.find({ frId: { $in: frIds } }, { frId: 1, contactMobile: 1 }).lean() : [],
+    atms.length ? Site.find({ atmId: { $in: atms } }, { atmId: 1, machineType: 1 }).lean() : [],
+  ])
+  const mob = new Map(frs.map((f) => [f.frId, f.contactMobile ?? '']))
+  const mach = new Map(sites.map((x) => [x.atmId, siteMachine(x.machineType)]))
+  return items.map((r) => ({ ...r, podNumber: r.despatchChallanNo ?? '', machineType: r.machineType || mach.get(r.atmId ?? '') || '', mobile: r.frNumber || mob.get(r.frId ?? '') || '' }))
+}
+opsIntelRouter.get('/rp-rolls/options', RP_VIEW, (_req, res) => res.json({ couriers: RP_COURIERS, machineTypes: RP_MACHINE_TYPES, deliveryStatuses: RP_DELIVERY_STATUSES }))
+opsIntelRouter.get('/rp-rolls', RP_VIEW, validate({ query: paginationQuery.extend({ deliveryStatus: z.string().optional(), state: z.string().optional(), atmId: z.string().toUpperCase().optional(), machineType: z.enum(RP_MACHINE_TYPES).optional(), courierName: z.string().max(80).optional() }) }), async (req, res) => {
   const q = req.valid.query
-  res.json(await paginate(RpRoll, { deleted: { $ne: true }, ...pickFilters(q, ['deliveryStatus', 'state', 'atmId']), ...textFilter(q.q, ['rpId', 'atmId', 'franchiseeName', 'docketNo', 'despatchChallanNo']) }, q, { defaultSort: '-dispatchDate', projection: HIDE }))
+  const page = await paginate(RpRoll, { deleted: { $ne: true }, ...pickFilters(q, ['deliveryStatus', 'state', 'atmId', 'machineType', 'courierName']), ...textFilter(q.q, ['rpId', 'atmId', 'franchiseeName', 'docketNo', 'despatchChallanNo', 'courierName']) }, q, { defaultSort: '-dispatchDate', projection: HIDE })
+  res.json({ ...page, items: await withRpExtras(page.items) })
+})
+opsIntelRouter.get('/rp-rolls/:id', RP_VIEW, async (req, res) => {
+  const r = await RpRoll.findOne({ rpId: String(req.params.id), deleted: { $ne: true } }, HIDE).lean()
+  if (!r) throw notFound('RP roll dispatch')
+  res.json((await withRpExtras([r]))[0])
 })
 opsIntelRouter.post('/rp-rolls', RP_WRITE, validate({ body: rpBody }), async (req, res) => {
   const { atmOrSite, ...b } = req.valid.body
   const out = await withTransaction(async () => {
     const s = await resolveSite(atmOrSite)
     const rpId = await nextId('RPR', 5)
-    const [r] = await RpRoll.create([{ ...b, rpId, atmId: s.atmId, siteId: s.siteId, frId: s.frId, franchiseeName: await franchiseName(s.frId), state: s.state, pinCode: s.pin, frAddressWithPin: b.frAddressWithPin || `${s.address}, ${s.district}, ${s.state} ${s.pin}`, createdBy: currentActor().userId, history: [hist('Dispatch recorded')] }], sess())
+    const [r] = await RpRoll.create([{ ...rpFields(b, s), rpId, atmId: s.atmId, siteId: s.siteId, frId: s.frId, franchiseeName: await franchiseName(s.frId), state: s.state, pinCode: s.pin, frAddressWithPin: b.frAddressWithPin || `${s.address}, ${s.district}, ${s.state} ${s.pin}`, createdBy: currentActor().userId, history: [hist('Dispatch recorded')] }], sess())
     await audit({ entity: 'RpRoll', ref: rpId, action: 'RP rolls dispatch recorded', after: r!.toObject() })
     return r!.toObject()
   })
-  res.status(201).json(out)
+  res.status(201).json((await withRpExtras([out]))[0])
 })
 // client 13.12.2026 ("rp rolls include bulk upload"): one row per dispatch from the uploaded sheet. Each row is saved on its
 // own, so a bad row (unknown ATM, missing challan / docket, bad date) is reported and the good rows still go in.
@@ -182,7 +212,7 @@ opsIntelRouter.post('/rp-rolls/bulk', RP_WRITE, validate({ body: z.object({ file
       const rpId = await withTransaction(async () => {
         const s = await resolveSite(atmOrSite)
         const id = await nextId('RPR', 5)
-        const [r] = await RpRoll.create([{ ...b, rpId: id, atmId: s.atmId, siteId: s.siteId, frId: s.frId, franchiseeName: await franchiseName(s.frId), state: s.state, pinCode: s.pin, frAddressWithPin: b.frAddressWithPin || `${s.address}, ${s.district}, ${s.state} ${s.pin}`, createdBy: currentActor().userId, history: [hist(`Dispatch recorded (bulk upload ${fileName}, line ${line})`)] }], sess())
+        const [r] = await RpRoll.create([{ ...rpFields(b, s), rpId: id, atmId: s.atmId, siteId: s.siteId, frId: s.frId, franchiseeName: await franchiseName(s.frId), state: s.state, pinCode: s.pin, frAddressWithPin: b.frAddressWithPin || `${s.address}, ${s.district}, ${s.state} ${s.pin}`, createdBy: currentActor().userId, history: [hist(`Dispatch recorded (bulk upload ${fileName}, line ${line})`)] }], sess())
         await audit({ entity: 'RpRoll', ref: id, action: 'RP rolls dispatch recorded (bulk upload)', after: r!.toObject() })
         return id
       })
@@ -194,18 +224,26 @@ opsIntelRouter.post('/rp-rolls/bulk', RP_WRITE, validate({ body: z.object({ file
   res.status(created.length ? 201 : 200).json({ fileName, total: rows.length, created, errors })
 })
 // despatchChallanNo / dispatchDate / hubLocation / rolls: the dak desk fulfils a franchise app request (rpSelf.ts) by filling them in
-opsIntelRouter.patch('/rp-rolls/:id', RP_WRITE, validate({ body: z.object({ deliveryStatus: z.enum(RP_DELIVERY_STATUSES).optional(), deliveryStatusDate: zIsoDate.optional(), remarks: z.string().optional(), docketNo: z.string().optional(), courierName: z.string().optional(), despatchChallanNo: z.string().trim().max(80).optional(), dispatchDate: zIsoDate.optional(), hubLocation: z.string().max(120).optional(), rolls: z.number().int().min(1).max(500).optional() }) }), async (req, res) => {
+// client UAT 16.12.2026: the entry form also edits a saved record (ATM ID link in the list) — podNumber (alias of
+// despatchChallanNo), machineType, delivery address and FR number can be corrected too. The ATM / site stays fixed.
+const rpPatch = z.object({
+  deliveryStatus: z.enum(RP_DELIVERY_STATUSES).optional(), deliveryStatusDate: zIsoDate.or(z.literal('')).optional(), remarks: z.string().max(500).optional(), docketNo: z.string().trim().max(80).optional(), courierName: z.string().trim().max(80).optional(),
+  despatchChallanNo: z.string().trim().max(80).optional(), podNumber: z.string().trim().max(80).optional(), machineType: z.enum(RP_MACHINE_TYPES).optional(), dispatchDate: zIsoDate.optional(), hubLocation: z.string().max(120).optional(),
+  frAddressWithPin: z.string().trim().max(300).optional(), frNumber: z.string().trim().max(20).optional(), rolls: z.number().int().min(1).max(500).optional(),
+})
+opsIntelRouter.patch('/rp-rolls/:id', RP_WRITE, validate({ body: rpPatch }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await RpRoll.findOne({ rpId: String(req.params.id), deleted: { $ne: true } }, null, sess())
     if (!r) throw notFound('RP roll dispatch')
     const before = r.toObject()
-    Object.assign(r, req.valid.body)
+    const { podNumber, ...patch } = req.valid.body
+    Object.assign(r, patch, podNumber !== undefined ? { despatchChallanNo: podNumber } : {})
     r.history.push(hist(`Updated ${Object.keys(req.valid.body).join(', ')}`))
     await r.save(sess())
     await audit({ entity: 'RpRoll', ref: r.rpId, action: 'RP rolls dispatch updated', before, after: r.toObject() })
     return r.toObject()
   })
-  res.json(out)
+  res.json((await withRpExtras([out]))[0])
 })
 
 /** Soft delete (Super Admin / Admin, reason mandatory): the row is hidden from the register but kept for audit. */
@@ -226,6 +264,13 @@ opsIntelRouter.delete('/rp-rolls/:id', opsGuard('MIS & Reports', ['Control']), v
 })
 
 // ── HAMP report ─────────────────────────────────────────────────────────
+/** client UAT 16.12.2026: Mobile column = the franchise's contact mobile (Site Master → franchise mapping). */
+async function withHampMobile<T extends { frId?: string }>(items: T[]) {
+  const frIds = [...new Set(items.map((r) => r.frId).filter(Boolean))] as string[]
+  const frs = frIds.length ? await Franchise.find({ frId: { $in: frIds } }, { frId: 1, contactMobile: 1 }).lean() : []
+  const mob = new Map(frs.map((f) => [f.frId, f.contactMobile ?? '']))
+  return items.map((r) => ({ ...r, mobile: mob.get(r.frId ?? '') || '' }))
+}
 opsIntelRouter.get('/hamp', RP_VIEW, validate({ query: paginationQuery.extend({ type: z.enum(['ATM', 'CRM']).optional(), status: z.string().optional(), date: zIsoDate.optional() }) }), async (req, res) => {
   const q = req.valid.query
   const f = { ...pickFilters(q, ['type', 'status', 'date']), ...textFilter(q.q, ['hampId', 'atmId', 'franchiseeName', 'spoc']) }
@@ -233,7 +278,7 @@ opsIntelRouter.get('/hamp', RP_VIEW, validate({ query: paginationQuery.extend({ 
     paginate(HampRow, f, q, { defaultSort: '-date', projection: HIDE }),
     HampRow.aggregate([{ $match: f }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
   ])
-  res.json({ ...page, summary: Object.fromEntries(summary.map((s) => [s._id || 'Blank', s.n])), statuses: HAMP_STATUSES.filter(Boolean) })
+  res.json({ ...page, items: await withHampMobile(page.items), summary: Object.fromEntries(summary.map((s) => [s._id || 'Blank', s.n])), statuses: HAMP_STATUSES.filter(Boolean) })
 })
 const hampBody = z.object({ type: z.enum(['ATM', 'CRM']), spoc: z.string().trim().min(2), atmOrSite: z.string().min(1), cbrDate: z.string().default(''), counterDate: z.string().default(''), status: z.string().max(80).default(''), remarks: z.string().default(''), date: zIsoDate })
 opsIntelRouter.post('/hamp', RP_WRITE, validate({ body: hampBody }), async (req, res) => {
@@ -245,7 +290,7 @@ opsIntelRouter.post('/hamp', RP_WRITE, validate({ body: hampBody }), async (req,
     await audit({ entity: 'HampRow', ref: hampId, action: 'HAMP row created', after: r!.toObject() })
     return r!.toObject()
   })
-  res.status(201).json(out)
+  res.status(201).json((await withHampMobile([out]))[0])
 })
 opsIntelRouter.patch('/hamp/:id', RP_WRITE, validate({ body: z.object({ status: z.string().max(80).optional(), remarks: z.string().optional(), cbrDate: z.string().optional(), counterDate: z.string().optional(), spoc: z.string().optional() }) }), async (req, res) => {
   const out = await withTransaction(async () => {
@@ -258,5 +303,5 @@ opsIntelRouter.patch('/hamp/:id', RP_WRITE, validate({ body: z.object({ status: 
     await audit({ entity: 'HampRow', ref: r.hampId, action: 'HAMP row updated', before, after: r.toObject() })
     return r.toObject()
   })
-  res.json(out)
+  res.json((await withHampMobile([out]))[0])
 })

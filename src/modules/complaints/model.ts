@@ -107,6 +107,8 @@ export type ComplaintDoc = {
   contacts?: { rh?: Contact; ssm?: Contact; rm?: Contact; engineer?: Contact }
   /** App-raised complaints wait for the CRM Executive to check / edit / submit; absent on older records (= submitted). */
   crmCheck?: 'Pending' | 'Submitted'
+  /** UAT 16.12.2026 (Save → View → Submit): saved from the web form, not yet submitted. No e-mail, ticket alert or escalation until submitted. */
+  draft?: boolean
   submittedAt?: Date
   submittedBy?: string
   submittedByName?: string
@@ -175,6 +177,7 @@ const ComplaintSchema = new Schema<ComplaintDoc>(
       { _id: false },
     ),
     crmCheck: { type: String, enum: ['Pending', 'Submitted'], index: true },
+    draft: Boolean,
     submittedAt: Date,
     submittedBy: String,
     submittedByName: String,

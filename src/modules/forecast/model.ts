@@ -43,10 +43,19 @@ const CashForecastSchema = new Schema<CashForecastDoc>(
 CashForecastSchema.index({ kind: 1, date: 1, atmId: 1 }, { unique: true })
 export const CashForecast = mongoose.model<CashForecastDoc>('CashForecast', CashForecastSchema, 'cash_forecasts')
 
-export const ALF_FC_TYPES = ['Monthly', 'Weekly'] as const
+/**
+ * ALF forecast types. Client UAT 16.12.2026 ("ALF Forecast", merged SF cash forecast + ALF register tile): ALF Type is
+ * Monthly / Weekend. "Weekly" stays accepted for records and uploads made before the rename (shown as is).
+ */
+export const ALF_FC_TYPES = ['Monthly', 'Weekend', 'Weekly'] as const
 export const ALF_FC_STATUSES = ['Draft', 'Submitted', 'Approved', 'Rejected', 'Reversed'] as const
 export type AlfFcStatus = (typeof ALF_FC_STATUSES)[number]
-export const ALF_MAX_DAYS: Record<(typeof ALF_FC_TYPES)[number], number> = { Weekly: 7, Monthly: 31 }
+export const ALF_MAX_DAYS: Record<(typeof ALF_FC_TYPES)[number], number> = { Weekly: 7, Weekend: 7, Monthly: 31 }
+/** UAT 16.12.2026: "Requested To" dropdown. */
+export const ALF_REQUESTED_TO = ['HPY', 'Bank'] as const
+/** Email notification sent on Submit (Pending = queued, Sent / Failed = provider result; "Not sent" = never submitted). */
+export const ALF_EMAIL_STATUSES = ['Not sent', 'Pending', 'Sent', 'Failed'] as const
+export type AlfEmailStatus = (typeof ALF_EMAIL_STATUSES)[number]
 export type AlfForecastDoc = Maker & {
   alfFcId: string
   atmId: string
@@ -58,12 +67,25 @@ export type AlfForecastDoc = Maker & {
   amountPaise: number
   purpose: string
   status: AlfFcStatus
+  // ── UAT 16.12.2026 (all optional: records made before stay valid and show these blank) ──
+  /** FR name / mobile from the Site Master's franchise at save time. */
+  frName?: string
+  mobile?: string
+  requestedTo?: (typeof ALF_REQUESTED_TO)[number]
+  issuedFundPaise?: number
+  receivedFundPaise?: number
+  emailStatus?: AlfEmailStatus
+  emailRef?: string
+  emailAt?: Date
+  submittedAt?: Date
 }
 const AlfForecastSchema = new Schema<AlfForecastDoc>(
   {
     alfFcId: { type: String, required: true, unique: true }, atmId: { type: String, index: true }, siteId: String, frId: { type: String, index: true },
     type: { type: String, enum: ALF_FC_TYPES }, start: String, reversal: String, amountPaise: Number, purpose: String,
     status: { type: String, enum: ALF_FC_STATUSES, default: 'Draft', index: true }, ...MakerDef,
+    frName: String, mobile: String, requestedTo: { type: String, enum: ALF_REQUESTED_TO }, issuedFundPaise: Number, receivedFundPaise: Number,
+    emailStatus: { type: String, enum: ALF_EMAIL_STATUSES }, emailRef: String, emailAt: Date, submittedAt: Date,
   },
   { versionKey: false, timestamps: true },
 )

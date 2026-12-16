@@ -137,7 +137,9 @@ const createBody = z.object({
   // UAT 15.12.2026: priority "as per issue" (Complaint Type Master) and the e-mail subject (Site || ATM || Issue || date)
   // are filled by the server when not given; the old reporting-authority values are still accepted (mapped).
   atmOrSite: z.string().trim().min(1), category: z.string().min(1), subcategory: z.string().min(1), priority: z.enum(PRIORITIES).optional(), title: z.string().trim().min(3).max(200).optional(), details: z.string().trim().max(4000).default(''),
-  reportingAuthority: z.enum(AUTHORITIES).optional(), submit: z.boolean().optional(), component: z.string().optional(), department: z.enum(DEPARTMENTS).optional(), impact: z.enum(IMPACTS).optional(),
+  reportingAuthority: z.enum(AUTHORITIES).optional(), submit: z.boolean().optional(),
+  /** UAT 16.12.2026: Save → View → Submit — staff save a draft, then POST /:id/submit sends the level-1 e-mail. */
+  draft: z.boolean().optional(), component: z.string().optional(), department: z.enum(DEPARTMENTS).optional(), impact: z.enum(IMPACTS).optional(),
   attachments: z.array(z.string()).max(10).optional(), receivedAt: z.coerce.date().optional(),
   flm: z.enum(['Done', 'Not Done']).optional(),
   evidenceGeo: z.array(z.object({ fileId: z.string().max(40).optional(), kind: z.enum(['photo', 'video']), lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180), accuracyM: z.number().min(0).max(100_000).optional(), at: z.coerce.date().optional() })).max(10).optional(),
