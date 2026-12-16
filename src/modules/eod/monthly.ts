@@ -15,6 +15,7 @@ import { audit } from '../audit/service.js'
 import { CashLoadingRecord } from '../cashloading/model.js'
 import { CbrDaily, CbrRecord, qtyPaise } from '../cbr/model.js'
 import { docRefs, franchiseNameOf, isoAdd, todayIst } from '../cbr/shared.js'
+import { dmsMonthTotals } from '../dms/service.js'
 import { Site, type SiteDoc } from '../sites/model.js'
 import { emitWorkflow, getConfig } from '../workflow/service.js'
 import { EodHistory, MonthlyEod, MonthlyEodRow, type MonthlyBalances, type MonthlyMachineType, type MonthlyMetaDoc, type MoneyKey } from './model.js'
@@ -126,13 +127,27 @@ export async function buildMonthly(site: Pick<SiteDoc, 'siteId' | 'atmId' | 'frI
   })
   const mismatchDays = days.filter((d) => d.mismatch).length
   const afterCutoff = days.reduce((n, d) => n + d.afterCutoff.length, 0)
+  // client UAT 16.12.2026: the DMS database (Operations › DMS Database) feeds the "Fund Movements as per DMS" figures —
+  // its report-month totals of Actual ATM Dispense / Customer Deposit (ICD) prefill dmsDispense / icdDeposit when those
+  // are still empty in the saved balances (user-entered values are never overwritten).
+  const dmsTotals = await dmsMonthTotals(site.atmId, month)
+  const dms = dmsTotals
+    ? {
+        ...dmsTotals,
+        source: 'DMS database',
+        prefill: {
+          ...(meta?.balances?.dmsDispense == null ? { dmsDispense: dmsTotals.dispensePaise } : {}),
+          ...(meta?.balances?.icdDeposit == null ? { icdDeposit: dmsTotals.icdPaise } : {}),
+        },
+      }
+    : null
   const status: MonthlyStatus = meta?.approvedBy ? 'Approved' : meta?.verifiedBy ? 'Verified' : month >= currentMonth() ? 'Month open'
     : mismatchDays ? (m.reviews.length ? 'Under Review' : 'Mismatch') : meta?.reconciledBy ? 'Reconciled' : m.corrections.length || m.accepted.length ? 'Corrected' : 'Matched'
   return {
     monthlyId, month, siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName: await franchiseNameOf(site.frId), funding,
     machineType: meta?.balances?.machineType ?? machineTypeOf(site.machineType),
     source: funding === 'Full Funding' ? 'CBR Master' : 'Cash Loading Master', sourceOrigin: src.origin, days,
-    totals: { source: sum(days.map((d) => d.source)), eod: sum(days.map((d) => d.eod)) }, mismatchDays, afterCutoff, status, meta: m,
+    totals: { source: sum(days.map((d) => d.source)), eod: sum(days.map((d) => d.eod)) }, mismatchDays, afterCutoff, status, meta: m, dms,
     notes: { formula: FORMULA_PENDING_NOTE, businessClose: BUSINESS_CLOSE_NOTE },
   }
 }
@@ -262,6 +277,11 @@ export function saveBalances(siteRef: string, month: string, b: Omit<MonthlyBala
       const prev = (await MonthlyEod.findOne({ monthlyId: monthlyIdOf(prevMonthOf(month), row.siteId) }, { balances: 1 }, sess()).lean())?.balances
       if (next.openDms == null && prev?.closeDms != null) next.openDms = prev.closeDms
       if (next.openPhys == null && prev?.closePhys != null) next.openPhys = prev.closePhys
+    }
+    // DMS database totals fill Dispense Amount (DMS) / ICD Deposit when the form left them empty (never overwrite)
+    if ((next.dmsDispense == null || next.icdDeposit == null) && row.dms) {
+      if (next.dmsDispense == null) next.dmsDispense = row.dms.dispensePaise
+      if (next.icdDeposit == null) next.icdDeposit = row.dms.icdPaise
     }
     if (next.openDms != null && next.openPhys != null) next.openOverage = next.openPhys - next.openDms
     if (next.closeDms != null && next.closePhys != null) next.closeOverage = next.closePhys - next.closeDms

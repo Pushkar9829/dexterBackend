@@ -9,11 +9,16 @@ export const CALL_PURPOSES = [
   'Monthly EOD', 'Counter Slip', 'EOD Reconciliation', 'Pending Documentation', 'Cash Loading (WLA)', 'Settlement / Payout', 'CBR Data Update', 'HAMP Status',
   'Security Deposit', 'Account Mapping', 'KYC / PVC Status', 'Agreement / LOI', 'TDS / GST Compliance', 'Payout Update', 'CBR / Cash Replenishment',
   'Site Activation Status', 'Installation / Equipment', 'Operational Activation', 'Final Status / Closure', 'Documentation Status',
+  // client spec 14.11.2026 "Calling Sheet – Remarks Database": appended (existing order kept)
+  'Calling For EOD', 'Camera Installation',
 ] as const
 export type CallPurpose = (typeof CALL_PURPOSES)[number]
 /** '' = not called yet. */
 export const CALL_STATUSES = ['Connected', 'Not Connected'] as const
 export type CallStatus = (typeof CALL_STATUSES)[number] | ''
+/** Site Type (client spec 14.11.2026): FFM / SF from the Site Master funding, editable; '' = neither (BM / CRA / unknown). */
+export const CALL_SITE_TYPES = ['FFM', 'SF'] as const
+export type CallSiteType = (typeof CALL_SITE_TYPES)[number] | ''
 
 export type CallingRecordDoc = {
   callId: string
@@ -22,6 +27,7 @@ export type CallingRecordDoc = {
   siteId: string
   frId: string
   franchiseeName: string
+  siteType?: CallSiteType
   spoc: string
   mobile: string
   purpose: CallPurpose
@@ -43,6 +49,7 @@ const CallingSchema = new Schema<CallingRecordDoc>(
     siteId: String,
     frId: { type: String, index: true },
     franchiseeName: String,
+    siteType: { type: String, enum: [...CALL_SITE_TYPES, ''], default: undefined },
     spoc: { type: String, default: '' },
     mobile: { type: String, default: '' },
     purpose: { type: String, enum: CALL_PURPOSES, required: true },

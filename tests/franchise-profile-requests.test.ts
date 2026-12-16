@@ -24,7 +24,8 @@ async function frWithOtherMf(skip: string[] = []) {
 describe('profile fields: validation, masking, masked echo, audit', () => {
   it('validates PAN / GSTIN / IFSC / PIN / account formats', async () => {
     const f = await Franchise.findOne({ tier: 'Franchise', status: 'Active' }).lean()
-    const bad = await api().patch(`${P}/franchises/${f!.frId}`).set(auth(admin)).send({ pan: 'ABC123', gstin: 'X', pin: '012345', bank: { ifsc: 'HDFC1234567', accountNo: '12ab' } })
+    // UAT 07.12 (a67fd16): IFSC is 4 letters + 7 letters/digits (5th char no longer has to be 0), so HDFC1234567 is valid now
+    const bad = await api().patch(`${P}/franchises/${f!.frId}`).set(auth(admin)).send({ pan: 'ABC123', gstin: 'X', pin: '012345', bank: { ifsc: 'HDF01234567', accountNo: '12ab' } })
     expect(bad.status).toBe(400)
     const paths = bad.body.error?.details?.map((d: { path: string }) => d.path) ?? bad.body.details?.map((d: { path: string }) => d.path)
     expect(paths).toEqual(expect.arrayContaining(['pan', 'gstin', 'pin', 'bank.ifsc', 'bank.accountNo']))

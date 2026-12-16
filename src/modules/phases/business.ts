@@ -12,6 +12,7 @@ import { dashboardRouter, reportsRouter } from '../reports/routes.js'
 import { myPrivacyRouter, privacyRouter } from '../privacy/routes.js'
 import { seedBusiness } from '../projects/businessSeed.js'
 import { seedPvcCompliance } from '../legal/pvcSeed.js'
+import { closureRouter } from '../closure/routes.js'
 
 export function mount(api: Router): void {
   // staff
@@ -24,6 +25,7 @@ export function mount(api: Router): void {
   api.use('/broadcasts', blockFranchisee, broadcastRouter)
   api.use('/mail', blockFranchisee, mailRouter)
   api.use('/reports', blockFranchisee, reportsRouter)
+  api.use('/site-closures', blockFranchisee, closureRouter) // Site Closure & FNF Settlement (client spec 14.11.2026)
   // "My Privacy" is open to every signed-in user; mounted before the officer router so it is matched first
   api.use('/privacy/my', myPrivacyRouter)
   api.use('/privacy', blockFranchisee, privacyRouter)

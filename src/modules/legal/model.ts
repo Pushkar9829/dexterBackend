@@ -132,6 +132,13 @@ export const CHEQUE_DISPATCH_TO = ['Hitachi', 'BOI', 'BOB'] as const
 export const CHEQUE_ACK = ['Acknowledged', 'Pending', 'Received', 'Rejected'] as const
 export const CHEQUE_ALLOTTED = ['Hitachi', 'Dexter', 'Bank', 'Both'] as const
 export type FileRef = { fileId?: string; name: string; sizeKb: number; type: string }
+/**
+ * Site Closure & FNF (client spec 14.11.2026): the cheque was sent back to the franchise under an outward dak. Written by
+ * the closure module and kept in step with the dak's delivery status (courier delivery hook) — never edited by hand.
+ */
+export const CHEQUE_RETURN_STATUSES = ['Return Dispatched', 'In Transit', 'Returned to FR', 'Dak Returned'] as const
+export type ChequeReturnState = { status: (typeof CHEQUE_RETURN_STATUSES)[number]; closureId: string; dakId: string; awb: string; courier: string; dispatchDate: string; sentBy: string; deliveredOn?: string; updatedAt: Date }
+const ChequeReturnSchema = new Schema<ChequeReturnState>({ status: { type: String, enum: CHEQUE_RETURN_STATUSES }, closureId: String, dakId: String, awb: String, courier: String, dispatchDate: String, sentBy: String, deliveredOn: String, updatedAt: Date }, { _id: false })
 export type ChequeDoc = {
   chequeId: string
   siteId: string
@@ -161,7 +168,7 @@ export type ChequeDoc = {
   /** client 13.12.2026: postal service the cheques were dispatched with (podToBank = its POD no.) and to whom. */
   dispatchCourier?: string
   dispatchedTo?: (typeof CHEQUE_DISPATCH_TO)[number] | ''
-  chequeEntries: { sn: number; bankName: string; accountNumber: string; chequeNumber: string; allottedTo: (typeof CHEQUE_ALLOTTED)[number]; purpose?: string; amount?: number; source?: string }[]
+  chequeEntries: { sn: number; bankName: string; accountNumber: string; chequeNumber: string; allottedTo: (typeof CHEQUE_ALLOTTED)[number]; purpose?: string; amount?: number; source?: string; return?: ChequeReturnState }[]
   deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string
   createdBy: string
   updatedBy?: string
@@ -197,7 +204,7 @@ const ChequeSchema = new Schema<ChequeDoc>(
     courierReceipt: FileRefSchema,
     dispatchCourier: String,
     dispatchedTo: { type: String, enum: [...CHEQUE_DISPATCH_TO, ''], default: '' },
-    chequeEntries: [{ _id: false, sn: Number, bankName: String, accountNumber: String, chequeNumber: String, allottedTo: { type: String, enum: CHEQUE_ALLOTTED }, purpose: String, amount: Number, source: String }],
+    chequeEntries: [{ _id: false, sn: Number, bankName: String, accountNumber: String, chequeNumber: String, allottedTo: { type: String, enum: CHEQUE_ALLOTTED }, purpose: String, amount: Number, source: String, return: { type: ChequeReturnSchema, default: undefined } }],
     deleted: { type: Boolean, default: false, index: true },
     deletedAt: Date,
     deletedBy: String,

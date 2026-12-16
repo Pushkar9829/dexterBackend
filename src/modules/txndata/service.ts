@@ -7,6 +7,7 @@ import { Site } from '../sites/model.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { franchiseName, fundingOf, hist, isValidIsoDate, normDate, resolveSite, rupeesToPaise, todayIso } from '../opsintel/shared.js'
 import { TxnImportBatch, TxnRecord, type TxnRecordDoc } from './model.js'
+import { syncNonTxn } from '../nontxn/service.js'
 
 /** client 13.12.2026: Sumit's extra particulars (paise). */
 export const TXN_EXTRA = ['depositAmountPaise', 'issuedIndentPaise', 'revisedIndentPaise', 'withdrawalAmountPaise', 'loadedAmountPaise'] as const
@@ -82,6 +83,7 @@ export async function createTxn(input: TxnInput, by: TxnEntryBy = {}) {
       sess(),
     )
     await audit({ entity: 'TxnRecord', ref: rec!.txnId, action: 'Transaction data created', after: rec!.toObject() })
+    await syncNonTxn([{ atmId: site.atmId, date: input.txnDate }]) // Transaction Count 0 → Non-TXN sheet + penalty (spec 14.11.2026)
     await emitWorkflow({ module: 'Transaction Data', event: 'Submit', refId: rec!.txnId, frId: site.frId, vars: { Site_ID: site.siteId, ATM_ID: site.atmId, Current_Status: 'Pending Verification' }, nextAction: { title: `Verify transaction data ${rec!.txnId} (${site.atmId}, ${input.txnDate})`, dueHours: 24 } })
     return rec!.toObject()
   })
@@ -109,6 +111,7 @@ export async function editTxn(txnId: string, patch: Partial<Pick<TxnRecordDoc, (
     if (errs.length) throw badRequest(errs[0]!, errs, 'INVALID_TXN')
     if (patch.txnDate && patch.txnDate !== r.txnDate && (await TxnRecord.exists({ atmId: r.atmId, txnDate: patch.txnDate }).session(sess().session ?? null))) throw conflict(`Transaction data for ${r.atmId} on ${patch.txnDate} already exists`, 'DUPLICATE_TXN')
     const wasVerified = r.verification === 'Verified'
+    const oldDate = r.txnDate
     const actor = currentActor()
     r.versions.push({ version: r.version, at: new Date(), by: actor.name, reason: reason.trim(), before })
     r.version += 1
@@ -120,6 +123,7 @@ export async function editTxn(txnId: string, patch: Partial<Pick<TxnRecordDoc, (
     r.history.push(hist(`Edited ${keys.join(', ')} — ${reason.trim()}${wasVerified ? ' (correction of a verified record; re-verification required)' : ''}`))
     await r.save(sess())
     await audit({ entity: 'TxnRecord', ref: txnId, action: wasVerified ? 'Verified transaction data corrected' : 'Transaction data edited', before, after: Object.fromEntries(keys.map((k) => [k, r[k]])), detail: reason.trim() })
+    await syncNonTxn([{ atmId: r.atmId, date: oldDate }, { atmId: r.atmId, date: r.txnDate }]) // count / date change → Non-TXN sheet
     if (wasVerified) await emitWorkflow({ module: 'Transaction Data', event: 'Submit', refId: txnId, frId: r.frId, vars: { Site_ID: r.siteId, ATM_ID: r.atmId, Current_Status: 'Re-verification required' }, nextAction: { title: `Re-verify corrected transaction data ${txnId}`, dueHours: 24 } })
     return r.toObject()
   })
@@ -260,6 +264,7 @@ export async function commitImport(fileName: string, rows: ImportRow[]) {
       })
     }
     if (docs.length) await TxnRecord.insertMany(docs, sess())
+    if (docs.length) await syncNonTxn(docs.map((d) => ({ atmId: d.atmId, date: d.txnDate }))) // zero-count rows → Non-TXN sheet
     const bad = rows.filter((r) => r.errors.length)
     const [batch] = await TxnImportBatch.create(
       [{ batchId, fileName, at: new Date(), by: actor.userId, byName: actor.name, total: rows.length, accepted: docs.length, rejected: bad.length, rowErrors: bad.map((r) => ({ line: r.line, messages: r.errors })) }],

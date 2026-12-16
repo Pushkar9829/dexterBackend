@@ -63,18 +63,19 @@ describe('KYC per-document review (client 08.12.2026)', () => {
     expect((await review(id, 'Aadhaar', 'Rejected', 'late')).body.error.code).toBe('LOCKED')
   })
 
-  it('GST / MSME are optional, but once uploaded they must be verified; a PAN change un-verifies the PAN document', async () => {
+  // client 09.12.2026: optional documents (GST, MSME) never block the KYC approval — only the required ones are verified
+  // (the GST certificate is checked once, on the application's GST step)
+  it('GST / MSME are optional and never block the approval, even when uploaded; a PAN change un-verifies the PAN document', async () => {
     const { id } = await openCase()
     for (const t of ['PAN Card', 'Aadhaar', 'Rent Agreement', 'EB Bill', 'GST']) await upload(id, t).expect(200)
     for (const t of ['PAN Card', 'Aadhaar', 'Rent Agreement', 'EB Bill']) await review(id, t, 'Verified').expect(200)
-    const no = await approve(id)
-    expect(no.body.error.code).toBe('KYC_DOCS_UNVERIFIED')
-    expect(no.body.error.message).toContain('GST')
-    await review(id, 'GST', 'Verified').expect(200)
     const r = await api().patch(`${P}/onboarding/kyc/${id}`).set(auth(sub)).send({ fields: { pan: 'ABCDE1234F' } })
     expect(doc(r.body, 'PAN Card').review ?? null).toBeNull()
-    expect((await approve(id)).body.error.code).toBe('KYC_DOCS_UNVERIFIED')
+    const no = await approve(id)
+    expect(no.body.error.code).toBe('KYC_DOCS_UNVERIFIED')
+    expect(no.body.error.message).toContain('PAN Card')
+    expect(no.body.error.message).not.toContain('GST')
     await review(id, 'PAN Card', 'Verified').expect(200) // by hand this time
-    expect((await approve(id)).body.status).toBe('Approved')
+    expect((await approve(id)).body.status).toBe('Approved') // GST uploaded but never reviewed
   })
 })

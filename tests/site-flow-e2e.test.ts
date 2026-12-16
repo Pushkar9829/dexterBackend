@@ -84,18 +84,23 @@ describe('site flow: every module completes its own Site Master step', () => {
     expect(chk.lifecycle).toMatchObject({ loi: 'Done', loiStage: 'LOI Verified', status: 'In-Pipeline', project: 'In Progress' })
   })
 
-  it('3 · SFR + itemised TIS works (model Back Room) → TIS verified → TIS Creation', async () => {
-    const base = { createdBy: 'Engineer', responsible: 'Ajay Chauhan', createdOn: '2026-12-08', photos: 4, model: 'Back Room' }
-    const works = Object.fromEntries(['backRoom', 'stand', 'frontDoor', 'civil', 'paint', 'electrical', 'fabrication'].map((k) => [k, { status: 'Completed', vendor: 'Shree Fabricators' }]))
-    await api().put(`${P}/sites/${SITE}/tis`).set(auth(admin)).send({ ...base, verification: 'Pending', works: { ...works, paint: { status: 'In Progress' } } }).expect(200)
+  // client 09.12.2026: no verify / verified by / SFR on the TIS — it is closed by its close date once the model is chosen
+  // and every applicable work is Completed or N/A (Fabrication was dropped from the works; older clients may still send it).
+  it('3 · itemised TIS works (model Back Room) → TIS closed → TIS Creation', async () => {
+    const base = { createdBy: 'Engineer', responsible: 'Ajay Chauhan', createdOn: '2026-12-08', photos: 4, model: 'Back Room' as const }
+    const works = Object.fromEntries(['backRoom', 'stand', 'frontDoor', 'civil', 'paint', 'electrical'].map((k) => [k, { status: 'Completed' }]))
+    await api().put(`${P}/sites/${SITE}/tis`).set(auth(admin)).send({ ...base, works: { ...works, fabrication: { status: 'Completed' }, paint: { status: 'In Progress' } } }).expect(200)
     expect(await step('tis')).toBe('In Progress')
-    const noSfr = await api().put(`${P}/sites/${SITE}/tis`).set(auth(admin)).send({ ...base, verification: 'Verified', works })
-    expect(noSfr.body.error?.code).toBe('SFR_PENDING')
-    const sfr = { status: 'Done', inspectedOn: '2026-12-07', inspectedBy: 'Ajay Chauhan', reportName: 'SFR.pdf', vendor: 'Shree Fabricators' }
-    const open = await api().put(`${P}/sites/${SITE}/tis`).set(auth(admin)).send({ ...base, verification: 'Verified', sfr, works: { ...works, paint: { status: 'In Progress' } } })
+    expect((await site()).tis?.works).not.toHaveProperty('fabrication')
+    const noModel = await api().put(`${P}/sites/${SITE}/tis`).set(auth(admin)).send({ ...base, model: undefined, closedOn: '2026-12-08', works })
+    expect(noModel.body.error?.code).toBe('TIS_MODEL_MISSING')
+    const open = await api().put(`${P}/sites/${SITE}/tis`).set(auth(admin)).send({ ...base, closedOn: '2026-12-08', works: { ...works, paint: { status: 'In Progress' } } })
     expect(open.body.error?.code).toBe('TIS_WORKS_OPEN')
+    const early = await api().put(`${P}/sites/${SITE}/tis`).set(auth(admin)).send({ ...base, closedOn: '2026-12-01', works })
+    expect(early.body.error?.code).toBe('TIS_CLOSE_DATE')
     // cabinet is not applicable for the Back Room model, so it is not required
-    await api().put(`${P}/sites/${SITE}/tis`).set(auth(admin)).send({ ...base, verification: 'Verified', verifiedBy: 'Meera Iyer', sfr, works }).expect(200)
+    await api().put(`${P}/sites/${SITE}/tis`).set(auth(admin)).send({ ...base, closedOn: '2026-12-08', works }).expect(200)
+    expect((await site()).tis).toMatchObject({ closedOn: '2026-12-08', verification: 'Verified' })
     expect(await step('tis')).toBe('Completed')
     // §7.3 asset vendor + delivery date on the equipment checklist
     const ups = await api().patch(`${P}/installations/${installId}/entries/equipment/ups`).set(auth(sub)).send({ status: 'Delivered', vendor: 'Hitachi Payments', deliveryDate: '2026-12-09' })
@@ -109,8 +114,10 @@ describe('site flow: every module completes its own Site Master step', () => {
   })
 
   it('7 · Account Mapping needs the WLA account approved AND the payout account mapped', async () => {
-    await api().put(`${P}/sites/${SITE}/account`).set(auth(fin)).send({ type: 'WLA', bank: 'HDFC Bank', holder: 'Flow Cash Point', accountNo: '123456789012', ifsc: 'HDFC0001234', branch: 'Civil Lines' }).expect(200)
-    await api().post(`${P}/sites/${SITE}/account/decision`).set(auth(admin)).send({ decision: 'Approved' }).expect(200)
+    // client 09.12.2026: no separate Master Data approval — the WLA account is in force as soon as it is mapped
+    const acc = await api().put(`${P}/sites/${SITE}/account`).set(auth(fin)).send({ type: 'WLA', bank: 'HDFC Bank', holder: 'Flow Cash Point', accountNo: '123456789012', ifsc: 'HDFC0001234', branch: 'Civil Lines' })
+    expect(acc.status, JSON.stringify(acc.body)).toBe(200)
+    expect((await site()).account).toMatchObject({ approval: 'Approved', settlement: 'Active' })
     expect(await step('accountMapping')).toBe('In Progress') // WLA alone is not enough
     const req = await api().put(`${P}/sites/${SITE}/payout`).set(auth(fin)).send({ bank: 'Axis Bank', accountNo: '917020011112222', ifsc: 'UTIB0000123' })
     expect([200, 202], JSON.stringify(req.body)).toContain(req.status) // 202: change request waiting for a checker
@@ -132,12 +139,13 @@ describe('site flow: every module completes its own Site Master step', () => {
     expect(await step('sdMapping')).toBe('Completed')
   })
 
-  it('stage 5 items linked to Legal / Finance / Apna App cannot be marked Complete by hand', async () => {
-    const r = await api().patch(`${P}/installations/${installId}/entries/documentation/loi`).set(auth(sub)).send({ status: 'Complete' })
-    expect(r.status).toBe(400)
-    expect(r.body.error.code).toBe('LINKED_ITEM')
-    // GST is not linked: still manual
-    expect((await api().patch(`${P}/installations/${installId}/entries/documentation/gst`).set(auth(sub)).send({ status: 'Complete' })).status).toBe(200)
+  // client 09.12.2026: the whole Documentation stage is view-only on the installation (GST too: Onboarding › GST)
+  it('stage 5 items linked to Legal / Finance / Apna App / Onboarding cannot be marked Complete by hand', async () => {
+    for (const d of ['loi', 'gst']) {
+      const r = await api().patch(`${P}/installations/${installId}/entries/documentation/${d}`).set(auth(sub)).send({ status: 'Complete' })
+      expect(r.status).toBe(400)
+      expect(r.body.error.code).toBe('DOCS_READ_ONLY')
+    }
   })
 
   it('8 · Legal: Affidavit / Agreement + PVC + CLF (Apna App comes after the first transaction)', async () => {

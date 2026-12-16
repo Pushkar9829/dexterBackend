@@ -128,7 +128,7 @@ export function defaultModuleRights(): ModuleRights {
 // ── Operations permission matrix (Operations spec §17) ──
 export const OPS_ROLES = ['Franchise', 'CRM Executive', 'Finance Executive', 'Operations Executive', 'Admin'] as const
 export type OpsRole = (typeof OPS_ROLES)[number]
-export const OPS_MODULES = ['CBR', 'Cash Loading', 'ALF', 'Routine EOD', 'Cash Audit EOD', 'Monthly EOD', 'WLA Statement', 'TDS Letter', 'Transaction Data', 'Postal / Courier', 'Field Transaction Dispute', 'Chargeback Dispute', 'Forecasting', 'Complaint', 'MIS & Reports', 'AI Overview', 'Calling'] as const
+export const OPS_MODULES = ['CBR', 'Cash Loading', 'ALF', 'Routine EOD', 'Cash Audit EOD', 'Monthly EOD', 'WLA Statement', 'TDS Letter', 'Transaction Data', 'Postal / Courier', 'Field Transaction Dispute', 'Chargeback Dispute', 'Forecasting', 'Complaint', 'MIS & Reports', 'AI Overview', 'Calling', 'DMS', 'WLA Indent', 'Penalty'] as const
 export type OpsModule = (typeof OPS_MODULES)[number]
 export const OPS_ACTIONS = ['View Own', 'View', 'Create', 'Submit', 'Upload', 'Request', 'Raise', 'Respond', 'Verify', 'Assign', 'Process', 'Review', 'Reconcile', 'Analyze', 'Approve', 'Close', 'Export', 'Download', 'Control'] as const
 export type OpsAction = (typeof OPS_ACTIONS)[number]
@@ -158,6 +158,17 @@ export function defaultOpsMatrix(): OpsMatrix {
   // client UAT 16.12.2026 Calling Module: CRM / Operations desks log calls (Create) and edit them inline (Process);
   // Finance views; Franchise has no access. A stored matrix without this row reads these defaults (rbac/service withOpsDefaults).
   m.Calling = row([], ['View', 'Create', 'Process'], ['View'], ['View', 'Create', 'Process'], ['Control'])
+  // client UAT 16.12.2026 DMS Database: Franchise views its own ATMs (app), CRM / Finance / Operations view + export,
+  // Admin controls. Writes (add / edit / delete / upload / report e-mail) also need the Super Admin / Admin LOGIN role
+  // (dms/routes ADMIN_ONLY), whatever this row says. A stored matrix without this row reads these defaults (withOpsDefaults).
+  m.DMS = row(['View Own'], ['View', 'Export'], ['View', 'Export'], ['View', 'Export'], ['Control'])
+  // client spec 14.11.2026 WLA Indent (cash indents to the WLA operator): CRM / Operations raise (Create), Operations issue /
+  // withdraw (Process), Finance views and reviews, Admin approves; Franchise none. Stored matrices read this row (withOpsDefaults).
+  m['WLA Indent'] = row([], ['View', 'Create'], ['View', 'Review'], ['View', 'Create', 'Process'], ['Approve', 'Control'])
+  // client spec 14.11.2026 Non-Transaction Sites & Penalty: CRM views; Operations views and enters the penalty amount /
+  // remarks (Process); Finance views and reviews; Admin approves (maker-checker) and controls the rate / rebuild / import;
+  // Franchise none. Stored matrices read this row (withOpsDefaults).
+  m.Penalty = row([], ['View'], ['View', 'Review'], ['View', 'Process'], ['Approve', 'Control'])
   return m
 }
 

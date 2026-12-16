@@ -136,9 +136,11 @@ export const projectCompleted = (i: InstallLite | null | undefined, apnaRegister
 
 // ══════════════════════════════ overall Site Master status (§6.1) ══════════════════════════════
 
-export const SITE_LIFECYCLE = ['Mapping Pending', 'Mapping Done', 'In-Pipeline', 'Incomplete', 'Completed', 'Handed over to Operations'] as const
+export const SITE_LIFECYCLE = ['Mapping Pending', 'Mapping Done', 'In-Pipeline', 'Incomplete', 'Completed', 'Handed over to Operations', 'Under Closure', 'Closed'] as const
 export type SiteLifecycle = (typeof SITE_LIFECYCLE)[number]
-export function siteLifecycleOf(s: Pick<SiteDoc, 'steps' | 'handover' | 'legal'>, install: InstallLite | null | undefined, apnaRegistered: boolean, now = Date.now()): SiteLifecycle {
+export function siteLifecycleOf(s: Pick<SiteDoc, 'steps' | 'handover' | 'legal'> & { closure?: SiteDoc['closure'] }, install: InstallLite | null | undefined, apnaRegistered: boolean, now = Date.now()): SiteLifecycle {
+  // Site Closure & FNF: the closure overrides the build lifecycle (Closed only after the closure's Final Approval)
+  if (s.closure?.status) return s.closure.status
   if (s.handover?.status === 'Completed') return 'Handed over to Operations'
   if (s.steps?.final?.status === 'Completed' || projectCompleted(install, apnaRegistered)) return 'Completed'
   if (s.steps?.projectMapping?.status !== 'Completed') return 'Mapping Pending'

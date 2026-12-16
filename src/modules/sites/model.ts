@@ -106,6 +106,8 @@ export type SiteDoc = {
   cashRegister?: { mappedAt: Date; mappedBy: string; remark?: string }
   /** UAT 08.12 §15–16: operations handover (alert on first transaction → takeover confirmed by Operations). */
   handover?: HandoverState
+  /** Site Closure & FNF (client spec 14.11.2026): Under Closure while the closure runs; Closed only after Final Approval. */
+  closure?: { status: 'Under Closure' | 'Closed'; closureId: string; closureDate: string; at: Date; by: string }
   steps: Record<string, StepState>
   legal: Record<LegalDocKey, LegalTrack>
   installation: StepStatus
@@ -160,6 +162,7 @@ const SiteSchema = new Schema<SiteDoc>(
     cashRegister: new Schema({ mappedAt: Date, mappedBy: String, remark: String }, { _id: false }),
     handover: new Schema({ status: { type: String, enum: ['Pending', 'Completed'] }, alertAt: Date, operationsExecutive: String, operationsExecutiveId: String, assignedAt: Date, assignedBy: String, takenOverAt: Date, takenOverBy: String, checklist: { type: Schema.Types.Mixed }, remark: String }, { _id: false }),
     tis: new Schema({ createdBy: String, otherName: String, responsible: String, createdOn: String, photos: Number, verification: { type: String, enum: ['Pending', 'Verified', 'Rejected'] }, verifiedBy: String, remarks: String, closedOn: String, model: { type: String, enum: ['Back Room', 'Cabinet'] }, sfr: Schema.Types.Mixed, works: Schema.Types.Mixed }, { _id: false }),
+    closure: new Schema({ status: { type: String, enum: ['Under Closure', 'Closed'] }, closureId: String, closureDate: String, at: Date, by: String }, { _id: false }),
     steps: { type: Schema.Types.Mixed, default: {} },
     legal: { type: Schema.Types.Mixed, default: {} },
     installation: { type: String, enum: STEP_STATUSES, default: 'Not Started' },

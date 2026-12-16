@@ -116,15 +116,17 @@ describe('site meta: drafts (per user)', () => {
   })
 })
 
-describe('account mapping reject carries the remark (v2 reject dialog)', () => {
-  it('POST /sites/:id/account/decision { Rejected, remark } stores the remark in the audit detail', async () => {
+// client 09.12.2026: no separate Master Data approval of the site account — the mapping is checked once in Finance
+// (settlement mapping / A/C change request maker-checker) and is in force as soon as it lands on the site, so the old
+// approve / reject step (and its reject remark) is gone.
+describe('account mapping is in force at once (no Master Data approve / reject)', () => {
+  it('PUT /sites/:id/account → Approved + Active, audited; POST /sites/:id/account/decision no longer exists', async () => {
     const site = (await Site.findOne({ siteId: { $ne: siteId } }).lean())!.siteId
-    expect((await api().put(`${P}/sites/${site}/account`).set(auth(fin)).send({ type: 'WLA', bank: 'HDFC Bank', holder: 'Test Holder', accountNo: '123456789012', ifsc: 'HDFC0001234', branch: 'Main' })).status).toBe(200)
-    const r = await api().post(`${P}/sites/${site}/account/decision`).set(auth(admin)).send({ decision: 'Rejected', remark: 'Cancelled cheque does not match the holder name' })
-    expect(r.status).toBe(200)
-    expect(r.body.account.approval).toBe('Rejected')
-    const a = await AuditLog.findOne({ ref: site, action: 'Account mapping rejected' }).lean()
-    expect(a!.detail).toBe('Cancelled cheque does not match the holder name')
+    const put = await api().put(`${P}/sites/${site}/account`).set(auth(fin)).send({ type: 'WLA', bank: 'HDFC Bank', holder: 'Test Holder', accountNo: '123456789012', ifsc: 'HDFC0001234', branch: 'Main' })
+    expect(put.status).toBe(200)
+    expect((await Site.findOne({ siteId: site }).lean())!.account).toMatchObject({ accountNo: '123456789012', approval: 'Approved', settlement: 'Active' })
+    expect(await AuditLog.exists({ ref: site, action: 'Account mapping changed' })).toBeTruthy()
+    expect((await api().post(`${P}/sites/${site}/account/decision`).set(auth(admin)).send({ decision: 'Rejected', remark: 'x' })).status).toBe(404)
   })
 })
 

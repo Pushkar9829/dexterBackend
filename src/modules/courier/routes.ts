@@ -11,6 +11,7 @@ import { Employee } from '../employees/model.js'
 import { addHrmsExpense } from '../hrms/api.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { attachFile, opsGuard, resolveSite, sendCsv } from '../opsintel/shared.js'
+import { syncClosureFromDak } from '../closure/sync.js'
 import {
   addressSnapshot, ATTACHMENT_DOCUMENT_TYPES, BY_HAND_COURIERS, DAK_MASTER_KINDS, DakMasterValue, CHEQUE_LINK_TYPES, CHEQUE_VERIFICATION, COURIER_COMPANIES, DAK_BRANCHES, DAK_DEPARTMENTS, DakCheque, DAK_MODES, DAK_TAGS, DakAddress, DELIVERY_STATUSES, DOCUMENT_CATEGORIES, DOCUMENT_TYPES, ENVELOPE_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
   type CustodyEvent, type DakFile, type DakMasterKind, type InwardStatus,
@@ -260,9 +261,13 @@ async function raiseExpense(o: { dakId: string; chargesPaise: number; courierCom
   return { ref: ref ?? undefined, status: ref ? ('Created' as const) : ('Pending HRMS' as const), amountPaise: o.chargesPaise, at: new Date() }
 }
 
-courierRouter.post('/outward', WRITE, validate({ body: outwardBody }), async (req, res) => {
-  const b = req.valid.body
-  const out = await withTransaction(async () => {
+export type OutwardInput = z.infer<typeof outwardBody>
+/**
+ * Create one outward dak — shared by POST /outward and Site Closure › FR cheque return (one linked transaction, no
+ * second entry system). Joins the caller's transaction when there is one.
+ */
+export async function createOutwardDak(b: OutwardInput) {
+  return withTransaction(async () => {
     const addr = await DakAddress.findOne({ addressId: b.addressId, active: true }, null, sess()).lean()
     if (!addr) throw badRequest('Pick an active dispatch address from the Address Master', undefined, 'ADDRESS_NOT_FOUND')
     if (!BY_HAND_COURIERS.includes(b.courierCompany) && !b.awb) throw badRequest('AWB / tracking number is required for courier and postal dispatch', undefined, 'AWB_REQUIRED')
@@ -309,7 +314,9 @@ courierRouter.post('/outward', WRITE, validate({ body: outwardBody }), async (re
     await emitWorkflow({ module: 'Postal & Courier', event: 'Submit', refId: dakId, vars: { Site_ID: mapping?.siteId, ATM_ID: mapping?.atmId, Current_Status: 'Dispatched' }, nextAction: { title: `Approve outward dak ${dakId}`, ownerId: 'EMP-002', dueHours: 48 } })
     return o!.toObject()
   })
-  res.status(201).json(out)
+}
+courierRouter.post('/outward', WRITE, validate({ body: outwardBody }), async (req, res) => {
+  res.status(201).json(await createOutwardDak(req.valid.body))
 })
 courierRouter.get('/outward/:dakId', VIEW, async (req, res) => {
   const d = await OutwardDak.findOne({ dakId: String(req.params.dakId) }, HIDE).lean()
@@ -335,7 +342,7 @@ courierRouter.post('/outward/:dakId/approve', APPROVE, async (req, res) => {
   })
   res.json(out)
 })
-courierRouter.post('/outward/:dakId/delivery', WRITE, validate({ body: z.object({ status: z.enum(['In Transit', 'Delivered', 'Returned']), podFileId: z.string().optional(), reason: z.string().trim().optional() }) }), async (req, res) => {
+courierRouter.post('/outward/:dakId/delivery', WRITE, validate({ body: z.object({ status: z.enum(['In Transit', 'Delivered', 'Returned']), podFileId: z.string().optional(), reason: z.string().trim().optional(), /** Site Closure: date the FR received the dak (default today) */ deliveredOn: zIsoDate.optional() }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const o = await OutwardDak.findOne({ dakId: String(req.params.dakId) }, null, sess())
     if (!o) throw notFound('Outward dak')
@@ -345,11 +352,17 @@ courierRouter.post('/outward/:dakId/delivery', WRITE, validate({ body: z.object(
     if (b.status === 'Returned' && !b.reason) throw badRequest('Return reason is required', undefined, 'REASON_REQUIRED')
     if (b.podFileId) [o.pod] = await files([b.podFileId], 'POD', o.dakId)
     o.deliveryStatus = b.status
-    if (b.status === 'Delivered') o.deliveredAt = new Date()
+    if (b.status === 'Delivered') {
+      if (b.deliveredOn && b.deliveredOn.slice(0, 10) < o.dispatchDate) throw badRequest('Delivery date cannot be before the dispatch date', undefined, 'DELIVERY_DATE')
+      if (b.deliveredOn && b.deliveredOn.slice(0, 10) > new Date().toISOString().slice(0, 10)) throw badRequest('Delivery date cannot be in the future', undefined, 'DELIVERY_DATE')
+      o.deliveredAt = b.deliveredOn ? new Date(`${b.deliveredOn.slice(0, 10)}T12:00:00+05:30`) : new Date()
+    }
     if (b.status === 'Returned') o.returnReason = b.reason
     o.history.push(ev(b.status, { note: b.status === 'Returned' ? b.reason : o.pod && b.podFileId ? `POD ${o.pod.name}` : undefined }))
     await o.save(sess())
     await audit({ entity: 'OutwardDak', ref: o.dakId, action: `Delivery status → ${b.status}`, detail: b.reason })
+    // Site Closure: a cheque-return dak updates the linked cheque record + closure automatically (one linked transaction)
+    await syncClosureFromDak(o.toObject())
     return o.toObject()
   })
   res.json(out)

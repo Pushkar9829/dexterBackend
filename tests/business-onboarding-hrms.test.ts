@@ -15,7 +15,8 @@ beforeAll(async () => {
   ;[sub, ph, legal, admin, finance, ops, fr, sa] = (await Promise.all([EMAIL.subAdmin, EMAIL.projectHead, EMAIL.legal, EMAIL.admin, EMAIL.finance, EMAIL.ops, EMAIL.franchisee, EMAIL.superAdmin].map(async (e) => (await login(e)).token))) as [string, string, string, string, string, string, string, string]
 })
 
-const FORM = { ...UNIT_STEP1, siteName: 'Agra Cash Point - Agra', state: 'Uttar Pradesh', city: 'Agra', franchiseName: 'Agra Cash Point', contactNumber: '9876543210', email: 'agra.cash@example.com', shopOwnerName: 'Ravi Gupta', panNumber: 'ABCDE1234F', aadhaar: '1234 5678 9012', accountNumber: '50200012349999', corrAddress: '12 Fatehabad Road, Agra' }
+// client 09.12.2026: the Site Number is required on a Franchise registration (SITE_NUMBER_REQUIRED)
+const FORM = { ...UNIT_STEP1, siteNumber: 'SITE-UP-AGR-T1', siteName: 'Agra Cash Point - Agra', state: 'Uttar Pradesh', city: 'Agra', franchiseName: 'Agra Cash Point', contactNumber: '9876543210', email: 'agra.cash@example.com', shopOwnerName: 'Ravi Gupta', panNumber: 'ABCDE1234F', aadhaar: '1234 5678 9012', accountNumber: '50200012349999', corrAddress: '12 Fatehabad Road, Agra' }
 
 describe('onboarding: applications → KYC → approval', () => {
   it('seed and list with status counts', async () => {
@@ -56,9 +57,11 @@ describe('onboarding: applications → KYC → approval', () => {
     const ok = await api().post(`${P}/onboarding/kyc/${caseId}/decision`).set(auth(legal)).send({ approve: true })
     expect(ok.body.status).toBe('Approved')
     expect((await api().post(`${P}/onboarding/kyc/${caseId}/documents`).set(auth(sub)).send({ type: 'Aadhaar', name: 'late.pdf' })).body.error.code).toBe('LOCKED')
+    // client 09.12.2026: approving the KYC approves the application too — the decision is the KYC approver's (Legal),
+    // and a later Approved decision is a no-op
     const app = await api().post(`${P}/onboarding/applications/${id}/decision`).set(auth(ph)).send({ decision: 'Approved' })
     expect(app.body.status).toBe('Approved')
-    expect(app.body.decision.by).toBe('Rohit Verma')
+    expect(app.body.decision).toMatchObject({ by: 'Kavita Rao', reason: `KYC ${caseId} approved` })
   })
 
   it('franchise KYC case drives the franchise KYC status; resubmission needs a reason', async () => {

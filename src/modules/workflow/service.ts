@@ -120,7 +120,7 @@ export async function testSendTemplate(code: string, to: string[], vars: Record<
 }
 
 /** Writes the email log (Pending), the in-app notifications, and dispatches through the provider after commit (call inside withTransaction). */
-export async function queueEmail(input: { tpl: Pick<EmailTemplateDoc, 'code' | 'version' | 'cc' | 'bcc'> & { push?: boolean }; module: string; refId: string; event: string; subject: string; body: string; recipients: (EmployeeDoc | string)[]; taskId?: string; cc?: string[]; frId?: string }) {
+export async function queueEmail(input: { tpl: Pick<EmailTemplateDoc, 'code' | 'version' | 'cc' | 'bcc'> & { push?: boolean }; module: string; refId: string; event: string; subject: string; body: string; recipients: (EmployeeDoc | string)[]; taskId?: string; cc?: string[]; frId?: string; html?: string }) {
   const to = [...new Set(input.recipients.map((r) => (typeof r === 'string' ? r : r.email)).filter(Boolean))]
   const cc = [...new Set([...(input.tpl.cc ?? []), ...(input.cc ?? [])])].filter((e) => !to.includes(e))
   const emailId = await nextId('EML', 6)
@@ -135,7 +135,7 @@ export async function queueEmail(input: { tpl: Pick<EmailTemplateDoc, 'code' | '
   }
   if (to.length)
     await afterCommit(async () => {
-      const res = await providers.email.send({ to, cc, bcc: input.tpl.bcc, subject: input.subject, text: input.body })
+      const res = await providers.email.send({ to, cc, bcc: input.tpl.bcc, subject: input.subject, text: input.body, ...(input.html ? { html: input.html } : {}) })
       await EmailLog.updateOne({ emailId }, { status: res.ok ? 'Sent' : 'Failed', provider: providers.email.name, providerId: res.providerId, error: res.error })
     })
   // §14.5 workflow alerts also go out as mobile push (registered devices of the employee users / the franchise topic)

@@ -54,7 +54,8 @@ describe('onboarding: approval provisions the network', () => {
     expect(app.network!.frId).toMatch(/^FR-UP-\d{5}$/)
     expect(app.network!.siteIds).toEqual(['SITE-UP-NEW-01'])
     const f = (await Franchise.findOne({ frId: app.network!.frId }).lean())!
-    expect(f).toMatchObject({ name: 'Kanpur Cash Point', tier: 'Franchise', status: 'Pending Approval', city: 'Kanpur' })
+    // client 09.12.2026: an approved application (= KYC approved) makes the franchise Active — no separate network approval
+    expect(f).toMatchObject({ name: 'Kanpur Cash Point', tier: 'Franchise', status: 'Active', city: 'Kanpur' })
     expect((await Site.findOne({ siteId: 'SITE-UP-NEW-01' }).lean())).toMatchObject({ atmId: 'DXUP99901', frId: f.frId, pin: '208001', city: 'Kanpur', siteType: 'FFM' }) // form Site Type (Full Shop) is not the funding model
     expect(await AuditLog.countDocuments({ entity: 'OnboardingApplication', ref: id, action: /Network records created/ })).toBe(1)
     const again = await api().post(`${P}/onboarding/applications/${id}/provision`).set(auth(ph))
@@ -90,6 +91,9 @@ describe('franchise self-service finance (/my/finance)', () => {
   it('Franchisee submits own CLF / SD / A/C change / GST invoice into the staff registers (Submitted + workflow); scoped', async () => {
     const own = (await Site.find({ frId: 'FR-UP-00305' }).sort({ siteId: 1 }).lean())[0]!
     const other = (await Site.findOne({ frId: { $ne: 'FR-UP-00305' } }).lean())!
+    // UAT 07.12 §10: CLF / SD cannot go to approval before the site's WLA (and payout) account is mapped
+    if (!(await financeModel<any>('settlement-mappings').exists({ siteId: own.siteId, status: 'Approved', 'data.mappingType': 'WLA' })))
+      await financeModel<any>('settlement-mappings').collection.insertOne({ recordId: 'SAM-SELF-0001', siteId: own.siteId, atmId: own.atmId, frId: own.frId, status: 'Approved', version: 1, data: { mappingType: 'WLA', bankName: 'HDFC Bank', accountNumber: '123456789099', ifscCode: 'HDFC0001234', nameAsPerBank: 'Self Service FR', effectiveDate: '2026-11-01' }, trail: [], createdAt: new Date(), updatedAt: new Date() })
     const fileId = await upload(fr, 'receipt.pdf')
     const staffFile = await upload(finance, 'staff.pdf')
     // staff cannot use the self-service routes
@@ -99,7 +103,7 @@ describe('franchise self-service finance (/my/finance)', () => {
     expect((await api().post(`${P}/my/finance/clf`).set(auth(fr)).send({ ...clfBody, receiptFileId: staffFile })).body.error.code).toBe('UNKNOWN_FILE')
     expect((await api().post(`${P}/my/finance/clf`).set(auth(fr)).send({ ...clfBody, franchiseeName: 'Spoof' })).body.error.code).toBe('VALIDATION_ERROR')
     const clf = await api().post(`${P}/my/finance/clf`).set(auth(fr)).send(clfBody)
-    expect(clf.status).toBe(201)
+    expect(clf.status, JSON.stringify(clf.body)).toBe(201)
     expect(clf.body).toMatchObject({ status: 'Submitted', frId: 'FR-UP-00305', atmId: own.atmId })
     expect(clf.body._id).toBeUndefined()
     expect(await Task.countDocuments({ refId: clf.body.recordId })).toBeGreaterThan(0)

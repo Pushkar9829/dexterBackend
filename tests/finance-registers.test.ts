@@ -208,6 +208,7 @@ describe('module specifics', () => {
     expect(ap.body.ext.payoutSync).toBeTruthy()
     const s = (await Site.findOne({ siteId: site.siteId }).lean())!
     expect(s.payout).toMatchObject({ accountNo: '917020099887766', status: 'Mapped' })
-    expect(s.account).toMatchObject({ accountNo: '917020099887766', approval: 'Pending' })
+    // client 09.12.2026: the A/C change request is the maker-checker; no second Master Data approval — in force at once
+    expect(s.account).toMatchObject({ accountNo: '917020099887766', approval: 'Approved', settlement: 'Active' })
   })
 })

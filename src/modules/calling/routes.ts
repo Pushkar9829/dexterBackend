@@ -16,7 +16,7 @@ import { HampRow } from '../opsintel/model.js'
 import { EXPORT_CAP, sendCsvFile, sendXlsx } from '../opsintel/mis.js'
 import { franchiseName, hist, isValidIsoDate, opsGuard, resolveSite, type Col, type FieldDiff } from '../opsintel/shared.js'
 import { Site } from '../sites/model.js'
-import { CALL_PURPOSES, CALL_STATUSES, CallingRecord, type CallingRecordDoc } from './model.js'
+import { CALL_PURPOSES, CALL_SITE_TYPES, CALL_STATUSES, CallingRecord, type CallSiteType, type CallingRecordDoc } from './model.js'
 
 export const callingRouter = Router()
 const HIDE = { _id: 0 } as const
@@ -26,15 +26,20 @@ const PROCESS = opsGuard('Calling', ['Process'])
 
 const isoDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected a date (YYYY-MM-DD)').refine(isValidIsoDate, 'Not a valid date')
 const todayIst = () => istDayOf(new Date())
-const SORTABLE = ['date', 'atmId', 'spoc', 'franchiseeName', 'purpose', 'callStatus', 'nextCallingDate', 'createdAt', 'updatedAt'] as const
+const SORTABLE = ['date', 'atmId', 'spoc', 'franchiseeName', 'siteType', 'purpose', 'callStatus', 'nextCallingDate', 'createdAt', 'updatedAt'] as const
 
 /** DOC (Date of Calling) as the client writes it: dd.mm.yyyy. */
 const docOf = (iso: string) => (/^\d{4}-\d{2}-\d{2}$/.test(iso) ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}` : iso)
-/** Table / export columns (client order, 5:22 pm screenshot). */
+/**
+ * Table / export columns (client order, 5:22 pm screenshot) + spec 14.11.2026 "Calling Sheet – Remarks Database":
+ * Site Type after FR NAME, and the Call Summary is the sheet's Remark.
+ */
 export const CALLING_COLS: Col[] = [
-  { key: 'sn', label: 'S.N.' }, { key: 'doc', label: 'DOC' }, { key: 'spoc', label: 'SPOC' }, { key: 'atmId', label: 'ATM ID' }, { key: 'franchiseeName', label: 'FR NAME' }, { key: 'mobile', label: 'Mobile' },
-  { key: 'purpose', label: 'Purpose / Topic' }, { key: 'callStatus', label: 'Call Status' }, { key: 'nextCallingDate', label: 'Next Calling Date' }, { key: 'callSummary', label: 'Call Summary' },
+  { key: 'sn', label: 'S.N.' }, { key: 'doc', label: 'DOC' }, { key: 'spoc', label: 'SPOC' }, { key: 'atmId', label: 'ATM ID' }, { key: 'franchiseeName', label: 'FR NAME' }, { key: 'siteType', label: 'Site Type' }, { key: 'mobile', label: 'Mobile' },
+  { key: 'purpose', label: 'Purpose / Topic' }, { key: 'callStatus', label: 'Call Status' }, { key: 'nextCallingDate', label: 'Next Calling Date' }, { key: 'callSummary', label: 'Call Summary / Remark' },
 ]
+/** Site Type from the Site Master funding: FFM / SF, else '' (BM / CRA sites are neither). */
+const siteTypeOf = (t?: string): CallSiteType => ((CALL_SITE_TYPES as readonly string[]).includes(t ?? '') ? (t as CallSiteType) : '')
 
 // ── Auto-fill (same sources as the HAMP report) ─────────────────────────
 /**
@@ -50,16 +55,21 @@ async function autoFill(atmOrSite: string) {
     Franchise.findOne({ frId: s.frId }, { contactMobile: 1 }, sess()).lean(),
   ])
   return {
-    atmId: s.atmId, siteId: s.siteId, frId: s.frId, franchiseeName: await franchiseName(s.frId),
+    atmId: s.atmId, siteId: s.siteId, frId: s.frId, franchiseeName: await franchiseName(s.frId), siteType: siteTypeOf(s.siteType),
     spoc: lastHamp?.spoc || site?.manager?.name || lastCall?.spoc || '', mobile: fr?.contactMobile ?? '',
   }
 }
-/** Rows saved without a mobile read the franchise contact mobile live. */
-async function withMobile<T extends Pick<CallingRecordDoc, 'frId' | 'mobile'>>(items: T[]) {
+/** Rows saved without a mobile read the franchise contact mobile live; rows saved before Site Type existed read it from the Site Master. */
+async function withMobile<T extends Pick<CallingRecordDoc, 'frId' | 'mobile' | 'atmId' | 'siteType'>>(items: T[]) {
   const frIds = [...new Set(items.filter((r) => !r.mobile).map((r) => r.frId).filter(Boolean))]
-  const frs = frIds.length ? await Franchise.find({ frId: { $in: frIds } }, { frId: 1, contactMobile: 1 }).lean() : []
+  const atmIds = [...new Set(items.filter((r) => r.siteType === undefined || r.siteType === null).map((r) => r.atmId))]
+  const [frs, sites] = await Promise.all([
+    frIds.length ? Franchise.find({ frId: { $in: frIds } }, { frId: 1, contactMobile: 1 }).lean() : [],
+    atmIds.length ? Site.find({ atmId: { $in: atmIds } }, { atmId: 1, siteType: 1 }).lean() : [],
+  ])
   const mob = new Map(frs.map((f) => [f.frId, f.contactMobile ?? '']))
-  return items.map((r) => ({ ...r, mobile: r.mobile || mob.get(r.frId) || '' }))
+  const typ = new Map(sites.map((x) => [x.atmId, siteTypeOf(x.siteType)]))
+  return items.map((r) => ({ ...r, mobile: r.mobile || mob.get(r.frId) || '', siteType: r.siteType ?? typ.get(r.atmId) ?? '' }))
 }
 
 // ── List / tiles / export ───────────────────────────────────────────────
@@ -74,6 +84,7 @@ const listQuery = paginationQuery.extend({
   spoc: z.string().trim().max(80).optional(),
   callStatus: z.enum([...CALL_STATUSES, 'Blank']).optional(),
   purpose: z.enum(CALL_PURPOSES).optional(),
+  siteType: z.enum(CALL_SITE_TYPES).optional(),
   atmId: z.string().trim().max(40).toUpperCase().optional(),
 })
 type ListQuery = z.infer<typeof listQuery>
@@ -85,10 +96,11 @@ function listFilter(q: ListQuery): FilterQuery<CallingRecordDoc> {
   if (q.spoc) f.spoc = new RegExp(`^${escapeRegex(q.spoc)}$`, 'i')
   if (q.callStatus) f.callStatus = q.callStatus === 'Blank' ? { $in: ['', null] } : q.callStatus
   if (q.purpose) f.purpose = q.purpose
+  if (q.siteType) f.siteType = q.siteType
   if (q.atmId) f.atmId = q.atmId
   if (q.q) {
     const rx = new RegExp(escapeRegex(q.q), 'i')
-    f.$or = ['callId', 'atmId', 'spoc', 'franchiseeName', 'mobile', 'purpose', 'callStatus', 'callSummary'].map((k) => ({ [k]: rx }))
+    f.$or = ['callId', 'atmId', 'spoc', 'franchiseeName', 'siteType', 'mobile', 'purpose', 'callStatus', 'callSummary'].map((k) => ({ [k]: rx }))
   }
   return f
 }
@@ -118,7 +130,7 @@ export async function callingTiles(match: FilterQuery<CallingRecordDoc>, dueOn: 
 
 callingRouter.get('/options', VIEW, async (_req, res) => {
   const spocs = (await CallingRecord.distinct('spoc')).filter(Boolean).sort((a, b) => a.localeCompare(b))
-  res.json({ purposes: CALL_PURPOSES, statuses: CALL_STATUSES, spocs, columns: CALLING_COLS, today: todayIst() })
+  res.json({ purposes: CALL_PURPOSES, statuses: CALL_STATUSES, siteTypes: CALL_SITE_TYPES, spocs, columns: CALLING_COLS, today: todayIst() })
 })
 /** Add ATM preview: what the server will fill for this ATM. */
 callingRouter.get('/lookup/:atm', VIEW, async (req, res) => {
@@ -158,12 +170,13 @@ const createBody = z.object({
   date: isoDay.optional(),
   spoc: z.string().trim().max(80).optional(), // blank → auto-filled
   mobile: z.string().trim().max(20).optional(),
+  siteType: z.enum([...CALL_SITE_TYPES, '']).optional(), // absent → from the Site Master funding
   callStatus: z.enum([...CALL_STATUSES, '']).default(''),
   nextCallingDate: isoDay.or(z.literal('')).default(''),
   callSummary: z.string().trim().max(2000).default(''),
 })
 callingRouter.post('/', CREATE, validate({ body: createBody }), async (req, res) => {
-  const { atmOrSite, spoc, mobile, date: d, ...b } = req.valid.body
+  const { atmOrSite, spoc, mobile, siteType, date: d, ...b } = req.valid.body
   const date = d ?? todayIst()
   const out = await withTransaction(async () => {
     const a = await autoFill(atmOrSite)
@@ -172,7 +185,7 @@ callingRouter.post('/', CREATE, validate({ body: createBody }), async (req, res)
     const actor = currentActor()
     const callId = await nextId('CALL', 5)
     const [r] = await CallingRecord.create(
-      [{ ...a, ...b, spoc: spoc || a.spoc, mobile: mobile || a.mobile, date, callId, createdBy: actor.userId, createdByName: actor.name, history: [hist(`Added for ${date} (${b.purpose})`)] }],
+      [{ ...a, ...b, spoc: spoc || a.spoc, mobile: mobile || a.mobile, siteType: siteType ?? a.siteType, date, callId, createdBy: actor.userId, createdByName: actor.name, history: [hist(`Added for ${date} (${b.purpose})`)] }],
       sess(),
     )
     await audit({ entity: 'CallingRecord', ref: callId, action: 'Calling record created', after: r!.toObject() })
@@ -191,9 +204,10 @@ const patchBody = z
     spoc: z.string().trim().max(80).optional(),
     purpose: z.enum(CALL_PURPOSES).optional(),
     mobile: z.string().trim().max(20).optional(),
+    siteType: z.enum([...CALL_SITE_TYPES, '']).optional(),
   })
   .refine((v) => Object.values(v).some((x) => x !== undefined), 'Nothing to update')
-const EDITABLE = ['callStatus', 'nextCallingDate', 'callSummary', 'spoc', 'purpose', 'mobile'] as const
+const EDITABLE = ['callStatus', 'nextCallingDate', 'callSummary', 'spoc', 'purpose', 'mobile', 'siteType'] as const
 callingRouter.patch('/:id', PROCESS, validate({ body: patchBody }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await CallingRecord.findOne({ callId: String(req.params.id) }, null, sess())

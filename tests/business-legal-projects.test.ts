@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import { LegalDocument } from '../src/modules/legal/model.js'
+import { OnboardingApplication } from '../src/modules/onboarding/model.js'
 import { BizProject, DEFAULT_CHECKLISTS, firstDoneStatus, SiteInstallation } from '../src/modules/projects/model.js'
 import { Site } from '../src/modules/sites/model.js'
 import { Notification, Task } from '../src/modules/workflow/model.js'
@@ -163,17 +164,18 @@ describe('projects + site installation', () => {
       await api().post(`${P}/installations/${id}/photos`).set(auth(ph)).send({ stage: 'equipment', itemKey: it.key, name: `${it.key}.jpg` }).expect(201)
     }
     expect((await api().patch(`${P}/installations/${id}/entries/equipment/atm_type`).set(auth(ph)).send({ status: 'Bogus' })).body.error.code).toBe('INVALID_STATUS')
-    // Site flow (08.12): LOI / Affidavit / Agreement / WLA / payout / Apna App come live from their own module — a
-    // hand-set Complete is refused; only GST stays manual here.
-    for (const d of ['loi', 'affidavit', 'agreement', 'apnaApp', 'wla', 'payout']) expect((await api().patch(`${P}/installations/${id}/entries/documentation/${d}`).set(auth(ph)).send({ status: 'Complete' })).body.error.code).toBe('LINKED_ITEM')
-    await api().patch(`${P}/installations/${id}/entries/documentation/gst`).set(auth(ph)).send({ status: 'Complete' }).expect(200)
+    // Site flow (08.12): LOI / Affidavit / Agreement / WLA / payout / Apna App come live from their own module.
+    // Client 09.12.2026: the whole Documentation stage is view-only on the installation (GST included: Onboarding › GST).
+    for (const d of ['loi', 'affidavit', 'agreement', 'apnaApp', 'wla', 'payout', 'gst']) expect((await api().patch(`${P}/installations/${id}/entries/documentation/${d}`).set(auth(ph)).send({ status: 'Complete' })).body.error.code).toBe('DOCS_READ_ONLY')
     const done = { upload: 'Uploaded', verification: 'Verified', final: 'Complete' }
+    // GST row reads the franchise application's GST check (Onboarding › GST)
+    await OnboardingApplication.collection.updateOne({ 'network.frId': s.frId }, { $set: { 'gst.status': 'Verified' }, $setOnInsert: { appId: `APP-GST-${s.frId}`, network: { frId: s.frId } } }, { upsert: true })
     await Site.updateOne({ siteId: s.siteId }, { $set: { 'legal.LOI': done, 'legal.Affidavit': done, 'legal.Agreement': done, 'account.approval': 'Approved', payout: { bank: 'Axis Bank', accountNo: '917020011112222', ifsc: 'UTIB0000123', status: 'Mapped' } } })
     await api().post(`${P}/apna-app`).set(auth(admin)).send({ sn: '777', siteLoiNumber: s.siteId, atmId: s.atmId, location: 'Test', franchiseName: 'Test FR', franchiseContact: '9876500041', franchiseEmail: 'fr@example.com', masterFranchise: 'Dexter India', masterContact: '9876500042', masterEmail: 'mf@example.com', userId: `APNA_${s.atmId}`, password: 'Secret@123', sharedStatus: 'Shared' }).expect(201)
     await api().patch(`${P}/installations/${id}/activation`).set(auth(ph)).send({ techLive: 'Live', techLiveDate: '2026-11-20', cashLive: 'Live', cashLiveDate: '2026-11-21' }).expect(200)
     await api().post(`${P}/installations/${id}/photos`).set(auth(ph)).send({ stage: 'activation', itemKey: 'proof', name: 'first-txn.jpg' }).expect(201)
     const view = await api().get(`${P}/installations/${id}`).set(auth(ph))
-    expect(view.body.validation).toEqual([])
+    expect(view.body.validation, JSON.stringify(view.body.validation)).toEqual([])
     expect(view.body.completion.pct).toBe(100)
     const sub = await api().post(`${P}/installations/${id}/submit`).set(auth(ph))
     expect(sub.body.status).toBe('Pending Admin Approval')

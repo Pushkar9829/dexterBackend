@@ -210,7 +210,8 @@ sitesRouter.put(
   validate({ body: z.object({ createdBy: z.string().min(1).max(60), otherName: z.string().max(100).optional(), responsible: z.string().min(2).max(100), createdOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), photos: z.number().int().min(0).max(100), verification: z.enum(['Pending', 'Verified', 'Rejected']).optional(), closedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), verifiedBy: z.string().max(100).optional(), remarks: z.string().max(500).optional(),
     model: z.enum(['Back Room', 'Cabinet']).optional(),
     sfr: z.object({ status: z.enum(['Pending', 'Done']), inspectedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), inspectedBy: z.string().max(100).optional(), reportFileId: z.string().max(80).optional(), reportName: z.string().max(200).optional(), vendor: z.string().max(100).optional(), remark: z.string().max(500).optional() }).optional(),
-    works: z.record(z.enum(TIS_WORKS.map((w) => w.key) as [TisWorkKey, ...TisWorkKey[]]), z.object({ status: z.enum(TIS_WORK_STATUSES), vendor: z.string().max(100).optional(), remark: z.string().max(300).optional(), photoFileId: z.string().max(80).optional(), photoName: z.string().max(200).optional() })).optional() }) }),
+    // 'fabrication' was retired by the client (09.12.2026); older clients may still send it — dropped, not refused
+    works: z.preprocess((v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'fabrication')) : v), z.record(z.enum(TIS_WORKS.map((w) => w.key) as [TisWorkKey, ...TisWorkKey[]]), z.object({ status: z.enum(TIS_WORK_STATUSES), vendor: z.string().max(100).optional(), remark: z.string().max(300).optional(), photoFileId: z.string().max(80).optional(), photoName: z.string().max(200).optional() }))).optional() }) }),
   async (req, res) => {
     res.json(projectSite(await svc.setTis(String(req.params.siteId), req.valid.body), part(req)))
   },

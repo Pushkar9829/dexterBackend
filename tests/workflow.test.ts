@@ -129,18 +129,24 @@ describe('transfers, maker-checker and audit', () => {
     expect(audit.map((a) => a.action)).toEqual(expect.arrayContaining(['Transfer requested', 'Transfer approved & completed', 'Parent mapping changed']))
   })
 
-  it('maker-checker on account mapping: the mapper cannot approve', async () => {
+  // client 09.12.2026: no separate Master Data approval of the site account — the maker-checker is on the Finance
+  // settlement mapping (and A/C change request); once approved there it is in force on the site at once.
+  it('maker-checker on account mapping: the mapper cannot approve (Finance settlement mapping → Site Master)', async () => {
     const fin = await login(EMAIL.finance)
-    const site = (await Site.findOne({}).lean())!.siteId
-    const put = await api().put(`${P}/sites/${site}/account`).set(auth(fin.token)).send({ type: 'WLA', bank: 'HDFC Bank', holder: 'Test Holder', accountNo: '123456789012', ifsc: 'HDFC0001234', branch: 'Main' })
-    expect(put.status).toBe(200)
-    const own = await api().post(`${P}/sites/${site}/account/decision`).set(auth(fin.token)).send({ decision: 'Approved' })
+    const site = (await Site.findOne({ atmId: { $exists: true, $ne: null } }).lean())!
+    const body = { atmId: site.atmId, mappingType: 'WLA', nameAsPerBank: 'Test Holder', bankName: 'HDFC Bank', accountNumber: '123456789012', ifscCode: 'HDFC0001234', aadhaarLinkedMobile: '9876543210', emailId: 'holder@example.test', city: 'Main', effectiveDate: '2026-12-01', submit: true }
+    const c = await api().post(`${P}/finance/settlement-mappings`).set(auth(fin.token)).send(body)
+    expect(c.status, JSON.stringify(c.body)).toBe(201)
+    const own = await api().post(`${P}/finance/settlement-mappings/${c.body.recordId}/approve`).set(auth(fin.token)).send({})
     expect(own.body.error.code).toBe('MAKER_CHECKER')
+    expect((await Site.findOne({ siteId: site.siteId }).lean())!.account?.accountNo).not.toBe('123456789012')
     const admin = await login(EMAIL.admin)
-    const ok = await api().post(`${P}/sites/${site}/account/decision`).set(auth(admin.token)).send({ decision: 'Approved' })
-    expect(ok.body.account.approval).toBe('Approved')
-    const s = await Site.findOne({ siteId: site }).lean()
-    expect(s!.accountHistory.length).toBeGreaterThanOrEqual(0)
+    const ok = await api().post(`${P}/finance/settlement-mappings/${c.body.recordId}/approve`).set(auth(admin.token)).send({})
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200)
+    const s = (await Site.findOne({ siteId: site.siteId }).lean())!
+    expect(s.account).toMatchObject({ accountNo: '123456789012', approval: 'Approved', settlement: 'Active' })
+    // the old Site Master approval step is gone
+    expect((await api().post(`${P}/sites/${site.siteId}/account/decision`).set(auth(admin.token)).send({ decision: 'Approved' })).status).toBe(404)
   })
 
   it('exit requires the checklist and Super Admin; franchise becomes Exited and its network is remapped', async () => {

@@ -31,6 +31,9 @@ import { WlaStatement } from '../wla/model.js'
 import { wlaRouter } from '../wla/routes.js'
 import { franchiseUploadsRouter } from '../franuploads/routes.js'
 import { callingRouter } from '../calling/routes.js'
+import { nonTxnRouter } from '../nontxn/routes.js'
+import { wlaIndentRouter } from '../wlaindent/routes.js'
+import { dmsRouter, dmsSelfRouter } from '../dms/routes.js'
 
 export function mount(api: Router): void {
   // Franchisee users reach txn-data / WLA / TDS / disputes / complaints with own-franchise scope (self-service);
@@ -47,6 +50,10 @@ export function mount(api: Router): void {
   api.use('/ops-intel/ai-runs', blockFranchisee, aiRunsRouter) // §15.3 AI audit trail (AI Overview View)
   api.use('/ops-intel', blockFranchisee, opsIntelRouter)
   api.use('/calling', blockFranchisee, callingRouter) // client UAT 16.12.2026 Calling Module (Operations matrix module Calling)
+  api.use('/non-txn', blockFranchisee, nonTxnRouter) // client spec 14.11.2026 Non-Transaction Sites & Penalty (Operations matrix module Penalty)
+  api.use('/wla-indents', blockFranchisee, wlaIndentRouter) // client spec 14.11.2026 WLA Indent (Operations matrix module WLA Indent)
+  api.use('/dms', blockFranchisee, dmsRouter) // client UAT 16.12.2026 DMS Database (matrix module DMS; writes Super Admin / Admin login role only)
+  api.use('/my/dms', dmsSelfRouter) // franchise app: own ATMs' DMS rows per report month (the /my router limits /my/* to Franchisee)
   api.use('/my/rp-rolls', rpSelfRouter) // franchise app: request RP rolls for own ATMs + follow status (the /my router limits /my/* to Franchisee)
   startOpsBJobs()
 }

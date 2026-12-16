@@ -20,6 +20,7 @@ const FORM = {
   city: 'Bareilly',
   district: 'Bareilly',
   franchiseName: 'Bareilly Cash Point',
+  siteNumber: 'SITE-UP-BRL-T1', // client 09.12.2026: required on a Franchise registration (SITE_NUMBER_REQUIRED)
   contactNumber: '9876500011',
   email: 'bareilly.cash@example.com',
   documents: [{ file: { name: 'ppt.pdf', size: 1000 } }, { file: { name: 'pan.pdf', size: 1000 } }],
@@ -106,8 +107,9 @@ describe('site installation in parallel with KYC (07.12)', () => {
     // not before the admin approval
     expect((await start({ siteId: 'SIT-BRL-01', atmId: 'BRL00001' })).body.error.code).toBe('INVALID_STATE')
     await api().post(`${P}/onboarding/applications/${id}/status`).set(auth(ph)).send({ status: 'KYC pending' }).expect(200)
-    // both IDs and the installation staff are required
-    expect((await start({ siteId: 'SIT-BRL-01' })).status).toBe(400)
+    // the Site ID and the installation staff are required; client 09.12.2026: the ATM ID is optional here (entered at Tech live)
+    expect((await start({ atmId: 'BRL00001' })).status).toBe(400)
+    expect((await start({ siteId: 'SIT-BRL-01', atmId: 'BRL-1' })).status).toBe(400)
     expect((await start({ siteId: 'SIT-BRL-01', atmId: 'BRL00001', executive: '' })).status).toBe(400)
     const ok = await start({ siteId: 'SIT-BRL-01', atmId: 'brl00001' })
     expect(ok.status, JSON.stringify(ok.body)).toBe(200)

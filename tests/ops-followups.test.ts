@@ -133,19 +133,21 @@ describe('payout file upload — XLSX', () => {
 })
 
 describe('settlement account mapping → Site Master', () => {
-  it('approval updates the site account through the sites service (history kept, Master Data approval pending)', async () => {
+  // client 09.12.2026: no separate Master Data approval — the approved mapping is in force on the site at once.
+  // Account details (and so the site sync) come from the WLA form; Axis Indent / ICICI are branch mappings (SOL-ID + IFSC, no account).
+  it('approval updates the site account through the sites service (history kept, in force at once)', async () => {
     const site = (await Site.findOne({ 'account.approval': 'Approved' }).sort({ siteId: 1 }).lean())!
     const before = site.account!
-    const body = { atmId: site.atmId, mappingType: 'Axis Indent', contact: '9876543210', emailId: 'owner@example.test', nameAsPerBank: 'New Holder Pvt Ltd', bankName: 'Axis Bank', accountNumber: '917020011223344', ifscCode: 'UTIB0000123', city: 'Lucknow', effectiveDate: '2026-12-01', submit: true }
+    const body = { atmId: site.atmId, mappingType: 'WLA', aadhaarLinkedMobile: '9876543210', emailId: 'owner@example.test', nameAsPerBank: 'New Holder Pvt Ltd', bankName: 'Axis Bank', accountNumber: '917020011223344', ifscCode: 'UTIB0000123', city: 'Lucknow', effectiveDate: '2026-12-01', submit: true }
     const c = await api().post(`${P}/finance/settlement-mappings`).set(auth(fin)).send(body)
-    expect(c.status).toBe(201)
+    expect(c.status, JSON.stringify(c.body)).toBe(201)
     expect(c.body.status).toBe('Submitted')
     expect((await Site.findOne({ siteId: site.siteId }).lean())!.account!.accountNo).toBe(before.accountNo) // nothing until approved
     const ap = await api().post(`${P}/finance/settlement-mappings/${c.body.recordId}/approve`).set(auth(adm)).send({})
     expect(ap.status).toBe(200)
     expect(ap.body.ext.siteSync).toMatch(/updated/)
     const after = (await Site.findOne({ siteId: site.siteId }).lean())!
-    expect(after.account).toMatchObject({ type: 'AXIS', bank: 'Axis Bank', holder: 'New Holder Pvt Ltd', accountNo: '917020011223344', ifsc: 'UTIB0000123', branch: 'Lucknow', approval: 'Pending', settlement: 'Pending' })
+    expect(after.account).toMatchObject({ type: 'WLA', bank: 'Axis Bank', holder: 'New Holder Pvt Ltd', accountNo: '917020011223344', ifsc: 'UTIB0000123', branch: 'Lucknow', approval: 'Approved', settlement: 'Active' })
     expect(after.accountHistory.at(-1)).toMatchObject({ accountNo: before.accountNo, approval: 'Approved' })
     expect(await AuditLog.exists({ entity: 'Site', ref: site.siteId, action: 'Account mapping changed' })).toBeTruthy()
     // a second approved mapping with the same account does not add history
@@ -153,6 +155,14 @@ describe('settlement account mapping → Site Master', () => {
     const ap2 = await api().post(`${P}/finance/settlement-mappings/${c2.body.recordId}/approve`).set(auth(adm)).send({})
     expect(ap2.body.ext.siteSync).toMatch(/unchanged/)
     expect((await Site.findOne({ siteId: site.siteId }).lean())!.accountHistory).toHaveLength(after.accountHistory.length)
+    // Axis Indent: SOL-ID + IFSC required; a branch mapping leaves the Site Master account as it is
+    const noSol = await api().post(`${P}/finance/settlement-mappings`).set(auth(fin)).send({ atmId: site.atmId, mappingType: 'Axis Indent', ifscCode: 'UTIB0000123', effectiveDate: '2026-12-01', submit: true })
+    expect(noSol.body.error?.code).toBe('AXIS_BRANCH_REQUIRED')
+    const ax = await api().post(`${P}/finance/settlement-mappings`).set(auth(fin)).send({ atmId: site.atmId, mappingType: 'Axis Indent', branchSolId: 'SOL123', ifscCode: 'UTIB0000123', city: 'Lucknow', effectiveDate: '2026-12-01', submit: true })
+    expect(ax.status, JSON.stringify(ax.body)).toBe(201)
+    const apx = await api().post(`${P}/finance/settlement-mappings/${ax.body.recordId}/approve`).set(auth(adm)).send({})
+    expect(apx.body.ext.siteSync).toMatch(/unchanged/)
+    expect((await Site.findOne({ siteId: site.siteId }).lean())!.account!.accountNo).toBe('917020011223344')
   })
 })
 

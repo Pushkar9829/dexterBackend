@@ -466,6 +466,8 @@ export async function updateCheque(chequeId: string, patch: Partial<ChequeDoc>) 
     if (!d) throw notFound('Cheque record')
     const before = d.toObject()
     const { chequeId: _c, siteId: _s, atmId: _a, frId: _f, deleted: _d, createdBy: _cb, ...rest } = patch
+    // Site Closure: an entry's return-to-FR state is system-owned (closure + postal) — an edit keeps it by cheque no.
+    if (rest.chequeEntries) rest.chequeEntries = rest.chequeEntries.map((e) => ({ ...e, return: d.chequeEntries.find((x) => x.chequeNumber === e.chequeNumber)?.return }))
     Object.assign(d, rest, { updatedBy: currentActor().userId })
     await d.save(sess())
     await logEvent({ ref: chequeId, siteId: d.siteId, event: 'Updated', outcome: d.acknowledgement, context: Object.keys(rest).join(', ') })

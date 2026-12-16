@@ -32,12 +32,12 @@ describe('Calling Module', () => {
   it('creates a row with SPOC / FR name / mobile filled from the HAMP entry, the site manager and the franchise', async () => {
     const look = await api().get(`${P}/calling/lookup/${s.ffm}`).set(auth(t.crm))
     expect(look.status).toBe(200)
-    expect(look.body).toMatchObject({ atmId: s.ffm, frId: FR, spoc: 'Harsh', mobile: MOBILE })
+    expect(look.body).toMatchObject({ atmId: s.ffm, frId: FR, spoc: 'Harsh', mobile: MOBILE, siteType: 'FFM' })
     expect(look.body.franchiseeName).toBeTruthy()
 
     const a = await api().post(`${P}/calling`).set(auth(t.crm)).send({ atmOrSite: s.ffm.toLowerCase(), purpose: 'Monthly EOD', date: DAY })
     expect(a.status).toBe(201)
-    expect(a.body).toMatchObject({ atmId: s.ffm, spoc: 'Harsh', mobile: MOBILE, purpose: 'Monthly EOD', callStatus: '', nextCallingDate: '', date: DAY })
+    expect(a.body).toMatchObject({ atmId: s.ffm, spoc: 'Harsh', mobile: MOBILE, siteType: 'FFM', purpose: 'Monthly EOD', callStatus: '', nextCallingDate: '', date: DAY })
     expect(a.body.callId).toMatch(/^CALL/)
     ffmCall = a.body.callId
 
@@ -53,6 +53,26 @@ describe('Calling Module', () => {
     // a third row on another date with a status
     const c = await api().post(`${P}/calling`).set(auth(t.crm)).send({ atmOrSite: s.sf, purpose: 'Counter Slip', date: '2026-12-15', callStatus: 'Connected', nextCallingDate: DAY })
     expect(c.status).toBe(201)
+    expect(c.body.siteType).toBe('SF') // Site Type from the Site Master funding (spec 14.11.2026)
+  })
+
+  it('spec 14.11.2026: Site Type is editable and filterable; new topics Calling For EOD / Camera Installation', async () => {
+    const add = await api().post(`${P}/calling`).set(auth(t.crm)).send({ atmOrSite: s.ffm, purpose: 'Camera Installation', date: '2026-12-14', siteType: 'SF' })
+    expect(add.status).toBe(201)
+    expect(add.body).toMatchObject({ purpose: 'Camera Installation', siteType: 'SF' }) // typed Site Type wins over the Site Master
+    const p = await api().patch(`${P}/calling/${add.body.callId}`).set(auth(t.ops)).send({ siteType: 'FFM', purpose: 'Calling For EOD' })
+    expect(p.status).toBe(200)
+    expect(p.body).toMatchObject({ siteType: 'FFM', purpose: 'Calling For EOD' })
+    const one = await api().get(`${P}/calling/${add.body.callId}`).set(auth(t.mis))
+    expect(one.body.history.at(-1).diff).toEqual(expect.arrayContaining([{ field: 'siteType', from: 'SF', to: 'FFM' }]))
+    expect((await api().patch(`${P}/calling/${add.body.callId}`).set(auth(t.ops)).send({ siteType: 'XYZ' })).status).toBe(400)
+    const sf = await api().get(`${P}/calling?siteType=SF`).set(auth(t.mis))
+    expect(sf.body.items.map((r: any) => r.atmId)).toEqual([s.sf])
+    // a row saved before Site Type existed reads it from the Site Master
+    const { CallingRecord } = await import('../src/modules/calling/model.js')
+    await CallingRecord.updateOne({ callId: add.body.callId }, { $unset: { siteType: 1 } })
+    expect((await api().get(`${P}/calling/${add.body.callId}`).set(auth(t.mis))).body.siteType).toBe('FFM')
+    await CallingRecord.deleteOne({ callId: add.body.callId }) // keep the counts of the following tests
   })
 
   it('inline edits save with a history entry (who / when / from → to)', async () => {
@@ -105,7 +125,9 @@ describe('Calling Module', () => {
     expect((await api().get(`${P}/calling?q=${MOBILE}`).set(auth(t.mis))).body.total).toBe(3)
     const opt = await api().get(`${P}/calling/options`).set(auth(t.mis))
     expect(opt.body.purposes[0]).toBe('Monthly EOD')
-    expect(opt.body.purposes).toHaveLength(20)
+    expect(opt.body.purposes).toHaveLength(22)
+    expect(opt.body.purposes.slice(-2)).toEqual(['Calling For EOD', 'Camera Installation'])
+    expect(opt.body.siteTypes).toEqual(['FFM', 'SF'])
     expect(opt.body.spocs).toEqual(expect.arrayContaining(['Harsh', 'Site Manager RM']))
   })
 
@@ -114,7 +136,7 @@ describe('Calling Module', () => {
     expect(csv.status).toBe(200)
     expect(csv.headers['content-type']).toContain('text/csv')
     const lines = csv.text.split('\r\n')
-    expect(lines[0]).toBe('S.N.,DOC,SPOC,ATM ID,FR NAME,Mobile,Purpose / Topic,Call Status,Next Calling Date,Call Summary')
+    expect(lines[0]).toBe('S.N.,DOC,SPOC,ATM ID,FR NAME,Site Type,Mobile,Purpose / Topic,Call Status,Next Calling Date,Call Summary / Remark')
     expect(lines).toHaveLength(3)
     expect(lines[1]).toMatch(/^1,16\.12\.2026,/)
     const xlsx = await api().get(`${P}/calling/export?date=${DAY}&format=xlsx`).set(auth(t.crm)).buffer(true)

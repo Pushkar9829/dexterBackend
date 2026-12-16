@@ -62,6 +62,7 @@ const D = {
   cbr: { name: 'CBR', check: ops('CBR') },
   cashLoading: { name: 'Cash Loading', check: ops('Cash Loading') },
   alf: { name: 'ALF', check: ops('ALF') },
+  wlaIndent: { name: 'WLA Indent', check: ops('WLA Indent') }, // client spec 14.11.2026 WLA Indent documents
   txn: { name: 'Transaction Data', check: ops('Transaction Data') },
   rpRolls: { name: 'RP Rolls', check: any(ops('MIS & Reports'), roleIs('MIS Team', 'Operations Team', 'Sub-Admin')) },
   privacy: { name: 'Privacy (DPDP)', check: roleIs('Legal Team') }, // privacy officers; Super / Admin pass as security admins
@@ -90,6 +91,7 @@ const BY_ENTITY: Record<string, FileDomain> = {
   cbrrecord: D.cbr,
   cashloadingrecord: D.cashLoading,
   alfrecord: D.alf,
+  wlaindent: D.wlaIndent,
   rproll: D.rpRolls,
   privacygrievance: D.privacy, grievance: D.privacy,
   franchiseupload: D.franchiseUploads,
