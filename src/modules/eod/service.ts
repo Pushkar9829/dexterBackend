@@ -13,7 +13,10 @@ import { assertNotOwnRecord, emitWorkflow, getConfig, type RecordVars } from '..
 import { docRefs, findSite, franchiseNameOf, fundingOf, makeAck, todayIst, type AckLang } from '../cbr/shared.js'
 import { CashLoadingRecord } from '../cashloading/model.js'
 import { CbrRecord } from '../cbr/model.js'
-import { AUDIT_REASONS, CBR_DENOMS, CBR_PARTICULARS, EOD_CATEGORIES, EodHistory, EodRecord, ledgerOf, type EodFunding, type EodRecordDoc, type EodType } from './model.js'
+import {
+  AUDIT_REASONS, CBR_DENOMS, CBR_PARTICULARS, EOD_CATEGORIES, EOD_DATA_COLS, EOD_DATA_DENOMS, EodHistory, EodRecord, defaultPurpose, ledgerOf,
+  type EodData, type EodDataCol, type EodFunding, type EodPurpose, type EodRecordDoc, type EodType,
+} from './model.js'
 
 /**
  * §5.3 points 3–4 — "the counter slip must show ₹40,000". Interpretation pending confirmation with Operations, so the
@@ -51,21 +54,28 @@ const line = (r: { log: EodRecordDoc['log'] }, text: string, by = currentActor()
 
 export type EodRequestInput = {
   type: EodType
+  /** client UAT 16.12.2026: CRM purpose (type already derived from it by the route); default = defaultPurpose(type). */
+  purpose?: EodPurpose
   atmId: string
   eodDate: string
   category?: string
   auditReason?: string
   auditReasonOther?: string
   slipFileId: string
-  slipNo: string
-  slipDate: string
-  slipAmountPaise: number
-  declaredCashPaise: number
-  ackLang: AckLang
+  /** Counter-slip details, declared cash and the acknowledgement: mandatory on the franchise app, optional for the CRM channel. */
+  slipNo?: string
+  slipDate?: string
+  slipAmountPaise?: number
+  declaredCashPaise?: number
+  ackLang?: AckLang
   exceptionalReason?: string
   mobileNo?: string
   remark?: string
   counterFileId?: string
+  counter2FileId?: string
+  eodData?: { at?: string; rows: ({ denom: number } & Partial<Record<EodDataCol, number>>)[] }
+  /** CRM "Site Type" dropdown (FFM / SF): defaults from the Site Master, changeable — decides the history ledger. */
+  siteFunding?: 'FFM' | 'SF'
   cbrSummary?: { matrix: Partial<Record<(typeof CBR_PARTICULARS)[number], number[]>>; remarks?: string }
   cbrRecordId?: string
 }
@@ -81,6 +91,17 @@ function cbrSummaryOf(c: EodRequestInput['cbrSummary']) {
   }
 }
 
+/** EOD data table → stored rows (always ₹100 / ₹200 / ₹500 order, blanks = 0) + column totals. */
+function eodDataOf(d: EodRequestInput['eodData']): EodData | undefined {
+  if (!d) return undefined
+  const rows = EOD_DATA_DENOMS.flatMap((denom) => {
+    const r = d.rows.find((x) => x.denom === denom)
+    return r ? [{ denom, ...(Object.fromEntries(EOD_DATA_COLS.map((k) => [k, r[k] ?? 0])) as Record<EodDataCol, number>) }] : []
+  })
+  const totals = Object.fromEntries(EOD_DATA_COLS.map((k) => [k, rows.reduce((s, r) => s + r[k], 0)])) as Record<EodDataCol, number>
+  return { at: d.at, rows, totals }
+}
+
 /** UAT 8 — create a Routine / Cash Audit EOD request (franchise app, or CRM exceptional on the web). */
 export async function createEodRequest(i: EodRequestInput, channel: EodRecordDoc['channel'], opts: { franchiseId?: string } = {}) {
   return withTransaction(async () => {
@@ -88,16 +109,31 @@ export async function createEodRequest(i: EodRequestInput, channel: EodRecordDoc
     const site = await findSite(i.atmId)
     if (opts.franchiseId && site.frId !== opts.franchiseId) throw forbidden('This ATM belongs to another franchise.', 'NOT_OWN_FRANCHISE')
     const errors: Record<string, string> = {}
+    const app = channel === 'Mobile App'
+    const purpose = i.purpose ?? defaultPurpose(i.type)
     if (site.machineType !== 'CRM') errors.atmId = `${site.machineType} machines have no CRM EOD request — use "Mark EOD done (NCR / Perto)"`
-    const funding = eodFundingOf(site.siteType)
-    if (!funding) errors.atmId = `Funding model "${fundingOf(site.siteType)}" has no CBR / Cash Loading source — EOD not applicable`
+    const siteFunding = eodFundingOf(site.siteType)
+    if (!siteFunding) errors.atmId = `Funding model "${fundingOf(site.siteType)}" has no CBR / Cash Loading source — EOD not applicable`
+    // client UAT 16.12.2026: CRM "Site Type" FFM / SF dropdown (default from the Site Master)
+    const funding: EodFunding | null = siteFunding && !app && i.siteFunding ? (i.siteFunding === 'FFM' ? 'Full Funding' : 'Self Funding') : siteFunding
     if (i.eodDate > todayIst()) errors.eodDate = 'EOD date cannot be in the future'
-    if (categoryRequired(site) && !i.category) errors.category = 'EOD category is mandatory for CRM + Full Funding sites'
+    // the EOD category is part of the franchise app request only (removed from the CRM form, client UAT 16.12.2026)
+    if (app && categoryRequired(site) && !i.category) errors.category = 'EOD category is mandatory for CRM + Full Funding sites'
     if (i.type === 'Cash Audit' && !i.auditReason) errors.auditReason = 'Select why the cash audit is being done'
     if (i.type === 'Cash Audit' && i.auditReason?.startsWith('Other') && !i.auditReasonOther?.trim()) errors.auditReasonOther = 'Describe the requirement / dispute'
-    if (channel === 'Web (CRM exceptional)' && !i.exceptionalReason?.trim()) errors.exceptionalReason = 'CRM-created EOD needs the exceptional reason'
-    if (!errors.atmId && (await EodRecord.exists({ siteId: site.siteId, eodDate: i.eodDate, type: i.type, stage: { $ne: 'Rejected' } }).session(sess().session ?? null)))
-      errors.eodDate = `A ${i.type} EOD already exists for this ATM on this date`
+    if (app) {
+      // franchise app: counter-slip details, declared cash and the acknowledgement stay mandatory
+      if (!i.slipNo?.trim()) errors.slipNo = 'Counter slip number is required'
+      if (!i.slipDate) errors.slipDate = 'Counter slip date is required'
+      if (!(Number(i.slipAmountPaise) > 0)) errors.slipAmountPaise = 'Enter the amount shown on the counter slip'
+      if (!(Number(i.declaredCashPaise) > 0)) errors.declaredCashPaise = 'Enter the declared cash'
+      if (!i.ackLang) errors.ack = 'Accept the acknowledgement to submit'
+    }
+    if (i.eodData && new Set(i.eodData.rows.map((r) => r.denom)).size !== i.eodData.rows.length) errors.eodData = 'One row per denomination (₹100 / ₹200 / ₹500)'
+    // one request per ATM, date and purpose (older records without a purpose count as their type's default purpose)
+    const dupFilter = { siteId: site.siteId, eodDate: i.eodDate, stage: { $ne: 'Rejected' }, $or: [{ purpose }, ...(purpose === defaultPurpose(i.type) ? [{ purpose: { $exists: false }, type: i.type }] : [])] }
+    if (!errors.atmId && (await EodRecord.exists(dupFilter).session(sess().session ?? null)))
+      errors.eodDate = `A ${purpose === defaultPurpose(i.type) ? `${i.type} EOD` : `"${purpose}" request`} already exists for this ATM on this date`
     // UAT 15.12.2026: the attached CBR (Full Funding) / cash loading (Self Funding) entry must be this ATM's, for the EOD date
     let cbrRecord: EodRecordDoc['cbrRecord']
     if (i.cbrRecordId && funding) {
@@ -110,23 +146,34 @@ export async function createEodRequest(i: EodRequestInput, channel: EodRecordDoc
     if (Object.keys(errors).length) throw badRequest('EOD request is incomplete', errors, 'EOD_VALIDATION')
     const [slip] = await docRefs([i.slipFileId], actor, 'EodRecord')
     const [counter] = i.counterFileId ? await docRefs([i.counterFileId], actor, 'EodRecord') : []
-    const rule = checkCounterSlip(i.slipAmountPaise)
+    const [counter2] = i.counter2FileId ? await docRefs([i.counter2FileId], actor, 'EodRecord') : []
+    // ₹40,000 rule needs the counter-slip amount: the CRM form no longer captures it (client UAT 16.12.2026), so a CRM request
+    // without an amount skips the rule (recorded as skipped) and goes straight to verification.
+    const rule = i.slipAmountPaise != null
+      ? { ...checkCounterSlip(i.slipAmountPaise), skipped: false }
+      : { passed: true, skipped: true, message: 'Counter-slip ₹40,000 rule not applied: CRM-created request without a counter-slip amount.' }
     const eodId = await nextId(i.type === 'Routine' ? 'EOD-RT' : 'EOD-CA', 4)
-    const ack = makeAck(i.ackLang, actor, false)
+    const ack = i.ackLang ? makeAck(i.ackLang, actor, false) : undefined
     const franchiseName = await franchiseNameOf(site.frId)
     const [rec] = await EodRecord.create(
       [{
-        eodId, type: i.type, siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName, siteType: site.siteType, funding: funding!, machineType: 'CRM', eodDate: i.eodDate,
+        eodId, type: i.type, siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName, siteType: site.siteType, funding: funding!, machineType: 'CRM', eodDate: i.eodDate, purpose,
         category: i.category || undefined, auditReason: i.type === 'Cash Audit' ? i.auditReason : undefined, auditReasonOther: i.auditReasonOther?.trim() || undefined,
         channel, exceptionalReason: i.exceptionalReason?.trim() || undefined,
-        counterSlip: { fileId: slip!.fileId, name: slip!.name, size: slip!.size, slipNo: i.slipNo.trim(), slipDate: i.slipDate, amountPaise: i.slipAmountPaise },
+        counterSlip: { fileId: slip!.fileId, name: slip!.name, size: slip!.size, slipNo: i.slipNo?.trim() || undefined, slipDate: i.slipDate || undefined, amountPaise: i.slipAmountPaise },
         declaredCashPaise: i.declaredCashPaise, rule: { ...rule, checkedAt: new Date() }, events: [],
         mobileNo: i.mobileNo?.trim() || undefined, remark: i.remark?.trim() || undefined,
-        counterFile: counter ? { fileId: counter.fileId, name: counter.name, size: counter.size } : undefined, cbrSummary: cbrSummaryOf(i.cbrSummary), cbrRecord,
+        counterFile: counter ? { fileId: counter.fileId, name: counter.name, size: counter.size } : undefined,
+        counter2File: counter2 ? { fileId: counter2.fileId, name: counter2.name, size: counter2.size } : undefined,
+        eodData: eodDataOf(i.eodData), cbrSummary: cbrSummaryOf(i.cbrSummary), cbrRecord,
         stage: rule.passed ? 'Pending Verification' : 'Exception Review', status: rule.passed ? 'Pending Verification' : 'In Progress',
         trail: { createdBy: actor.userId, createdByName: actor.name, createdAt: new Date(), submittedBy: actor.userId, submittedByName: actor.name, submittedAt: new Date(), acknowledgement: ack },
         modifications: [], taskRefs: [],
-        log: [{ at: new Date(), by: actor.name, text: `${i.type} EOD request submitted (${channel})${channel !== 'Mobile App' ? ` — ${i.exceptionalReason}` : ''}` }, ...(rule.passed ? [] : [{ at: new Date(), by: 'System', text: 'Counter-slip rule failed → Operations exception review' }])],
+        log: [
+          { at: new Date(), by: actor.name, text: `${i.type} EOD request submitted (${channel})${purpose !== defaultPurpose(i.type) ? ` · purpose ${purpose}` : ''}${!app && i.exceptionalReason ? ` — ${i.exceptionalReason}` : ''}` },
+          ...(funding !== siteFunding ? [{ at: new Date(), by: actor.name, text: `Site Type set to ${funding === 'Full Funding' ? 'FFM' : 'SF'} (Site Master: ${siteFunding === 'Full Funding' ? 'FFM' : 'SF'})` }] : []),
+          ...(rule.passed ? [] : [{ at: new Date(), by: 'System', text: 'Counter-slip rule failed → Operations exception review' }]),
+        ],
       }],
       sess(),
     )
@@ -151,7 +198,7 @@ export async function resubmitEod(id: string, input: { slipFileId: string; slipN
     if (r.stage !== 'Returned for Correction') throw conflict('Only returned requests can be re-submitted', 'INVALID_STATE')
     const [slip] = await docRefs([input.slipFileId], actor, 'EodRecord')
     const rule = checkCounterSlip(input.slipAmountPaise)
-    const old = r.counterSlip.amountPaise
+    const old = r.counterSlip.amountPaise ?? ''
     r.counterSlip = { ...r.toObject().counterSlip, fileId: slip!.fileId, name: slip!.name, size: slip!.size, slipNo: input.slipNo.trim(), amountPaise: input.slipAmountPaise }
     r.rule = { ...rule, checkedAt: new Date() }
     r.stage = rule.passed ? 'Pending Verification' : 'Exception Review'
@@ -460,18 +507,22 @@ export async function correctEod(id: string, changes: Partial<Record<EodCorrecta
     if (!diffs.length) throw badRequest('New values are the same as the current values.', undefined, 'NO_CHANGE')
     // re-run the request validations on the corrected record
     if (doc.category && !(EOD_CATEGORIES as readonly string[]).includes(doc.category)) errors.category = 'Unknown EOD category'
-    if (categoryRequired({ machineType: doc.machineType, siteType: doc.siteType }) && !doc.category) errors.category = 'EOD category is mandatory for CRM + Full Funding sites'
+    if (doc.channel === 'Mobile App' && categoryRequired({ machineType: doc.machineType, siteType: doc.siteType }) && !doc.category) errors.category = 'EOD category is mandatory for CRM + Full Funding sites'
     if (doc.type === 'Cash Audit' && !doc.auditReason) errors.auditReason = 'Select why the cash audit is being done'
     if (doc.auditReason && !(AUDIT_REASONS as readonly string[]).includes(doc.auditReason)) errors.auditReason = 'Unknown audit reason'
     if (doc.type === 'Cash Audit' && doc.auditReason?.startsWith('Other') && !doc.auditReasonOther?.trim()) errors.auditReasonOther = 'Describe the requirement / dispute'
     if (doc.type !== 'Cash Audit' && (doc.auditReason || doc.auditReasonOther)) errors.auditReason = 'Audit reason applies to Cash Audit EODs only'
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(doc.counterSlip.slipDate)) errors.slipDate = 'Expected YYYY-MM-DD'
-    else if (doc.counterSlip.slipDate > todayIst()) errors.slipDate = 'Counter slip date cannot be in the future'
-    if (!doc.counterSlip.slipNo) errors.slipNo = 'Counter slip number is mandatory'
-    const rule = checkCounterSlip(doc.counterSlip.amountPaise)
-    if (!rule.passed) errors.slipAmountPaise = rule.message
+    // CRM-created requests (client UAT 16.12.2026) may have no counter-slip details: check them only when present or corrected
+    const slipChecked = doc.channel === 'Mobile App' || doc.counterSlip.amountPaise != null || keys.some((k) => k.startsWith('slip'))
+    const rule = checkCounterSlip(doc.counterSlip.amountPaise ?? 0)
+    if (slipChecked) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(doc.counterSlip.slipDate ?? '')) errors.slipDate = 'Expected YYYY-MM-DD'
+      else if (doc.counterSlip.slipDate! > todayIst()) errors.slipDate = 'Counter slip date cannot be in the future'
+      if (!doc.counterSlip.slipNo) errors.slipNo = 'Counter slip number is mandatory'
+      if (!rule.passed) errors.slipAmountPaise = rule.message
+    }
     if (Object.keys(errors).length) throw badRequest('Corrected record fails validation', errors, 'EOD_VALIDATION')
-    if (diffs.some((d) => d.key === 'slipAmountPaise')) r.rule = { ...r.toObject().rule, ...rule, checkedAt: new Date() }
+    if (diffs.some((d) => d.key === 'slipAmountPaise')) r.rule = { ...r.toObject().rule, ...rule, skipped: false, checkedAt: new Date() }
     const now = new Date()
     // first correction: keep the approved original as v1 in the history
     if (!r.versions.length) r.versions.push({ version: r.version || 1, at: r.trail.approvedAt ?? now, by: r.trail.approvedBy ?? '', byName: r.trail.approvedByName ?? '', reason: 'Approved (original)', snapshot: before })

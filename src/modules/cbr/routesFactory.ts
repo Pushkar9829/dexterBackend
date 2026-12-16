@@ -93,8 +93,17 @@ export function makeCashStaffRouter(eng: CashEngine) {
     const { onBehalfOfFranchise, ...input } = req.valid.body
     res.status(201).json(await eng.createDraft(input, { channel: onBehalfOfFranchise ? 'Web – on behalf of Franchise' : 'Web – Authorized Entry' }))
   })
-  r.patch('/records/:id', requireOps(mod, 'Create'), validate({ params: idParam, body: updateBody }), async (req, res) => {
-    res.json(await eng.updateDraft(req.valid.params.id, req.valid.body))
+  r.patch('/records/:id', requireOps(mod, 'Create', 'Verify'), validate({ params: idParam, body: updateBody }), async (req, res) => {
+    // UAT 16.12.2026: a franchise-submitted record (Pending Verification) may be corrected by the CRM checker before
+    // verifying it (logged as a new version); Draft / Returned records need Create as before
+    const rec = await eng.get(req.valid.params.id, {})
+    const review = rec.status === 'Pending Verification'
+    await assertOps(req, mod, review ? 'Verify' : 'Create')
+    res.json(await eng.updateDraft(req.valid.params.id, req.valid.body, { review }))
+  })
+  // UAT 16.12.2026: CRM review page → "Submit for approval" (Pending Verification → verify; own Draft / Returned → Pending Approval)
+  r.post('/records/:id/submit-for-approval', requireOps(mod, 'Verify'), validate({ params: idParam, body: remark }), async (req, res) => {
+    res.json(await eng.submitForApproval(req.valid.params.id, req.valid.body.remark))
   })
   r.post('/records/:id/submit', requireOps(mod, 'Submit', 'Create'), validate({ params: idParam, body: zAck }), async (req, res) => {
     res.json(await eng.submit(req.valid.params.id, { lang: req.valid.body.lang }))

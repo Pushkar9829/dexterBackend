@@ -17,6 +17,30 @@ export const AUDIT_REASONS = [
   'Cash balance difference', 'Random audit', 'Other operational requirement / dispute',
 ] as const
 
+/**
+ * client UAT 16.12.2026 (Form 01): the CRM EOD "Purpose" list, in the client's order. Stored as `purpose`; the workflow
+ * still runs on `type` (Routine / Cash Audit), mapped by purposeType(). Older records have no purpose (derived from type).
+ */
+export const EOD_PURPOSES = [
+  'Cash Audit', 'Cash Loading', 'Monthly Cash Audit EOD', 'Routine EOD', 'Remote Support', 'Machine Installation', 'De-Installation',
+  'Grouting/De-Grouting', 'Engineer Request for SLM Visit', 'De-activation of the Lock', 'Lock Activation Request', 'Date & Time Error',
+  'Reset Code Required', 'OTC/Schedule Received, but Lock is Not Opening', 'SSM and Engineer Joint Visit', 'High-Priority Cash Audit',
+] as const
+export type EodPurpose = (typeof EOD_PURPOSES)[number]
+/** Purposes that run the Cash Audit workflow (audit reason, repeated vault openings); every other purpose runs as Routine. */
+export const CASH_AUDIT_PURPOSES: readonly EodPurpose[] = ['Cash Audit', 'Monthly Cash Audit EOD', 'High-Priority Cash Audit']
+export const purposeType = (p: EodPurpose): EodType => (CASH_AUDIT_PURPOSES.includes(p) ? 'Cash Audit' : 'Routine')
+/** Purpose of a record without one (franchise app / older records). */
+export const defaultPurpose = (t: EodType): EodPurpose => (t === 'Routine' ? 'Routine EOD' : 'Cash Audit')
+
+/** client UAT 16.12.2026 (Form 04): "EOD Data" table — one row per denomination, amounts in paise. */
+export const EOD_DATA_DENOMS = [100, 200, 500] as const
+export const EOD_DATA_COLS = ['openingPaise', 'rejectBinPaise', 'cassettePaise', 'loadingPaise', 'closingPaise', 'overagePaise', 'shortagePaise'] as const
+export type EodDataCol = (typeof EOD_DATA_COLS)[number]
+export type EodDataRow = { denom: (typeof EOD_DATA_DENOMS)[number] } & Record<EodDataCol, number>
+export type EodData = { at?: string; rows: EodDataRow[]; totals: Record<EodDataCol, number> }
+export type FileRef = { fileId: string; name: string; size: number }
+
 export const EOD_STAGES = ['Exception Review', 'Pending Verification', 'Returned for Correction', 'Docket Generated', 'OTC Generated', 'Vault Opened', 'Cash Acknowledged', 'Approved', 'Rejected'] as const
 export type EodStage = (typeof EOD_STAGES)[number]
 export const EOD_STATUSES = ['In Progress', 'Pending Verification', 'Returned for Correction', 'Verified', 'Pending Approval', 'Locked', 'Rejected'] as const
@@ -71,21 +95,28 @@ export type EodRecordDoc = {
   funding: EodFunding
   machineType: 'CRM'
   eodDate: string
+  /** client UAT 16.12.2026: the CRM "Purpose" (EOD_PURPOSES); absent on older records → defaultPurpose(type). */
+  purpose?: EodPurpose
   category?: string
   auditReason?: string
   auditReasonOther?: string
   channel: 'Mobile App' | 'Web (CRM exceptional)'
   exceptionalReason?: string
-  counterSlip: { fileId: string; name: string; size: number; slipNo: string; slipDate: string; amountPaise: number }
-  declaredCashPaise: number
+  /** slipNo / slipDate / amountPaise are absent on CRM-created requests since client UAT 16.12.2026 (only the slip file). */
+  counterSlip: { fileId: string; name: string; size: number; slipNo?: string; slipDate?: string; amountPaise?: number }
+  declaredCashPaise?: number
   /** CRM EOD docket fields (Sumit 8d8afe2 CrmEodDocketForm): franchise mobile, remark, counter reading file, CBR physical cash summary. */
   mobileNo?: string
   remark?: string
-  counterFile?: { fileId: string; name: string; size: number }
+  /** "Counter" reading file; since client UAT 16.12.2026 shown as "Counter 1" next to counter2File. */
+  counterFile?: FileRef
+  counter2File?: FileRef
+  /** client UAT 16.12.2026: EOD data table entered by the CRM (per denomination, with totals). */
+  eodData?: EodData
   cbrSummary?: CbrSummary
   /** UAT 15.12.2026: the CBR / cash loading register entry (same ATM + EOD date) attached as "Available & Attached". */
   cbrRecord?: { recordId: string; ledger: 'CBR' | 'Cash Loading'; date: string; status: string }
-  rule: { passed: boolean; message: string; checkedAt: Date; reviewedBy?: string; reviewedByName?: string; reviewedAt?: Date; decision?: 'Cleared' | 'Returned'; remark?: string }
+  rule: { passed: boolean; skipped?: boolean; message: string; checkedAt: Date; reviewedBy?: string; reviewedByName?: string; reviewedAt?: Date; decision?: 'Cleared' | 'Returned'; remark?: string }
   docket?: { no: string; at: Date; by: string; byName: string; emailId?: string }
   otcLinkToken?: string
   otcLinkIssuedAt?: Date
@@ -123,6 +154,7 @@ const EodSchema = new Schema<EodRecordDoc>(
     funding: { type: String, enum: ['Full Funding', 'Self Funding'] },
     machineType: { type: String, default: 'CRM' },
     eodDate: { type: String, index: true },
+    purpose: { type: String, enum: EOD_PURPOSES },
     category: String,
     auditReason: String,
     auditReasonOther: String,
@@ -133,9 +165,18 @@ const EodSchema = new Schema<EodRecordDoc>(
     mobileNo: String,
     remark: String,
     counterFile: new Schema({ fileId: String, name: String, size: Number }, { _id: false }),
+    counter2File: new Schema({ fileId: String, name: String, size: Number }, { _id: false }),
+    eodData: new Schema(
+      {
+        at: String,
+        rows: [{ _id: false, denom: Number, ...Object.fromEntries(EOD_DATA_COLS.map((k) => [k, Number])) }],
+        totals: new Schema(Object.fromEntries(EOD_DATA_COLS.map((k) => [k, Number])), { _id: false }),
+      },
+      { _id: false },
+    ),
     cbrSummary: new Schema({ matrix: Schema.Types.Mixed, remarks: String, physicalTotal: Number, replenishTotal: Number, dispensedTotal: Number, closingTotal: Number, submittedAt: Date }, { _id: false }),
     cbrRecord: new Schema({ recordId: String, ledger: String, date: String, status: String }, { _id: false }),
-    rule: { passed: Boolean, message: String, checkedAt: Date, reviewedBy: String, reviewedByName: String, reviewedAt: Date, decision: String, remark: String },
+    rule: { passed: Boolean, skipped: Boolean, message: String, checkedAt: Date, reviewedBy: String, reviewedByName: String, reviewedAt: Date, decision: String, remark: String },
     docket: new Schema({ no: String, at: Date, by: String, byName: String, emailId: String }, { _id: false }),
     otcLinkToken: { type: String, index: true, sparse: true },
     otcLinkIssuedAt: Date,

@@ -1,25 +1,38 @@
 import { Router, type Request } from 'express'
 import { z } from 'zod'
-import { forbidden, notFound } from '../../lib/errors.js'
+import { badRequest, forbidden, notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, textFilter } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { blockFranchisee } from '../../middleware/rbac.js'
 import { can } from '../rbac/service.js'
 import { ACK_TEXT, ACK_VERSION, todayIst, zAck, zDate, zMonth, zPaise, zPosPaise } from '../cbr/shared.js'
 import { assertOps, requireOps } from '../opsperm/middleware.js'
-import { AUDIT_REASONS, BALANCE_KEYS, CBR_PARTICULARS, MONTHLY_MACHINE_TYPES, EOD_CATEGORIES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, MonthlyEodRow, type EodType } from './model.js'
+import {
+  AUDIT_REASONS, BALANCE_KEYS, CBR_PARTICULARS, EOD_CATEGORIES, EOD_DATA_COLS, EOD_DATA_DENOMS, EOD_PURPOSES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, MONTHLY_MACHINE_TYPES, MonthlyEodRow,
+  defaultPurpose, purposeType, type EodPurpose, type EodType,
+} from './model.js'
 import * as m from './monthly.js'
 import * as svc from './service.js'
 
 const idParam = z.object({ id: z.string().min(3).max(40) })
 const reason = z.object({ reason: z.string().trim().min(3).max(500) })
 const remark = z.object({ remark: z.string().trim().max(500).optional() })
-const requestBody = z.object({
-  type: z.enum(EOD_TYPES), atmId: z.string().trim().min(1).max(40), eodDate: zDate, category: z.enum(EOD_CATEGORIES).optional(), auditReason: z.enum(AUDIT_REASONS).optional(),
-  auditReasonOther: z.string().trim().max(500).optional(), slipFileId: z.string().min(1).max(40), slipNo: z.string().trim().min(1).max(60), slipDate: zDate,
-  slipAmountPaise: zPosPaise, declaredCashPaise: zPosPaise, ack: zAck,
+// client UAT 16.12.2026: CRM "Purpose" (stored; the workflow type follows from it), EOD data table, Counter 1 / Counter 2.
+const zEodData = z.object({
+  at: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, 'EOD date & time (YYYY-MM-DDTHH:mm)').optional(),
+  rows: z.array(z.object({
+    denom: z.union([z.literal(100), z.literal(200), z.literal(500)]),
+    ...(Object.fromEntries(EOD_DATA_COLS.map((k) => [k, zPaise.max(1e13).optional()])) as Record<(typeof EOD_DATA_COLS)[number], z.ZodOptional<typeof zPaise>>),
+  }).strict()).min(1).max(EOD_DATA_DENOMS.length),
+}).strict()
+/** Fields common to the franchise app and the CRM web form. */
+const requestCommon = z.object({
+  type: z.enum(EOD_TYPES).optional(), purpose: z.enum(EOD_PURPOSES).optional(),
+  atmId: z.string().trim().min(1).max(40), eodDate: zDate, category: z.enum(EOD_CATEGORIES).optional(), auditReason: z.enum(AUDIT_REASONS).optional(),
+  auditReasonOther: z.string().trim().max(500).optional(), slipFileId: z.string().min(1).max(40),
   // CRM EOD docket fields (Sumit 8d8afe2): Mobile No., Remark, Counter (reading file), CBR - For Physical Cash Summary
   mobileNo: z.string().trim().max(20).optional(), remark: z.string().trim().max(500).optional(), counterFileId: z.string().min(1).max(40).optional(),
+  counter2FileId: z.string().min(1).max(40).optional(), eodData: zEodData.optional(),
   // client UAT 15.12.2026 (Sumit's "CBR - For Physical Cash Summary: Available & Attached"): the CBR (Full Funding) or cash
   // loading (Self Funding) register entry of this ATM for the EOD date, attached to the request
   cbrRecordId: z.string().trim().min(1).max(40).optional(),
@@ -28,6 +41,24 @@ const requestBody = z.object({
     remarks: z.string().trim().max(500).optional(),
   }).strict().optional(),
 }).strict()
+/** Franchise app (/my/eod): counter-slip details, declared cash and the acknowledgement stay mandatory. */
+const requestBody = requestCommon.extend({ slipNo: z.string().trim().min(1).max(60), slipDate: zDate, slipAmountPaise: zPosPaise, declaredCashPaise: zPosPaise, ack: zAck }).strict()
+/**
+ * CRM web form (/eod/records): client UAT 16.12.2026 removed counter slip no. / date / amount, declared cash, EOD category,
+ * the "why CRM" reason and the acknowledgement ("related with FR APP, not for CRM Executive") — all optional here. Site Type
+ * (FFM / SF) defaults from the Site Master and may be changed.
+ */
+const crmRequestBody = requestCommon.extend({
+  slipNo: z.string().trim().min(1).max(60).optional(), slipDate: zDate.optional(), slipAmountPaise: zPosPaise.optional(), declaredCashPaise: zPosPaise.optional(), ack: zAck.optional(),
+  exceptionalReason: z.string().trim().min(3).max(500).optional(), siteFunding: z.enum(['FFM', 'SF']).optional(),
+}).strict()
+/** Workflow type of a request: from the purpose (client UAT 16.12.2026) or the legacy `type`; both given must agree. */
+function requestType(b: { type?: EodType; purpose?: EodPurpose }): EodType {
+  const t = b.purpose ? purposeType(b.purpose) : b.type
+  if (!t) throw badRequest('EOD request is incomplete', { purpose: 'Select the purpose' }, 'EOD_VALIDATION')
+  if (b.type && b.type !== t) throw badRequest('EOD request is inconsistent', { type: `Purpose "${b.purpose}" is a ${t} EOD` }, 'EOD_VALIDATION')
+  return t
+}
 const eventBody = z.object({
   date: zDate, boltOpenedAt: z.string().regex(/^\d{2}:\d{2}$/, 'Vault / bolt opening time is mandatory (HH:mm)'), boltClosedAt: z.string().regex(/^\d{2}:\d{2}$/).optional(),
   authorizedBy: z.string().trim().min(1).max(120), countedBy: z.string().trim().min(1).max(120), expectedCashPaise: zPaise, actualCashPaise: zPaise,
@@ -37,7 +68,7 @@ const ackBody = z.object({ amountPaise: zPosPaise, remarks: z.string().trim().ma
 const otcBody = z.object({ name: z.string().trim().min(1).max(120), designation: z.string().trim().min(1).max(80), mobile: z.string().trim().regex(/^\d{10}$/, '10-digit mobile'), purpose: z.string().trim().min(1).max(200) })
 const resubmitBody = z.object({ slipFileId: z.string().min(1).max(40), slipNo: z.string().trim().min(1).max(60), slipAmountPaise: zPosPaise, ack: zAck })
 const ncrBody = z.object({ atmId: z.string().trim().min(1).max(40), date: zDate, remarks: z.string().trim().max(500).optional() })
-const listQuery = paginationQuery.extend({ type: z.enum(EOD_TYPES).optional(), stage: z.enum(EOD_STAGES).optional(), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
+const listQuery = paginationQuery.extend({ type: z.enum(EOD_TYPES).optional(), purpose: z.enum(EOD_PURPOSES).optional(), stage: z.enum(EOD_STAGES).optional(), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
 const histQuery = paginationQuery.extend({ ledger: z.enum(['CBR History', 'Cash Loading History']).optional(), atmId: z.string().max(40).optional(), frId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
 const monthQuery = paginationQuery.extend({ month: zMonth.default(() => todayIst().slice(0, 7)), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional(), funding: z.enum(['Full Funding', 'Self Funding']).optional(), machine: z.enum(MONTHLY_MACHINE_TYPES).optional() })
 const siteParam = z.object({ site: z.string().min(1).max(40) })
@@ -81,6 +112,11 @@ function recordFilter(q: z.infer<typeof listQuery>, types: EodType[]) {
   if (q.stage) f.stage = q.stage
   if (q.frId) f.frId = q.frId
   if (q.atmId) f.atmId = q.atmId.toUpperCase()
+  // older records have no purpose: they count as their type's default purpose (Routine EOD / Cash Audit)
+  if (q.purpose) {
+    const legacy = EOD_TYPES.find((t) => defaultPurpose(t) === q.purpose)
+    f.$and = [{ $or: [{ purpose: q.purpose }, ...(legacy ? [{ purpose: { $exists: false }, type: legacy }] : [])] }]
+  }
   if (q.from || q.to) f.eodDate = { ...(q.from ? { $gte: q.from } : {}), ...(q.to ? { $lte: q.to } : {}) }
   return f
 }
@@ -99,7 +135,7 @@ export const eodRouter = Router()
 eodRouter.use(blockFranchisee)
 
 eodRouter.get('/meta', (_req, res) => {
-  res.json({ types: EOD_TYPES, stages: EOD_STAGES, categories: EOD_CATEGORIES, auditReasons: AUDIT_REASONS, counterSlipRule: svc.COUNTER_SLIP_RULE, ack: { version: ACK_VERSION, text: ACK_TEXT }, monthly: { formula: m.FORMULA_PENDING_NOTE, businessClose: m.BUSINESS_CLOSE_NOTE }, correctable: svc.EOD_CORRECTABLE.map((c) => ({ key: c.key, label: c.label, money: !!c.num })) })
+  res.json({ types: EOD_TYPES, purposes: EOD_PURPOSES.map((p) => ({ purpose: p, type: purposeType(p) })), stages: EOD_STAGES, categories: EOD_CATEGORIES, auditReasons: AUDIT_REASONS, counterSlipRule: svc.COUNTER_SLIP_RULE, ack: { version: ACK_VERSION, text: ACK_TEXT }, monthly: { formula: m.FORMULA_PENDING_NOTE, businessClose: m.BUSINESS_CLOSE_NOTE }, correctable: svc.EOD_CORRECTABLE.map((c) => ({ key: c.key, label: c.label, money: !!c.num })) })
 })
 eodRouter.get('/records', validate({ query: listQuery }), async (req, res) => {
   const q = req.valid.query
@@ -131,11 +167,12 @@ eodRouter.get('/records/:id/otc', validate({ params: idParam }), async (req, res
   res.json(await svc.viewOtc({ eodId: req.valid.params.id }))
 })
 /** CRM exceptional creation on the web (§5.1.1) — needs the exceptional reason. */
-eodRouter.post('/records', validate({ body: requestBody.extend({ exceptionalReason: z.string().trim().min(3).max(500) }) }), async (req, res) => {
+eodRouter.post('/records', validate({ body: crmRequestBody }), async (req, res) => {
   const b = req.valid.body
-  await assertOps(req, mod(b.type), 'Verify', 'Create')
+  const type = requestType(b)
+  await assertOps(req, mod(type), 'Verify', 'Create')
   if (!(await can(req.auth!.role, 'Create'))) throw forbidden('Your role cannot create records.', 'FORBIDDEN')
-  res.status(201).json(await svc.createEodRequest({ ...b, ackLang: b.ack.lang }, 'Web (CRM exceptional)'))
+  res.status(201).json(await svc.createEodRequest({ ...b, type, ackLang: b.ack?.lang }, 'Web (CRM exceptional)'))
 })
 const staffAct = (path: string, actions: ('Verify' | 'Approve' | 'Control')[], body: z.ZodTypeAny, fn: (id: string, b: any, req: Request) => Promise<unknown>) =>
   eodRouter.post(`/records/:id/${path}`, validate({ params: idParam, body }), async (req, res) => {
@@ -236,8 +273,9 @@ eodSelfRouter.get('/records/:id', validate({ params: idParam }), async (req, res
 })
 eodSelfRouter.post('/records', validate({ body: requestBody }), async (req, res) => {
   const b = req.valid.body
-  await assertOps(req, mod(b.type), 'Submit')
-  res.status(201).json(await svc.createEodRequest({ ...b, ackLang: b.ack.lang }, 'Mobile App', { franchiseId: ownId(req) }))
+  const type = requestType(b)
+  await assertOps(req, mod(type), 'Submit')
+  res.status(201).json(await svc.createEodRequest({ ...b, type, ackLang: b.ack.lang }, 'Mobile App', { franchiseId: ownId(req) }))
 })
 const selfAct = (path: string, body: z.ZodTypeAny, fn: (id: string, b: any, frId: string) => Promise<unknown>) =>
   eodSelfRouter.post(`/records/:id/${path}`, validate({ params: idParam, body }), async (req, res) => {

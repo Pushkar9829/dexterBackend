@@ -132,12 +132,19 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
     })
   }
 
-  async function updateDraft(id: string, input: Partial<CashInput>, opts: { franchiseId?: string } = {}) {
+  /**
+   * Edit a Draft / Returned record. UAT 16.12.2026: a CRM checker (`review`) may also edit a franchise-submitted record
+   * while it is Pending Verification (before verifying it) — every changed field is logged with old / new value and a
+   * new version. Approved (locked) and Pending Approval records are never editable here.
+   */
+  async function updateDraft(id: string, input: Partial<CashInput>, opts: { franchiseId?: string; review?: boolean } = {}) {
     return withTransaction(async () => {
       const actor = currentActor()
       const r = await load(id)
       if (opts.franchiseId && r.frId !== opts.franchiseId) throw notFound(`${kind} record`)
-      if (!editable(r.status)) throw conflict(`${id} is ${r.status} and can no longer be edited here.`, 'NOT_EDITABLE')
+      const reviewEdit = !!opts.review && !opts.franchiseId && r.status === 'Pending Verification' && !r.locked
+      if (!editable(r.status) && !reviewEdit) throw conflict(`${id} is ${r.status} and can no longer be edited here.`, 'NOT_EDITABLE')
+      if (reviewEdit) assertNotOwnRecord(r.trail, `${kind} ${id}`)
       const before = r.toObject()
       if (input.atmId && input.atmId.toUpperCase() !== r.atmId) {
         const { snap } = await checkSiteFor(kind, input.atmId, label)
@@ -158,8 +165,23 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
         for (const d of added) r.docHistory.push({ at: new Date(), by: actor.name, name: d.name, fileId: d.fileId, action: 'Uploaded' })
         for (const d of removed) r.docHistory.push({ at: new Date(), by: actor.name, name: d.name, fileId: d.fileId, action: 'Deleted' })
       }
+      if (reviewEdit) {
+        const prev = snapshot(before as CashRecordDoc)
+        const next = snapshot(r.toObject())
+        // documents compare by name; objects (cash grid, denominations) by their JSON
+        const docName = (x: unknown) => (x && typeof x === 'object' && 'fileId' in x ? (x as { name?: string }).name : x)
+        const show = (v: unknown) => (v == null ? '' : typeof v === 'object' ? JSON.stringify(Array.isArray(v) ? v.map(docName) : v) : String(v))
+        const changed = SNAP_KEYS.filter((key) => show(prev[key]) !== show(next[key]))
+        if (changed.length) {
+          r.version += 1
+          const why = 'CRM review before verification'
+          for (const key of changed) r.modifications.push({ at: new Date(), by: actor.userId, byName: actor.name, field: key, oldValue: show(prev[key]).slice(0, 500), newValue: show(next[key]).slice(0, 500), reason: why, version: r.version })
+          r.versions.push({ version: r.version, at: new Date(), by: actor.userId, byName: actor.name, reason: `${why}: ${changed.join(', ')}`, snapshot: next })
+          log(r, 'Pending Verification', `Edited by ${actor.name} during CRM review (v${r.version}: ${changed.join(', ')})`)
+        }
+      }
       await r.save(sess())
-      await audit({ entity: kind, ref: id, action: `${kind} draft updated`, before, after: r.toObject() })
+      await audit({ entity: kind, ref: id, action: reviewEdit ? `${kind} edited in CRM review` : `${kind} draft updated`, before, after: r.toObject() })
       return r.toObject()
     })
   }
@@ -208,6 +230,42 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
       if (ev.task) r.taskRefs.push(ev.task.taskId)
       await r.save(sess())
       await audit({ entity: kind, ref: id, action: `${kind} verified`, detail: remark, before: { status: 'Pending Verification' }, after: { status: r.status } })
+      return r.toObject()
+    })
+  }
+
+  /**
+   * UAT 16.12.2026 — CRM Executive's final "Submit for approval" after the review page:
+   *  · franchise-submitted record (Pending Verification) → the CRM verification (maker-checker) → Pending Approval;
+   *  · CRM-entered record (Draft, or Returned for Correction) → checked like a submit, the CRM user is recorded as the
+   *    reviewer (verifiedBy) and it goes straight to Pending Approval — the approver must be another user.
+   * A franchise-app Draft must first be submitted by the franchise (with its acknowledgement).
+   */
+  async function submitForApproval(id: string, remark?: string) {
+    const cur = await load(id)
+    if (cur.status === 'Pending Verification') return verify(id, remark)
+    return withTransaction(async () => {
+      const actor = currentActor()
+      const r = await load(id)
+      if (!editable(r.status)) throw conflict(`${id} is ${r.status} and cannot be submitted for approval.`, 'INVALID_STATE')
+      if (r.status === 'Draft' && r.channel === 'Franchise App') throw conflict(`${id} is a franchise draft — the franchise submits it with its acknowledgement first.`, 'FRANCHISE_DRAFT')
+      if (!(r.amountPaise > 0)) throw badRequest(`${meta.amountLabel} is required.`, undefined, 'AMOUNT_REQUIRED')
+      if (!r.documents.length) throw badRequest('Attach at least one supporting document (counter slip / proof).', undefined, 'DOCUMENT_REQUIRED')
+      const dup = await M.findOne({ recordId: { $ne: id }, atmId: r.atmId, date: r.date, status: { $in: ACTIVE_FOR_DUP } }, { recordId: 1, status: 1 }, sess()).lean()
+      if (dup) throw conflict(`Duplicate: ${dup.recordId} already exists for ATM ${r.atmId} on ${r.date} (${dup.status}).`, 'DUPLICATE_RECORD', { recordId: dup.recordId })
+      const prev = r.status
+      const now = new Date()
+      if (prev === 'Draft' || !r.trail.submittedBy) Object.assign(r.trail, { submittedBy: actor.userId, submittedByName: actor.name, submittedAt: now })
+      Object.assign(r.trail, { verifiedBy: actor.userId, verifiedByName: actor.name, verifiedAt: now })
+      r.status = 'Pending Approval'
+      log(r, 'Submitted', prev === 'Returned for Correction' ? 'Corrected and resubmitted by CRM after review' : 'Reviewed and submitted for approval by CRM')
+      if (remark) log(r, 'Verified', remark)
+      log(r, 'Pending Approval', undefined, 'System')
+      const cfg = await getConfig()
+      const ev = await emitWorkflow({ module: wf, event: 'Verify', refId: id, frId: r.frId, vars: vars(r, `Admin approval of ${kind} ${id}`), nextAction: { title: `Approve ${kind} ${id} – ${r.atmId}`, ownerId: cfg.approverEmployeeId, dueHours: 24, priority: 'High' } })
+      if (ev.task) r.taskRefs.push(ev.task.taskId)
+      await r.save(sess())
+      await audit({ entity: kind, ref: id, action: `${kind} submitted for approval`, detail: remark, before: { status: prev }, after: { status: r.status } })
       return r.toObject()
     })
   }
@@ -450,7 +508,7 @@ export function makeCashEngine(kind: CashKind, M: Model<CashRecordDoc>) {
     }
   }
 
-  return { remove, openingFor, kind, meta, model: M, load, createDraft, updateDraft, submit, verify, returnForCorrection, approve, reject, correct, docAction, list, get, summary, daily, consolidated }
+  return { remove, openingFor, kind, meta, model: M, load, createDraft, updateDraft, submit, submitForApproval, verify, returnForCorrection, approve, reject, correct, docAction, list, get, summary, daily, consolidated }
 }
 export type CashEngine = ReturnType<typeof makeCashEngine>
 export type { Actor }
