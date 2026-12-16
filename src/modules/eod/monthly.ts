@@ -14,10 +14,10 @@ import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
 import { CashLoadingRecord } from '../cashloading/model.js'
 import { CbrDaily, CbrRecord, qtyPaise } from '../cbr/model.js'
-import { franchiseNameOf, isoAdd, todayIst } from '../cbr/shared.js'
+import { docRefs, franchiseNameOf, isoAdd, todayIst } from '../cbr/shared.js'
 import { Site, type SiteDoc } from '../sites/model.js'
 import { emitWorkflow, getConfig } from '../workflow/service.js'
-import { EodHistory, MonthlyEod, MonthlyEodRow, type MonthlyBalances, type MonthlyMetaDoc, type MoneyKey } from './model.js'
+import { EodHistory, MonthlyEod, MonthlyEodRow, type MonthlyBalances, type MonthlyMachineType, type MonthlyMetaDoc, type MoneyKey } from './model.js'
 import { eodFundingOf } from './service.js'
 
 export const FORMULA_PENDING_NOTE = 'Exact matching formula, closing logic and exception handling are pending Finance / Operations finalisation (spec §5.5).'
@@ -89,9 +89,14 @@ async function sourceDays(site: Pick<SiteDoc, 'atmId'>, funding: 'Full Funding' 
 
 const sum = (xs: Money[]): Money => ({ opening: xs[0]?.opening ?? 0, loaded: xs.reduce((s, x) => s + x.loaded, 0), dispensed: xs.reduce((s, x) => s + x.dispensed, 0), closing: xs[xs.length - 1]?.closing ?? 0 })
 
+/** Site Master machine type → Monthly EOD machine type (client UAT 16.12.2026: CRM, every other machine = ATM). */
+export const machineTypeOf = (machineType?: string | null): MonthlyMachineType => (machineType === 'CRM' ? 'CRM' : 'ATM')
+
 export async function buildMonthly(site: Pick<SiteDoc, 'siteId' | 'atmId' | 'frId' | 'siteType' | 'machineType'>, month: string, metaIn?: MonthlyMetaDoc | null) {
+  // client UAT 16.12.2026: Funding Type "FFM - CRM / FFM - ATM / SF - CRM / SF - ATM" — every machine on a Full / Self
+  // Funding site has a Monthly EOD (before: CRM machines only)
   const funding = eodFundingOf(site.siteType)
-  if (!funding || site.machineType !== 'CRM') return null
+  if (!funding) return null
   const monthlyId = monthlyIdOf(month, site.siteId)
   const meta = metaIn !== undefined ? metaIn : await MonthlyEod.findOne({ monthlyId }).lean()
   const m = meta ?? { corrections: [], accepted: [], reviews: [] }
@@ -125,6 +130,7 @@ export async function buildMonthly(site: Pick<SiteDoc, 'siteId' | 'atmId' | 'frI
     : mismatchDays ? (m.reviews.length ? 'Under Review' : 'Mismatch') : meta?.reconciledBy ? 'Reconciled' : m.corrections.length || m.accepted.length ? 'Corrected' : 'Matched'
   return {
     monthlyId, month, siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName: await franchiseNameOf(site.frId), funding,
+    machineType: meta?.balances?.machineType ?? machineTypeOf(site.machineType),
     source: funding === 'Full Funding' ? 'CBR Master' : 'Cash Loading Master', sourceOrigin: src.origin, days,
     totals: { source: sum(days.map((d) => d.source)), eod: sum(days.map((d) => d.eod)) }, mismatchDays, afterCutoff, status, meta: m,
     notes: { formula: FORMULA_PENDING_NOTE, businessClose: BUSINESS_CLOSE_NOTE },
@@ -161,9 +167,11 @@ export async function monthlyMasterJob() {
   return [await refreshMonthlyMaster(prev), await refreshMonthlyMaster(cur)]
 }
 
-export async function listMonthly(q: { month: string; frId?: string; atmId?: string; funding?: 'Full Funding' | 'Self Funding'; page: number; limit: number }) {
-  // `funding` (optional): only Full Funding (FFM) or only Self Funding (SF) sites — Sumit's two Monthly EOD tabs
-  const f: Record<string, unknown> = { machineType: 'CRM', siteType: q.funding ? (q.funding === 'Full Funding' ? 'FFM' : 'SF') : { $in: ['FFM', 'SF'] } }
+export async function listMonthly(q: { month: string; frId?: string; atmId?: string; funding?: 'Full Funding' | 'Self Funding'; machine?: MonthlyMachineType; page: number; limit: number }) {
+  // `funding` (optional): only Full Funding (FFM) or only Self Funding (SF) sites — Sumit's two Monthly EOD tabs;
+  // `machine` (optional, client UAT 16.12.2026): CRM machines or the other ATMs, by the Site Master machine type
+  const f: Record<string, unknown> = { siteType: q.funding ? (q.funding === 'Full Funding' ? 'FFM' : 'SF') : { $in: ['FFM', 'SF'] } }
+  if (q.machine) f.machineType = q.machine === 'CRM' ? 'CRM' : { $ne: 'CRM' }
   if (q.frId) f.frId = q.frId
   if (q.atmId) f.atmId = q.atmId.toUpperCase()
   const [sites, total] = await Promise.all([Site.find(f, { siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1 }).sort('atmId').skip((q.page - 1) * q.limit).limit(q.limit).lean(), Site.countDocuments(f)])
@@ -183,7 +191,7 @@ export async function getMonthly(siteRef: string, month: string, franchiseId?: s
   const site = await Site.findOne({ $or: [{ siteId: siteRef }, { atmId: siteRef.toUpperCase() }], ...(franchiseId ? { frId: franchiseId } : {}) }).lean()
   if (!site) throw notFound('Site')
   const row = await buildMonthly(site, month)
-  if (!row) throw badRequest('Monthly EOD applies to CRM machines on Full Funding / Self Funding sites only', undefined, 'MONTHLY_NOT_APPLICABLE')
+  if (!row) throw badRequest('Monthly EOD applies to Full Funding / Self Funding sites only', undefined, 'MONTHLY_NOT_APPLICABLE')
   await saveMonthlyRow(row)
   return row
 }
@@ -236,14 +244,62 @@ export function acceptDifference(siteRef: string, month: string, date: string, r
   }, 'Monthly EOD difference accepted')
 }
 
-/** Save the month's balance positions (opening / fund movements / closing) for the site. Locked once verified. */
+const prevMonthOf = (month: string) => isoAdd(`${month}-01`, -1).slice(0, 7)
+
+/**
+ * Save the month's balance positions for the site. Locked once verified. Client UAT 16.12.2026:
+ * - the opening position (B) not sent is carried from the same site's previous month closing (DMS machine balance,
+ *   FR EOD physical balance);
+ * - Actual Overage / Shortage = physical − DMS, at opening (B) and closing (D: FR EOD − DMS machine balance of C);
+ * - the machine type (CRM / ATM) defaults to the Site Master machine type.
+ */
 export function saveBalances(siteRef: string, month: string, b: Omit<MonthlyBalances, 'at' | 'by' | 'byName'>) {
-  return mutate(siteRef, month, (m) => {
+  return mutate(siteRef, month, async (m, row) => {
     lockedGuard(m)
     const a = currentActor()
-    m.balances = { ...b, at: new Date(), by: a.userId, byName: a.name }
+    const next: MonthlyBalances = { ...b }
+    if (next.openDms == null || next.openPhys == null) {
+      const prev = (await MonthlyEod.findOne({ monthlyId: monthlyIdOf(prevMonthOf(month), row.siteId) }, { balances: 1 }, sess()).lean())?.balances
+      if (next.openDms == null && prev?.closeDms != null) next.openDms = prev.closeDms
+      if (next.openPhys == null && prev?.closePhys != null) next.openPhys = prev.closePhys
+    }
+    if (next.openDms != null && next.openPhys != null) next.openOverage = next.openPhys - next.openDms
+    if (next.closeDms != null && next.closePhys != null) next.closeOverage = next.closePhys - next.closeDms
+    if (!next.machineType) next.machineType = row.machineType
+    // attachment + "Counter" file (section E): must be uploaded files; names come from the file store, bound to Monthly EOD
+    for (const k of ['attachment', 'counter'] as const) {
+      const id = next[`${k}FileId`]
+      if (!id) {
+        delete next[`${k}FileName`]
+        continue
+      }
+      const [ref] = await docRefs([id], a, 'MonthlyEod')
+      next[`${k}FileName`] = ref!.name
+    }
+    m.balances = { ...next, at: new Date(), by: a.userId, byName: a.name }
     return 'Monthly balances saved'
   }, 'Monthly EOD balances saved')
+}
+
+/**
+ * Monthly EOD history of one site (client UAT 16.12.2026: "click on ATM ID then data history will open"): every month
+ * with a saved record, newest first, with the balance positions, attachments and sign-off state.
+ */
+export async function monthlyHistory(siteRef: string, franchiseId?: string) {
+  const site = await Site.findOne({ $or: [{ siteId: siteRef }, { atmId: siteRef.toUpperCase() }], ...(franchiseId ? { frId: franchiseId } : {}) }, { siteId: 1, atmId: 1, frId: 1, siteType: 1, machineType: 1 }).lean()
+  if (!site) throw notFound('Site')
+  const funding = eodFundingOf(site.siteType)
+  if (!funding) throw badRequest('Monthly EOD applies to Full Funding / Self Funding sites only', undefined, 'MONTHLY_NOT_APPLICABLE')
+  const docs = await MonthlyEod.find({ siteId: site.siteId, balances: { $exists: true } }).sort({ month: -1 }).lean()
+  const franchiseName = await franchiseNameOf(site.frId)
+  return {
+    siteId: site.siteId, atmId: site.atmId, frId: site.frId, franchiseName, funding, machineType: machineTypeOf(site.machineType),
+    items: docs.filter((d) => d.balances).map((d) => ({
+      monthlyId: d.monthlyId, month: d.month, siteId: d.siteId, atmId: d.atmId, frId: d.frId, franchiseName, funding,
+      machineType: d.balances!.machineType ?? machineTypeOf(site.machineType), balances: d.balances,
+      verifiedByName: d.verifiedByName, verifiedAt: d.verifiedAt, approvedByName: d.approvedByName, approvedAt: d.approvedAt,
+    })),
+  }
 }
 
 /** Remove the month's balance positions ("Delete Record"); the day-wise EOD data and reviews stay. Locked once verified. */

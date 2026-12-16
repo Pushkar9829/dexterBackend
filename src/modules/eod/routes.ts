@@ -7,7 +7,7 @@ import { blockFranchisee } from '../../middleware/rbac.js'
 import { can } from '../rbac/service.js'
 import { ACK_TEXT, ACK_VERSION, todayIst, zAck, zDate, zMonth, zPaise, zPosPaise } from '../cbr/shared.js'
 import { assertOps, requireOps } from '../opsperm/middleware.js'
-import { AUDIT_REASONS, BALANCE_KEYS, CBR_PARTICULARS, EOD_CATEGORIES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, MonthlyEodRow, type EodType } from './model.js'
+import { AUDIT_REASONS, BALANCE_KEYS, CBR_PARTICULARS, MONTHLY_MACHINE_TYPES, EOD_CATEGORIES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, MonthlyEodRow, type EodType } from './model.js'
 import * as m from './monthly.js'
 import * as svc from './service.js'
 
@@ -39,11 +39,21 @@ const resubmitBody = z.object({ slipFileId: z.string().min(1).max(40), slipNo: z
 const ncrBody = z.object({ atmId: z.string().trim().min(1).max(40), date: zDate, remarks: z.string().trim().max(500).optional() })
 const listQuery = paginationQuery.extend({ type: z.enum(EOD_TYPES).optional(), stage: z.enum(EOD_STAGES).optional(), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
 const histQuery = paginationQuery.extend({ ledger: z.enum(['CBR History', 'Cash Loading History']).optional(), atmId: z.string().max(40).optional(), frId: z.string().max(40).optional(), from: zDate.optional(), to: zDate.optional() })
-const monthQuery = paginationQuery.extend({ month: zMonth.default(() => todayIst().slice(0, 7)), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional(), funding: z.enum(['Full Funding', 'Self Funding']).optional() })
+const monthQuery = paginationQuery.extend({ month: zMonth.default(() => todayIst().slice(0, 7)), frId: z.string().max(40).optional(), atmId: z.string().max(40).optional(), funding: z.enum(['Full Funding', 'Self Funding']).optional(), machine: z.enum(MONTHLY_MACHINE_TYPES).optional() })
+const siteParam = z.object({ site: z.string().min(1).max(40) })
 const monthParams = z.object({ site: z.string().min(1).max(40), month: zMonth })
 /** Monthly balance positions in integer paise (overage may be negative). */
 const zBal = z.number().int('Amounts are integer paise').min(-1e13).max(1e13).optional()
-const balancesBody = z.object({ ...(Object.fromEntries(BALANCE_KEYS.map((k) => [k, zBal])) as Record<(typeof BALANCE_KEYS)[number], typeof zBal>), state: z.string().trim().max(60).optional() }).strict()
+const balancesBody = z.object({
+  ...(Object.fromEntries(BALANCE_KEYS.map((k) => [k, zBal])) as Record<(typeof BALANCE_KEYS)[number], typeof zBal>),
+  state: z.string().trim().max(60).optional(),
+  // client UAT 16.12.2026: Funding Type "FFM - CRM / FFM - ATM / SF - CRM / SF - ATM" → machine type; section E remarks,
+  // attachment and the "Counter" file (uploaded first via POST /files)
+  machineType: z.enum(MONTHLY_MACHINE_TYPES).optional(),
+  remarks: z.string().trim().max(1000).optional(),
+  attachmentFileId: z.string().min(1).max(40).optional(),
+  counterFileId: z.string().min(1).max(40).optional(),
+}).strict()
 
 const mod = svc.opsModuleOf
 const ownId = (req: Request) => req.auth!.franchiseId ?? '__none__'
@@ -170,6 +180,10 @@ eodRouter.post('/monthly-master/refresh', requireOps('Monthly EOD', 'Verify', 'R
 eodRouter.get('/monthly', requireOps('Monthly EOD', 'View'), validate({ query: monthQuery }), async (req, res) => {
   res.json(await m.listMonthly(req.valid.query))
 })
+// client UAT 16.12.2026: "click on ATM ID then data history will open" — every saved month of one site, newest first
+eodRouter.get('/monthly-history/:site', requireOps('Monthly EOD', 'View'), validate({ params: siteParam }), async (req, res) => {
+  res.json(await m.monthlyHistory(req.valid.params.site))
+})
 eodRouter.get('/monthly/:site/:month', requireOps('Monthly EOD', 'View'), validate({ params: monthParams }), async (req, res) => {
   res.json(await m.getMonthly(req.valid.params.site, req.valid.params.month))
 })
@@ -248,6 +262,9 @@ eodSelfRouter.get('/history', requireOps('Routine EOD', 'View Own'), validate({ 
 })
 eodSelfRouter.get('/monthly', requireOps('Monthly EOD', 'View Own'), validate({ query: monthQuery }), async (req, res) => {
   res.json(await m.listMonthly({ ...req.valid.query, frId: ownId(req) }))
+})
+eodSelfRouter.get('/monthly-history/:site', requireOps('Monthly EOD', 'View Own'), validate({ params: siteParam }), async (req, res) => {
+  res.json(await m.monthlyHistory(req.valid.params.site, ownId(req)))
 })
 eodSelfRouter.get('/monthly/:site/:month', requireOps('Monthly EOD', 'View Own'), validate({ params: monthParams }), async (req, res) => {
   res.json(await m.getMonthly(req.valid.params.site, req.valid.params.month, ownId(req)))

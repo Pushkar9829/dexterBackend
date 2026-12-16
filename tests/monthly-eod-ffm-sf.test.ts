@@ -14,7 +14,8 @@ beforeAll(async () => {
 })
 
 const month = '2026-09'
-const rec = { state: 'Uttar Pradesh', openDms: 50_000_000, openPhys: 49_500_000, openOverage: 0, hpyFund: 15_000_000, frLoading: 20_000_000, apnaDispense: 18_000_000, actualMachine: 48_000_000, closeDms: 48_000_000, closePhys: 48_000_000, closeOverage: -50_000 }
+// overages are physical − DMS (computed by the server since client UAT 16.12.2026)
+const rec = { state: 'Uttar Pradesh', openDms: 50_000_000, openPhys: 49_500_000, openOverage: -500_000, hpyFund: 15_000_000, frLoading: 20_000_000, apnaDispense: 18_000_000, actualMachine: 48_000_000, closeDms: 48_000_000, closePhys: 47_950_000, closeOverage: -50_000 }
 
 describe('Monthly EOD FFM / SF records', () => {
   it('saves the balance positions of an FFM site (Operations) and returns them on the row', async () => {
@@ -29,8 +30,8 @@ describe('Monthly EOD FFM / SF records', () => {
     expect((await api().post(`${P}/eod/monthly/${s.ffm}/${month}/balances`).set(auth(t.ops)).send({ fundingType: 'SF' })).status).toBe(400)
     expect((await api().post(`${P}/eod/monthly/${s.ffm}/${month}/balances`).set(auth(t.mis)).send(rec)).status).toBe(403)
     expect((await api().delete(`${P}/eod/monthly/${s.ffm}/${month}/balances`).set(auth(t.mis))).status).toBe(403)
-    // non-CRM / non FFM-SF machines have no Monthly EOD
-    expect((await api().post(`${P}/eod/monthly/${s.ncr}/${month}/balances`).set(auth(t.ops)).send(rec)).body.error.code).toBe('MONTHLY_NOT_APPLICABLE')
+    // non FFM / SF sites have no Monthly EOD (since client UAT 16.12.2026 every machine type on FFM / SF has one: CRM or ATM)
+    expect((await api().post(`${P}/eod/monthly/${s.bm}/${month}/balances`).set(auth(t.ops)).send(rec)).body.error.code).toBe('MONTHLY_NOT_APPLICABLE')
   })
 
   it('lists FFM and SF sites separately (funding filter) and keeps the unfiltered list', async () => {

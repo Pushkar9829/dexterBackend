@@ -201,8 +201,20 @@ HistorySchema.index({ refId: 1, source: 1 }, { unique: true, partialFilterExpres
 export const EodHistory = mongoose.model<HistoryDoc>('EodHistory', HistorySchema, 'eod_history')
 
 // ── Monthly EOD (§5.5): only reviews / corrections / sign-offs are persisted; rows are derived on the fly ──
-export const BALANCE_KEYS = ['openDms', 'openPhys', 'openOverage', 'hpyFund', 'frLoading', 'apnaDispense', 'actualMachine', 'closeDms', 'closePhys', 'closeOverage'] as const
-export type MonthlyBalances = Partial<Record<(typeof BALANCE_KEYS)[number], number>> & { state?: string; at?: Date; by?: string; byName?: string }
+// client UAT 16.12.2026 adds the HPY DMS fund movements (ICD deposit, DMS dispense, recon switch issue, customer dispute,
+// refund) and Cash in Hand / WLA A/C; apnaDispense / actualMachine stay stored for older records (no longer in the form).
+export const BALANCE_KEYS = [
+  'openDms', 'openPhys', 'openOverage', 'hpyFund', 'frLoading', 'apnaDispense', 'actualMachine', 'closeDms', 'closePhys', 'closeOverage',
+  'icdDeposit', 'dmsDispense', 'reconSwitch', 'customerDispute', 'refundAmount', 'cashInHand',
+] as const
+/** "FFM - CRM" / "FFM - ATM" / "SF - CRM" / "SF - ATM": the funding comes from the site, the machine type is stored. */
+export const MONTHLY_MACHINE_TYPES = ['CRM', 'ATM'] as const
+export type MonthlyMachineType = (typeof MONTHLY_MACHINE_TYPES)[number]
+export type MonthlyBalances = Partial<Record<(typeof BALANCE_KEYS)[number], number>> & {
+  state?: string; machineType?: MonthlyMachineType; remarks?: string
+  attachmentFileId?: string; attachmentFileName?: string; counterFileId?: string; counterFileName?: string
+  at?: Date; by?: string; byName?: string
+}
 export type MoneyKey = 'opening' | 'loaded' | 'dispensed' | 'closing'
 export type MonthlyMetaDoc = {
   monthlyId: string
@@ -227,11 +239,17 @@ export type MonthlyMetaDoc = {
 }
 const MonthlySchema = new Schema<MonthlyMetaDoc>(
   {
-    monthlyId: { type: String, required: true, unique: true }, month: { type: String, index: true }, siteId: String, atmId: String, frId: { type: String, index: true },
+    monthlyId: { type: String, required: true, unique: true }, month: { type: String, index: true }, siteId: { type: String, index: true }, atmId: String, frId: { type: String, index: true },
     corrections: [{ _id: false, date: String, field: String, oldPaise: Number, valuePaise: Number, reason: String, by: String, byName: String, at: Date }],
     accepted: [{ _id: false, date: String, reason: String, by: String, byName: String, at: Date }],
     reviews: [{ _id: false, at: Date, by: String, byName: String, text: String, kind: String }],
-    balances: new Schema({ ...Object.fromEntries(BALANCE_KEYS.map((k) => [k, Number])), state: String, at: Date, by: String, byName: String }, { _id: false }),
+    balances: new Schema(
+      {
+        ...Object.fromEntries(BALANCE_KEYS.map((k) => [k, Number])), state: String, machineType: String, remarks: String,
+        attachmentFileId: String, attachmentFileName: String, counterFileId: String, counterFileName: String, at: Date, by: String, byName: String,
+      },
+      { _id: false },
+    ),
     reconciledBy: String, reconciledByName: String, reconciledAt: Date, verifiedBy: String, verifiedByName: String, verifiedAt: Date, approvedBy: String, approvedByName: String, approvedAt: Date,
   },
   { versionKey: false, timestamps: true },
