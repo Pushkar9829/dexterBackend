@@ -11,6 +11,7 @@ import { copyRegistrationDocs } from '../src/modules/netreg/service.js'
 import { PayoutPlan } from '../src/modules/payout/plans/model.js'
 import { Site } from '../src/modules/sites/model.js'
 import { Task } from '../src/modules/workflow/model.js'
+import { createSlaRule, updateSlaRule } from '../src/modules/setupcfg/service.js'
 import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
 
 useSeededDb()
@@ -44,8 +45,9 @@ describe('complaint SLA from Setup › SLA rules (Complaint Resolution)', () => 
     expect(c0.status).toBe(201)
     expect(c0.body.slaHours).toBe(48)
 
-    const rule = await api().post(`${P}/setup-config/sla-rules`).set(auth(admin)).send({ ruleCode: 'SLA-CMP-HIGH', ruleName: 'Complaint resolution (High)', category: 'Complaint Resolution', severity: 'High', targetHours: 6, warningHours: 4 })
-    expect(rule.status).toBe(201)
+    // client 17.12.2026: SLA rules are final (no write API) — the saved rule is set up directly
+    expect((await api().post(`${P}/setup-config/sla-rules`).set(auth(admin)).send({})).status).toBe(404)
+    await createSlaRule({ ruleCode: 'SLA-CMP-HIGH', ruleName: 'Complaint resolution (High)', category: 'Complaint Resolution', severity: 'High', targetHours: 6, warningHours: 4 } as any)
     expect((await api().get(`${P}/complaints/meta`).set(auth(admin))).body.slaHours).toEqual({ Critical: 24, High: 6, Medium: 72, Low: 120 })
 
     const c1 = await raise('High')
@@ -64,7 +66,7 @@ describe('complaint SLA from Setup › SLA rules (Complaint Resolution)', () => 
     expect(ch.status).toBe(200)
     expect(ch.body.slaHours).toBe(6)
 
-    await api().patch(`${P}/setup-config/sla-rules/SLA-CMP-HIGH`).set(auth(admin)).send({ status: 'Inactive' }).expect(200)
+    await updateSlaRule('SLA-CMP-HIGH', { status: 'Inactive' } as any)
     expect((await raise('High')).body.slaHours).toBe(48)
   })
 })

@@ -82,19 +82,11 @@ describe('Setup › Complaint Type Master routes', () => {
     expect((await api().get(`${P}/setup-config/complaint-types?category=UPS&q=stabil`).set(auth(ops))).body.items.map((x: any) => x.type)).toEqual(['Stabilizer Issue'])
     expect((await api().get(`${P}/setup-config/complaint-types`).set(auth(fr))).status).toBe(403)
 
-    expect((await api().post(`${P}/setup-config/complaint-types`).set(auth(ops)).send({ category: 'ATM', type: 'Anti-skimmer Issue', flmRequired: true })).status).toBe(403)
-    expect((await api().post(`${P}/setup-config/complaint-types`).set(auth(admin)).send({ category: 'atm', type: 'grouting issue', flmRequired: true })).body.error.code).toBe('DUPLICATE')
-    const c = await api().post(`${P}/setup-config/complaint-types`).set(auth(admin)).send({ category: 'ATM', type: 'Anti-skimmer Issue', flmRequired: true })
-    expect(c.status).toBe(201)
-    expect(c.body).toMatchObject({ typeId: 'CT-0054', active: true, department: 'Field Service', engineerType: 'ATM' })
-    const e = await api().patch(`${P}/setup-config/complaint-types/CT-0054`).set(auth(admin)).send({ flmRequired: false, engineerType: 'UPS' })
-    expect(e.body).toMatchObject({ flmRequired: false, engineerType: 'UPS' })
-    expect((await api().patch(`${P}/setup-config/complaint-types/CT-0054`).set(auth(admin)).send({ flmRequired: false })).body.error.code).toBe('NO_CHANGE')
-    expect((await api().delete(`${P}/setup-config/complaint-types/CT-0054`).set(auth(admin))).status).toBe(404)
-
-    const meta1 = (await api().get(`${P}/complaints/meta`).set(auth(fr))).body
-    expect(meta1.types.find((t: any) => t.typeId === 'CT-0054')).toMatchObject({ flmRequired: false, engineerType: 'UPS' })
-    expect((await api().patch(`${P}/setup-config/complaint-types/CT-0054`).set(auth(admin)).send({ active: false })).body.active).toBe(false)
+    // client 17.12.2026: the Complaint Type Master is final — no create / edit / delete through the API
+    expect((await api().post(`${P}/setup-config/complaint-types`).set(auth(admin)).send({ category: 'ATM', type: 'Anti-skimmer Issue', flmRequired: true })).status).toBe(404)
+    expect((await api().patch(`${P}/setup-config/complaint-types/CT-0001`).set(auth(admin)).send({ flmRequired: false })).status).toBe(404)
+    expect((await api().delete(`${P}/setup-config/complaint-types/CT-0001`).set(auth(admin))).status).toBe(404)
+    expect((await api().get(`${P}/setup-config/complaint-types?legacy=false`).set(auth(ops))).body.total).toBe(53)
     expect((await api().get(`${P}/complaints/meta`).set(auth(fr))).body.categories.ATM).not.toContain('Anti-skimmer Issue')
     expect((await raise({ category: 'ATM', subcategory: 'Anti-skimmer Issue' })).body.error.code).toBe('INVALID_SUBCATEGORY')
   })

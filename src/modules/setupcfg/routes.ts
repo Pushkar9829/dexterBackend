@@ -68,6 +68,7 @@ const slaPatch = slaBody.partial().extend({ ruleCode: z.string().optional(), war
 const slaQ = listQ.extend({ category: z.string().trim().max(120).optional(), severity: z.enum(SLA_SEVERITIES).optional(), status: z.enum(CFG_STATUSES).optional(), module: z.enum(WF_MODULES).optional() })
 const slaFilter = (q: z.infer<typeof slaQ>) => ({ ...pickFilters(q, ['category', 'severity', 'status', 'module']), ...textFilter(q.q, ['ruleCode', 'ruleName', 'category', 'breachAction']) })
 
+// client 17.12.2026: SLA rules and the Complaint Type Master are final — read only (no create / edit / delete routes).
 setupConfigRouter.get('/sla-rules', validate({ query: slaQ }), async (req, res) => {
   await svc.ready.sla()
   const q = req.valid.query
@@ -83,15 +84,6 @@ setupConfigRouter.get('/sla-rules/:code', async (req, res) => {
   const d = await SlaRule.findOne({ ruleCode: p(req.params.code).toUpperCase() }, HIDE).lean()
   if (!d) throw notFound('SLA rule')
   res.json(d)
-})
-setupConfigRouter.post('/sla-rules', WRITE, validate({ body: slaBody }), async (req, res) => {
-  res.status(201).json(await svc.createSlaRule(req.valid.body))
-})
-setupConfigRouter.patch('/sla-rules/:code', WRITE, validate({ body: slaPatch }), async (req, res) => {
-  res.json(await svc.updateSlaRule(p(req.params.code), req.valid.body))
-})
-setupConfigRouter.delete('/sla-rules/:code', WRITE, async (req, res) => {
-  res.json(await svc.deleteSlaRule(p(req.params.code)))
 })
 
 // ── Escalation contacts ─────────────────────────────────────────────────
@@ -257,11 +249,4 @@ setupConfigRouter.get('/complaint-types/:id', async (req, res) => {
   const d = await ComplaintType.findOne({ typeId: p(req.params.id).toUpperCase() }, HIDE).lean()
   if (!d) throw notFound('Complaint type')
   res.json(d)
-})
-setupConfigRouter.post('/complaint-types', WRITE, validate({ body: ctBody }), async (req, res) => {
-  res.status(201).json(await createComplaintType(req.valid.body))
-})
-setupConfigRouter.patch('/complaint-types/:id', WRITE, validate({ body: ctPatch }), async (req, res) => {
-  const { typeId: _id, ...patch } = req.valid.body
-  res.json(await updateComplaintType(p(req.params.id), patch))
 })
