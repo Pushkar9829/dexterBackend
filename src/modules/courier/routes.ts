@@ -13,11 +13,14 @@ import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { attachFile, opsGuard, resolveSite, sendCsv } from '../opsintel/shared.js'
 import { syncClosureFromDak } from '../closure/sync.js'
 import {
-  addressSnapshot, ATTACHMENT_DOCUMENT_TYPES, BY_HAND_COURIERS, DAK_MASTER_KINDS, DakMasterValue, CHEQUE_LINK_TYPES, CHEQUE_VERIFICATION, COURIER_COMPANIES, DAK_BRANCHES, DAK_DEPARTMENTS, DakCheque, DAK_MODES, DAK_TAGS, DakAddress, DELIVERY_STATUSES, DOCUMENT_CATEGORIES, DOCUMENT_TYPES, ENVELOPE_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
+  addressSnapshot, BY_HAND_COURIERS, DAK_MASTER_KINDS, CHEQUE_LINK_TYPES, CHEQUE_VERIFICATION, DAK_BRANCHES, DAK_DEPARTMENTS, DakCheque, DAK_MODES, DAK_TAGS, DakAddress, DELIVERY_STATUSES, DOCUMENT_CATEGORIES, DOCUMENT_TYPES, ENVELOPE_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
   type CustodyEvent, type DakFile, type DakMasterKind, type InwardStatus,
 } from './model.js'
 
 import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
+import { invalidateMasters, masterOptions, masterValues } from '../../lib/masters.js'
+import { Category } from '../categories/model.js'
+import { codeFor } from '../masters/seed.js'
 
 export const courierRouter = Router()
 const VIEW = opsGuard('Postal / Courier', ['View'])
@@ -28,24 +31,27 @@ const APPROVE = opsGuard('Postal / Courier', [])
 const HIDE = { _id: 0 } as const
 const ev = (action: string, extra: Partial<CustodyEvent> = {}): CustodyEvent => ({ at: new Date(), by: currentActor().name, action, ...extra })
 
-// ── Dak masters (UAT 16.12): built-in courier / document lists + values added from the outward form ──
-const BUILT_IN: Record<DakMasterKind, readonly string[]> = { courier: COURIER_COMPANIES, documentType: ATTACHMENT_DOCUMENT_TYPES }
+// ── Dak masters (UAT 16.12) → masters registry keys `couriers` / `dakDocumentTypes` (System Configuration › Masters).
+// This is a façade: GET /courier/masters/:kind and POST /courier/masters keep working for the ComboAdd "+ Add";
+// the old dak_master_values rows were copied into the master by the insert-only seed (masters/seed.ts).
+const MASTER_KEY: Record<DakMasterKind, string> = { courier: 'couriers', documentType: 'dakDocumentTypes' }
 async function masterList(kind: DakMasterKind): Promise<string[]> {
-  const added = await DakMasterValue.find({ kind }, { _id: 0, value: 1 }).sort('value').lean()
-  const keys = new Set(BUILT_IN[kind].map((v) => v.toLowerCase()))
-  return [...BUILT_IN[kind], ...added.map((a) => a.value).filter((v) => !keys.has(v.toLowerCase()))]
+  return masterValues(MASTER_KEY[kind])
 }
-/** Remember a value typed on the form (no-op when it is built in or already saved, whatever the case). Returns the stored spelling. */
+/** Remember a value typed on the form (no-op when it already exists, whatever the case). Returns the stored spelling. */
 async function addMasterValue(kind: DakMasterKind, raw: string): Promise<string> {
   const value = raw.trim().replace(/\s+/g, ' ')
-  const key = value.toLowerCase()
-  const builtIn = BUILT_IN[kind].find((v) => v.toLowerCase() === key)
-  if (!value || builtIn) return builtIn ?? value
-  const existing = await DakMasterValue.findOne({ kind, key }, null, sess()).lean()
-  if (existing) return existing.value
+  if (!value) return value
+  const key = MASTER_KEY[kind]
+  const opts = await masterOptions(key)
+  const hit = opts.find((o) => o.value.toLowerCase() === value.toLowerCase())
+  if (hit) return hit.value
   const a = currentActor()
-  await DakMasterValue.create([{ kind, value, key, createdBy: a.userId, createdByName: a.name }], sess())
-  await audit({ entity: 'DakMasterValue', ref: `${kind}:${value}`, action: `Dak ${kind === 'courier' ? 'courier provider' : 'document type'} added`, detail: value })
+  const rows = await Category.find({ key }, { code: 1, sort: 1 }, sess()).lean()
+  const codes = new Set(rows.map((r) => r.code))
+  await Category.create([{ key, code: codeFor(value, codes), name: value, value, active: true, sort: Math.max(0, ...rows.map((r) => r.sort ?? 0)) + 10, createdBy: a.userId }], sess())
+  invalidateMasters(key)
+  await audit({ entity: 'Category', ref: `${key}/${value}`, action: `Dak ${kind === 'courier' ? 'courier provider' : 'document type'} added`, detail: value })
   return value
 }
 
@@ -57,8 +63,8 @@ courierRouter.get('/meta', VIEW, async (_req, res) => {
 /** Add a Courier Provider / Document type to the dropdown (searchable select with "+ Add"). */
 courierRouter.get('/masters/:kind', VIEW, validate({ params: z.object({ kind: z.enum(DAK_MASTER_KINDS) }) }), async (req, res) => {
   const kind = req.valid.params.kind as DakMasterKind
-  const added = await DakMasterValue.find({ kind }, { _id: 0, value: 1 }).sort('value').lean()
-  res.json({ kind, values: await masterList(kind), added: added.map((a) => a.value) })
+  const added = (await Category.find({ key: MASTER_KEY[kind], seeded: { $ne: true }, active: true }, { _id: 0, value: 1, name: 1 }).sort('value').lean()).map((a) => a.value ?? a.name)
+  res.json({ kind, values: await masterList(kind), added })
 })
 courierRouter.post('/masters', WRITE, validate({ body: z.object({ kind: z.enum(DAK_MASTER_KINDS), value: z.string().trim().min(2).max(80) }) }), async (req, res) => {
   const { kind, value } = req.valid.body

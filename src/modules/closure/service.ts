@@ -1,6 +1,7 @@
 // Site Closure & FNF Settlement — service (client spec 14.11.2026). See model.ts for the flow.
 import type { HydratedDocument } from 'mongoose'
 import { nextId } from '../../db/counter.js'
+import { assertMaster, masterOptions, masterValues } from '../../lib/masters.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
@@ -17,7 +18,7 @@ import { attachFile, resolveSite } from '../opsintel/shared.js'
 import { lifecycleStatusOf } from '../sites/lifecycle.js'
 import { Site } from '../sites/model.js'
 import {
-  ACTIVE_STATUSES, CHECKLIST_ITEMS, chequesDone, CLOSURE_REASONS, CLOSURE_STATUSES, DEDUCTION_HEADS, FNF_PAYMENT_MODES, latestReturns, MANUAL_CHECKS, OUTSTANDING_HEADS, refreshDerived, RETURN_STATUSES, SiteClosure, UTR_MODES,
+  ACTIVE_STATUSES, CHECKLIST_ITEMS, chequesDone, CLOSURE_STATUSES, DEDUCTION_HEADS, FNF_PAYMENT_MODES, latestReturns, MANUAL_CHECKS, OUTSTANDING_HEADS, refreshDerived, RETURN_STATUSES, SiteClosure, UTR_MODES,
   type ChecklistKey, type ChequeReturn, type FnfCalc, type FnfLine, type FnfPayment, type SiteClosureDoc,
 } from './model.js'
 import { setChequeReturnState } from './sync.js'
@@ -25,8 +26,11 @@ import { setChequeReturnState } from './sync.js'
 const today = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10)
 const rupees = (p: number) => `₹${(p / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
 
-export const closureMeta = () => ({
-  statuses: CLOSURE_STATUSES, reasons: CLOSURE_REASONS, checklist: CHECKLIST_ITEMS, returnStatuses: RETURN_STATUSES,
+// Masters worked example (docs/masters-design.md): closure reasons come from the 'closureReasons' master
+// (System Configuration › Masters); CLOSURE_REASONS is only its seed. 'Other' is a reserved (locked) value.
+export const closureMeta = async () => ({
+  statuses: CLOSURE_STATUSES, reasons: await masterValues('closureReasons'),
+  reasonOptions: (await masterOptions('closureReasons')).filter((o) => o.active).map((o) => ({ value: o.value, label: o.label })), checklist: CHECKLIST_ITEMS, returnStatuses: RETURN_STATUSES,
   outstandingHeads: OUTSTANDING_HEADS, deductionHeads: DEDUCTION_HEADS, paymentModes: FNF_PAYMENT_MODES, utrModes: UTR_MODES,
 })
 
@@ -67,6 +71,7 @@ export async function sitePreview(ref: string) {
 export async function initiateClosure(b: { ref: string; reason: string; reasonDetail?: string; closureDate: string; remarks?: string }) {
   return withTransaction(async () => {
     const s = await resolveSite(b.ref)
+    b.reason = (await assertMaster('closureReasons', b.reason, { field: 'reason' }))!
     if (b.reason === 'Other' && !b.reasonDetail?.trim()) throw badRequest('Describe the closure reason when it is "Other"', { fields: ['reasonDetail'] }, 'REASON_REQUIRED')
     if (await SiteClosure.exists({ siteId: s.siteId, status: { $in: [...ACTIVE_STATUSES, 'Closed'] } }).session(sess().session ?? null))
       throw conflict(`Site ${s.siteId} already has a closure in progress or is closed`, 'CLOSURE_EXISTS', { siteId: s.siteId })
@@ -100,6 +105,8 @@ export async function updateClosure(closureId: string, patch: { reason?: string;
     assertOpen(c, 'editing')
     assertNotAwaitingApproval(c, 'editing')
     const before = { reason: c.reason, reasonDetail: c.reasonDetail, closureDate: c.closureDate, remarks: c.remarks }
+    // an unchanged stored reason stays valid even if the admin deactivated it since
+    if (patch.reason !== undefined) patch.reason = await assertMaster('closureReasons', patch.reason, { allowStored: c.reason, field: 'reason' })
     Object.assign(c, Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)))
     if (c.reason === 'Other' && !c.reasonDetail?.trim()) throw badRequest('Describe the closure reason when it is "Other"', { fields: ['reasonDetail'] }, 'REASON_REQUIRED')
     log(c, 'Closure details updated', Object.keys(patch).join(', '))

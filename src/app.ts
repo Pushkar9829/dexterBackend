@@ -18,6 +18,7 @@ import { blockFranchisee } from './middleware/rbac.js'
 import { auditRouter } from './modules/audit/routes.js'
 import { authRouter } from './modules/auth/routes.js'
 import { categoriesRouter } from './modules/categories/routes.js'
+import { mastersRouter } from './modules/masters/routes.js'
 import { employeesRouter } from './modules/employees/routes.js'
 import { filesRouter } from './modules/files/routes.js'
 import { franchisesRouter } from './modules/franchises/routes.js'
@@ -83,6 +84,7 @@ export function createApp() {
   api.use('/rbac', rbacRouter) // /rbac/me open to all roles; reads security-admin, writes Super Admin / Manage permissions
   api.use('/access', accessRouter) // unified permission catalogue + engine + Super Admin administration (RBAC phases 1-3)
   api.use('/categories', categoriesRouter)
+  api.use('/masters', mastersRouter) // dynamic dropdown masters: read by every signed-in user; writes need system.categories
   api.use('/ifsc', ifscRouter()) // IFSC → bank / branch (UAT 07.12 §6)
   api.use('/files', filesRouter)
   api.use('/notifications', notificationsRouter)

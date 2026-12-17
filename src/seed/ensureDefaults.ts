@@ -17,6 +17,8 @@ import { CLIENT_TYPE_COUNT, ComplaintType, DEFAULT_COMPLAINT_TYPES } from '../mo
 import { DEFAULT_CHECKLISTS, InstallChecklistConfig, LEGACY_CHECKLIST_STATUSES } from '../modules/projects/model.js'
 import { DEFAULT_COMPLAINT_SLA_RULES, LEGACY_FRANCHISE_SCHEDULE, defaultSchedules } from '../modules/setupcfg/defaults.js'
 import { COMPLAINT_SLA_CATEGORY, NotificationSchedule, SetupSeedMark, SlaRule } from '../modules/setupcfg/model.js'
+import { invalidateMasters } from '../lib/masters.js'
+import { seedMasters } from '../modules/masters/seed.js'
 import { EmailTemplate } from '../modules/workflow/model.js'
 import { seedTemplateList } from '../modules/workflow/templates.js'
 
@@ -112,6 +114,10 @@ export async function ensureDefaults(): Promise<EnsureResult> {
     }
     if (done) await mark(ckMark)
   }
+
+  // Dynamic masters (dropdown lists): today's values, once per key (insert-only; markers master:<key>)
+  await seedMasters()
+  invalidateMasters()
   return res
 }
 

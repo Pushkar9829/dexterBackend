@@ -242,7 +242,8 @@ export const CATALOG: CatalogModule[] = [
   master('system.master-project', 'system', 'Master data: project part', ['project']),
   master('system.master-accounts', 'system', 'Master data: account mapping', ['finance'], ['/master-data/accounts']),
   master('system.master-legal', 'system', 'Master data: legal tracking', ['legal'], ['/master-data/legal-tracking']),
-  master('system.categories', 'system', 'Categories (dropdown masters)', []),
+  // Masters (dynamic dropdowns): View = admin screen (incl. inactive values), Create = add / import values, Edit = rename, reorder, activate / deactivate
+  { ...master('system.categories', 'system', 'Masters (dropdown lists)', [], ['/setup/masters', '/master-data/categories'], 'Every dropdown list of the application: add values, rename labels, reorder, activate / deactivate. Reserved values and fixed lists stay protected.'), actions: ['View', 'Create', 'Edit'] },
   master('system.master-funding', 'system', 'Master data: funding type change', ['project', 'finance']),
   roles('system.master-columns', 'system', 'Master data columns (custom / hidden)', { Edit: SA_ADMIN }),
   mod('system.setup', 'system', 'Setup', 'Setup', ['/setup']),

@@ -11,7 +11,8 @@ import { validate, zIsoDate } from '../../lib/validate.js'
 import { DAK_DEPARTMENTS, PAID_BY_KINDS } from '../courier/model.js'
 import { sendCsv } from '../opsintel/shared.js'
 import { zDate, zPaise } from '../payout/common.js'
-import { CHECKLIST_ITEMS, CLOSURE_REASONS, CLOSURE_STATUSES, DEDUCTION_HEADS, FNF_PAYMENT_MODES, OUTSTANDING_HEADS, RETURN_STATUSES, SiteClosure, type ChecklistKey } from './model.js'
+import { zMaster } from '../../lib/masters.js'
+import { CHECKLIST_ITEMS, CLOSURE_STATUSES, DEDUCTION_HEADS, FNF_PAYMENT_MODES, OUTSTANDING_HEADS, RETURN_STATUSES, SiteClosure, type ChecklistKey } from './model.js'
 import * as svc from './service.js'
 
 import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
@@ -37,8 +38,8 @@ const CH = 'projects.site-closure.fnf'
 const id = (req: Request) => String(req.params.closureId)
 const rs = (p?: number | null) => (p == null ? '' : (p / 100).toFixed(2))
 
-closureRouter.get('/meta', VIEW, (_req, res) => {
-  res.json(svc.closureMeta())
+closureRouter.get('/meta', VIEW, async (_req, res) => {
+  res.json(await svc.closureMeta())
 })
 closureRouter.get('/summary', VIEW, async (_req, res) => {
   res.json(await svc.closureCounts())
@@ -86,7 +87,7 @@ closureRouter.get('/history/:ref', VIEW, async (req, res) => {
   res.json(await svc.closureHistory(String(req.params.ref)))
 })
 
-closureRouter.post('/', PROJECT, validate({ body: z.object({ ref: z.string().trim().min(2).max(40), reason: z.enum(CLOSURE_REASONS), reasonDetail: z.string().trim().max(500).optional(), closureDate: zDate, remarks: z.string().trim().max(1000).optional() }) }), async (req, res) => {
+closureRouter.post('/', PROJECT, validate({ body: z.object({ ref: z.string().trim().min(2).max(40), reason: zMaster('closureReasons'), reasonDetail: z.string().trim().max(500).optional(), closureDate: zDate, remarks: z.string().trim().max(1000).optional() }) }), async (req, res) => {
   res.status(201).json(await svc.initiateClosure(req.valid.body))
 })
 closureRouter.get('/:closureId', VIEW, async (req, res) => {
@@ -94,7 +95,7 @@ closureRouter.get('/:closureId', VIEW, async (req, res) => {
   if (!c) return void res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Site closure not found' } })
   res.json({ ...c, pending: svc.blockers(c) })
 })
-closureRouter.patch('/:closureId', PROJECT, validate({ body: z.object({ reason: z.enum(CLOSURE_REASONS).optional(), reasonDetail: z.string().trim().max(500).optional(), closureDate: zDate.optional(), remarks: z.string().trim().max(1000).optional() }).strict() }), async (req, res) => {
+closureRouter.patch('/:closureId', PROJECT, validate({ body: z.object({ reason: zMaster('closureReasons').optional(), reasonDetail: z.string().trim().max(500).optional(), closureDate: zDate.optional(), remarks: z.string().trim().max(1000).optional() }).strict() }), async (req, res) => {
   res.json(await svc.updateClosure(id(req), req.valid.body))
 })
 const checkKeys = CHECKLIST_ITEMS.map((c) => c.key) as [ChecklistKey, ...ChecklistKey[]]
