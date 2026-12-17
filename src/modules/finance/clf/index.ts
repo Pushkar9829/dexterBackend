@@ -7,6 +7,7 @@ import { groupOf } from '../groups.js'
 import { recordLimitChange } from '../clfLimit.js'
 import { fundingOf } from '../../cbr/shared.js'
 import { requireAccountMapping, siteAccounts } from '../accountMap.js'
+import { assertMaster, zMaster } from '../../../lib/masters.js'
 import { requireFiles, zAcc, zIfsc, zPan, zText, zUtr } from '../shared.js'
 
 export const CLF_STATUS = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th', '9th', '10th'] as const
@@ -17,7 +18,8 @@ const body = z.object({
   hpyCode: zText(40).optional(),
   hpyAccount: zText(40).optional(),
   cashLiveDate: zDate.optional(),
-  paymentType: z.enum(CLF_PAYMENT_TYPES),
+  /** Masters: 'paymentModes' (admin-editable; CLF_PAYMENT_TYPES are among its seed values). */
+  paymentType: zMaster('paymentModes'),
   /** UAT 07.12.2026 §3: only the transaction date is entered; payment date mirrors it. */
   paymentDate: zDate.optional(),
   transactionDate: zDate.optional(),
@@ -65,10 +67,11 @@ export const clf = financeModule({
   unique: [{ fields: ['utr'], message: 'This UTR is already recorded on another CLF payment' }],
   hooks: {
     beforeSubmit: (rec) => requireAccountMapping(rec.siteId, 'CLF payment'),
-    async prepare(d0, { site }) {
+    async prepare(d0, { site, existing }) {
       const day = d0.transactionDate ?? d0.paymentDate
       if (!day) throw badRequest('Enter the transaction date', { fields: ['transactionDate'] }, 'DATE_REQUIRED')
       const d = { ...d0, transactionDate: day, paymentDate: day }
+      d.paymentType = (await assertMaster('paymentModes', d.paymentType, { allowStored: existing?.data.paymentType, field: 'paymentType' }))!
       const acc = site?.siteId ? await siteAccounts({ siteId: site.siteId }) : null
       const pick = (a?: { bank?: string; accountNo?: string; ifsc?: string }) => (a ? { bank: a.bank, accountNo: a.accountNo, ifsc: a.ifsc } : undefined)
       d.wlaAccount = pick(acc?.wla) ?? d.wlaAccount

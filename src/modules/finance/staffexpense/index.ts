@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { badRequest } from '../../../lib/errors.js'
 import { zDate, zPaise } from '../../payout/common.js'
 import { financeModule } from '../engine.js'
+import { assertMaster, zMaster } from '../../../lib/masters.js'
 import { requireEmployee, requireFiles, zAcc, zEmail, zIfsc, zMobile, zText, zUtr } from '../shared.js'
 
 export const EXPENSE_CATEGORIES = ['Travel & Conveyance', 'Food & Meals', 'Lodging & Hotel', 'Fuel & Mileage', 'Office Supplies', 'Client Entertainment', 'Mobile & Internet', 'Miscellaneous'] as const
@@ -10,7 +11,8 @@ const body = z.object({
   empId: z.string().trim().min(3).max(20),
   empName: zText(120).optional(),
   department: zText(80).optional(),
-  category: z.enum(EXPENSE_CATEGORIES),
+  /** Masters: 'staffExpenseCategories' (admin-editable; EXPENSE_CATEGORIES is its seed). */
+  category: zMaster('staffExpenseCategories'),
   claimDate: zDate,
   expenseDate: zDate,
   billNumber: zText(60).min(1),
@@ -46,7 +48,8 @@ export const staffExpenses = financeModule({
   filterFields: ['category', 'paymentStatus', 'department'],
   unique: [{ fields: ['empId', 'billNumber'], message: 'This bill number is already claimed by the employee' }],
   hooks: {
-    async prepare(d) {
+    async prepare(d, { existing }) {
+      d.category = (await assertMaster('staffExpenseCategories', d.category, { allowStored: existing?.data.category, field: 'category' }))!
       const e = await requireEmployee(d.empId)
       if (d.expenseDate > d.claimDate) throw badRequest('Expense date cannot be after the claim date')
       const approved = d.approvedAmount ?? d.billAmount

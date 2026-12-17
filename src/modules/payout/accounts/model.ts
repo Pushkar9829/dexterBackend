@@ -21,7 +21,8 @@ export type BeneficiaryDoc = {
   holder: string
   accountNo: string
   ifsc: string
-  accountType: 'Current' | 'Savings'
+  /** Masters: 'bankAccountTypes' (admin-editable; checked in the service). */
+  accountType: string
   documentFileId?: string
   effectiveFrom: string
   status: (typeof ACCOUNT_STATUSES)[number]
@@ -48,7 +49,7 @@ const BeneficiarySchema = new Schema<BeneficiaryDoc>(
     holder: String,
     accountNo: { type: String, index: true },
     ifsc: String,
-    accountType: { type: String, enum: ['Current', 'Savings'] },
+    accountType: String,
     documentFileId: String,
     effectiveFrom: String,
     status: { type: String, enum: ACCOUNT_STATUSES, default: 'Pending', index: true },

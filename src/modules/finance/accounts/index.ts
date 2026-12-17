@@ -5,6 +5,7 @@ import { badRequest } from '../../../lib/errors.js'
 import { requireFranchise, zDate } from '../../payout/common.js'
 import { setAccount, setPayout } from '../../sites/service.js'
 import { financeModule } from '../engine.js'
+import { assertMaster, zMaster } from '../../../lib/masters.js'
 import { requireFiles, zAcc, zEmail, zFileIds, zIfsc, zMobile, zPan, zText } from '../shared.js'
 
 // ── account opening ──────────────────────────────────────────────────────
@@ -129,7 +130,8 @@ const payoutBody = z.object({
   accName: zText(160).min(2),
   accNo: zAcc,
   ifsc: zIfsc,
-  accountType: z.enum(['Savings', 'Current']).optional(),
+  /** Masters: 'bankAccountTypes' (admin-editable). */
+  accountType: zMaster('bankAccountTypes').optional(),
   panName: zText(160).min(2),
   panNo: zPan,
   effectiveFrom: zText(10).optional(),
@@ -150,7 +152,8 @@ export const payoutAccounts = financeModule({
   searchFields: ['frName', 'mobileNo', 'panName', 'accName', 'accNo', 'loiCode'],
   filterFields: ['payoutStatus'],
   hooks: {
-    async prepare(d, { site }) {
+    async prepare(d, { site, existing }) {
+      d.accountType = await assertMaster('bankAccountTypes', d.accountType, { allowStored: existing?.data.accountType, field: 'accountType' })
       await requireFiles([...d.documentFileIds, d.documentFileId])
       const fr = site ? await requireFranchise(site.frId) : null
       // effective date: the system sets it (today, IST) — not typed by the user

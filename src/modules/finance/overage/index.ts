@@ -18,6 +18,7 @@ import { normDate, parseTable, tableUpload, type Col } from '../../opsintel/shar
 import { siteAccounts } from '../accountMap.js'
 import { financeModule, FIN_STATUSES, type FinRecord } from '../engine.js'
 import { scopeOfReq } from '../scope.js'
+import { masterOptions } from '../../../lib/masters.js'
 import { requireFiles, zFileIds, zIfsc, zText, zUtr } from '../shared.js'
 import { rupeesOf, sendSheet } from '../sheet.js'
 
@@ -45,8 +46,14 @@ const body = z.object({
   proofFileIds: zFileIds,
 })
 type D = z.infer<typeof body>
-/** Same spelling for the listed types whatever the case ("overage" → "Overage"). */
-const canonicalType = (t: string) => OVERAGE_TYPES.find((x) => x.toLowerCase() === t.trim().toLowerCase()) ?? t.trim()
+/**
+ * Same spelling for the listed types whatever the case ("overage" → "Overage"). The list is the admin-editable
+ * 'overagePaymentTypes' master (OVERAGE_TYPES is its seed); other types may still be typed (kept as entered).
+ */
+const canonicalType = async (t: string) => {
+  const v = t.trim()
+  return (await masterOptions('overagePaymentTypes')).find((o) => o.value.toLowerCase() === v.toLowerCase())?.value ?? v
+}
 
 export const overagePayments = financeModule({
   key: 'overage-payments',
@@ -66,7 +73,7 @@ export const overagePayments = financeModule({
       const typed = !!d0.paidToAccount && d0.paidToAccount !== acc?.accountNo
       return {
         ...d0,
-        paymentType: canonicalType(d0.paymentType),
+        paymentType: await canonicalType(d0.paymentType),
         frName: d0.frName || a?.frName,
         frContact: d0.frContact || a?.frMobile,
         paidToAccount: d0.paidToAccount || acc?.accountNo,
@@ -130,8 +137,11 @@ export function overageExtras() {
   const r = Router()
   const model = overagePayments.model
   r.get('/options', requireRight('Finance', 'View'), async (_req, res) => {
-    const used = ((await model.distinct('data.paymentType')) as string[]).filter((t) => t && !(OVERAGE_TYPES as readonly string[]).includes(t))
-    res.json({ paymentTypes: [...OVERAGE_TYPES, ...used.sort()], paymentModes: OVERAGE_PAYMENT_MODES, columns: OVERAGE_COLS })
+    // active master values, then values typed on records that are not in the master at all (deactivated ones stay hidden)
+    const all = await masterOptions('overagePaymentTypes')
+    const types = all.filter((o) => o.active).map((o) => o.value)
+    const used = ((await model.distinct('data.paymentType')) as string[]).filter((t) => t && !all.some((o) => o.value === t))
+    res.json({ paymentTypes: [...types, ...used.sort()], paymentModes: OVERAGE_PAYMENT_MODES, columns: OVERAGE_COLS })
   })
   /** ATM ID → FR name / contact and the paid-to account (payout account, else the franchise saving account). */
   r.get('/lookup/:atm', requireRight('Finance', 'View'), async (req, res) => {

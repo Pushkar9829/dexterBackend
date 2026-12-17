@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../../lib/pagination.js'
 import { validate } from '../../../lib/validate.js'
+import { zMaster } from '../../../lib/masters.js'
 import { canApprove, canCreate, canEdit, canView, zDate, zMonth, zPaise } from '../common.js'
 import { BmExpense, BmPayout, BmSite, EXPENSE_HEADS, SiteCategory } from './model.js'
 import * as svc from './service.js'
@@ -86,7 +87,7 @@ businessRouter.post('/expenses/:expenseId/approve', canApprove, validate({ body:
 businessRouter.post('/expenses/:expenseId/reject', canApprove, validate({ body: reason }), async (req, res) => {
   res.json(await svc.decideExpense(String(req.params.expenseId), false, req.valid.body.reason))
 })
-businessRouter.post('/expenses/:expenseId/payments', canEdit, validate({ body: z.object({ amount: zPaise, paymentDate: zDate, paymentMode: z.enum(['Bank Transfer', 'NEFT', 'RTGS', 'IMPS', 'UPI', 'Cheque', 'Cash']), note: z.string().max(300).optional() }) }), async (req, res) => {
+businessRouter.post('/expenses/:expenseId/payments', canEdit, validate({ body: z.object({ amount: zPaise, paymentDate: zDate, paymentMode: zMaster('paymentModes'), note: z.string().max(300).optional() }) }), async (req, res) => {
   res.json(await svc.payExpense(String(req.params.expenseId), req.valid.body))
 })
 

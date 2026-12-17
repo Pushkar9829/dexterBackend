@@ -5,6 +5,7 @@ import { sess, withTransaction } from '../../../db/transaction.js'
 import { currentActor } from '../../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../../lib/errors.js'
 import { audit } from '../../audit/service.js'
+import { assertMaster } from '../../../lib/masters.js'
 import { addDays, assertChecker, isBmSiteType, monthBounds, overlapsPeriod, parentsResolver, pctOf, sitesByAtm, today, trail, type SiteLite } from '../common.js'
 import { BmSite, SiteCategory } from '../business/model.js'
 import { PayoutPlan, PlanMapping, type PlanDoc, type PlanMappingDoc, type Vertical } from './model.js'
@@ -108,6 +109,18 @@ async function loadVersion(code: string, version: number) {
   return p
 }
 
+/**
+ * Masters (admin-editable lists): plan type ('payoutPlanTypes') and incentive transaction type ('incentiveTxnTypes').
+ * New values must be active; the values already on the version being edited / cloned stay valid when deactivated.
+ */
+async function assertPlanMasters(p: Partial<Pick<PlanInput, 'planType' | 'incentives'>>, stored?: Partial<Pick<PlanDoc, 'planType' | 'incentives'>>) {
+  if (p.planType !== undefined) p.planType = (await assertMaster('payoutPlanTypes', p.planType, { allowStored: stored?.planType, field: 'planType' }))!
+  if (p.incentives) {
+    const was = (stored?.incentives ?? []).map((i) => i.txnType)
+    for (const i of p.incentives) i.txnType = (await assertMaster('incentiveTxnTypes', i.txnType, { allowStored: was, field: 'incentives.txnType' }))!
+  }
+}
+
 export async function createPlan(input: PlanInput & { code?: string }) {
   return withTransaction(async () => {
     let code = input.code
@@ -115,6 +128,7 @@ export async function createPlan(input: PlanInput & { code?: string }) {
       if (await PayoutPlan.exists({ code }).session(sess().session ?? null)) throw conflict(`Plan code ${code} already exists`, 'DUPLICATE')
     } else code = `PLN${String(await nextSeq('PLN', 900)).padStart(6, '0')}`
     const doc = { ...input, code, version: 1 }
+    await assertPlanMasters(doc)
     await assertValid(doc)
     const a = currentActor()
     const [p] = await PayoutPlan.create([{ ...doc, status: 'Draft', wasActive: false, createdBy: a.userId, createdByName: a.name, history: [trail('Plan created', 'v1 draft')] }], sess())
@@ -129,6 +143,7 @@ export async function updateDraft(code: string, version: number, patch: Partial<
     const p = await loadVersion(code, version)
     if (p.status !== 'Draft') throw conflict(`Only Draft versions can be edited (this one is ${p.status}). Create a new version instead.`, 'PLAN_LOCKED')
     const before = p.toObject()
+    await assertPlanMasters(patch, before)
     p.set(patch)
     await assertValid({ ...(p.toObject() as PlanDoc) })
     p.history.push(trail('Draft updated'))
@@ -151,6 +166,7 @@ export async function newVersion(code: string, patch: Partial<PlanInput>) {
     for (const k of ['_id', 'createdAt', 'updatedAt', 'approvedAt', 'approvedBy', 'approvedByName', 'submittedBy', 'supersededBy', 'history']) delete base[k]
     const a = currentActor()
     const doc: any = { ...base, effectiveFrom: from, effectiveTo: null, ...patch, code, version, status: 'Draft', wasActive: false, createdBy: a.userId, createdByName: a.name, history: [trail(`Version ${version} created from v${latest.version}`)] }
+    await assertPlanMasters(doc, latest)
     await assertValid(doc)
     const [p] = await PayoutPlan.create([doc], sess())
     await audit({ entity: 'PayoutPlan', ref: `${code}#v${version}`, action: 'Plan version created', after: p!.toObject() })

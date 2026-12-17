@@ -12,11 +12,12 @@ import { StoredFile } from '../files/model.js'
 import { Site } from '../sites/model.js'
 import { zDate, zPaise } from '../payout/common.js'
 import { acChangeRequests } from './accounts/index.js'
-import { clf, CLF_PAYMENT_TYPES, CLF_STATUS } from './clf/index.js'
+import { clf, CLF_STATUS } from './clf/index.js'
 import { FIN_STATUSES } from './engine.js'
 import { gstInvoices } from './gst/index.js'
 import { myGroup } from './groups.js'
-import { DEPOSIT_CATEGORIES, SD_PAYMENT_TYPES, sd } from './sd/index.js'
+import { SD_PAYMENT_TYPES, sd } from './sd/index.js'
+import { zMaster } from '../../lib/masters.js'
 import { GSTIN_RE } from '../../providers/gsp.js'
 import { zAcc, zFy, zIfsc, zMobile, zPan, zText, zUtr } from './shared.js'
 
@@ -50,7 +51,7 @@ const KINDS = {
       ...siteRef,
       clfStatus: z.enum(CLF_STATUS),
       clfAmount: zPaise.refine((n) => n > 0, 'CLF amount must be greater than 0'),
-      paymentType: z.enum(CLF_PAYMENT_TYPES),
+      paymentType: zMaster('paymentModes'),
       paymentDate: zDate.optional(),
       transactionDate: zDate.optional(),
       transferTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
@@ -77,7 +78,7 @@ const KINDS = {
       transferTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
       txnNumber: z.string().trim().min(4).max(40),
       amount: zPaise.refine((n) => n > 0, 'Amount must be greater than 0'),
-      depositCategory: z.enum(DEPOSIT_CATEGORIES),
+      depositCategory: zMaster('depositCategories'),
       frBankName: zText(80).min(2),
       accountHolder: zText(120).min(2),
       frAccount: zAcc,

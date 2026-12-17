@@ -20,7 +20,7 @@ export type PlanStatus = (typeof PLAN_STATUSES)[number]
 export type RatePair = { cash: number; nonCash: number }
 export type TxnSlab = { from: number; to: number | null; fr: RatePair; mf: RatePair; tl: RatePair }
 export type DepositSlab = { from: number; to: number | null; fr: number; mf: number; tl: number }
-export type Incentive = { name: string; type: (typeof INCENTIVE_TYPES)[number]; applicableTo: (typeof INCENTIVE_TO)[number]; basis: string; txnType: (typeof TXN_TYPES)[number]; threshold: number | null; amount: number; frequency: (typeof FREQUENCIES)[number] }
+export type Incentive = { name: string; type: (typeof INCENTIVE_TYPES)[number]; applicableTo: (typeof INCENTIVE_TO)[number]; basis: string; /** Masters: 'incentiveTxnTypes' (TXN_TYPES is its seed) */ txnType: string; threshold: number | null; amount: number; frequency: (typeof FREQUENCIES)[number] }
 export type RentalMg = { kind: (typeof RENTAL_KINDS)[number]; from: number; to: number | null; amount: number; applicableTo: 'Franchisee' | 'MF' }
 
 export type PlanDoc = {
@@ -29,7 +29,8 @@ export type PlanDoc = {
   name: string
   vertical: Vertical
   siteCategory: string
-  planType: (typeof PLAN_TYPES)[number]
+  /** Masters: 'payoutPlanTypes' (admin-editable; PLAN_TYPES is its seed). */
+  planType: string
   modelType: (typeof MODEL_TYPES)[number]
   applicableFor: (typeof APPLICABLE_FOR)[number]
   eligibility: string
@@ -75,7 +76,7 @@ const PlanSchema = new Schema<PlanDoc>(
     name: { type: String, required: true, trim: true },
     vertical: { type: String, enum: VERTICALS, required: true },
     siteCategory: { type: String, required: true },
-    planType: { type: String, enum: PLAN_TYPES },
+    planType: String,
     modelType: { type: String, enum: MODEL_TYPES },
     applicableFor: { type: String, enum: APPLICABLE_FOR },
     eligibility: String,

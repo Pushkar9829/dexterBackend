@@ -5,6 +5,7 @@ import { sess, withTransaction } from '../../../db/transaction.js'
 import { currentActor } from '../../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../../lib/errors.js'
 import { audit } from '../../audit/service.js'
+import { assertMaster } from '../../../lib/masters.js'
 import { requireFile } from '../accounts/service.js'
 import { assertChecker, fyOf, requireFranchise, requireSite, sumP, trail } from '../common.js'
 import { getRules } from '../rules/index.js'
@@ -220,11 +221,13 @@ export async function payExpense(expenseId: string, p: { amount: number; payment
     if (!e) throw notFound('Expense')
     if (!['Approved', 'Partially Paid'].includes(e.status)) throw conflict('Only approved expenses can be paid', 'NOT_APPROVED')
     if (p.amount <= 0 || e.paid + p.amount > e.amount) throw badRequest(`Payment must be between 1 and ${e.amount - e.paid} paise (outstanding)`, undefined, 'OVERPAYMENT')
+    // Masters: 'paymentModes' (admin-editable); a new payment takes an active value
+    const mode = (await assertMaster('paymentModes', p.paymentMode, { field: 'paymentMode' }))!
     const before = { paid: e.paid, status: e.status }
     e.paid += p.amount
     e.status = e.paid === e.amount ? 'Paid' : 'Partially Paid'
     e.paymentDate = p.paymentDate
-    e.paymentMode = p.paymentMode
+    e.paymentMode = mode
     e.history.push(trail(`Payment ${p.amount} paise`, p.note))
     await e.save(sess())
     await audit({ entity: 'PayoutBmExpense', ref: expenseId, action: 'BM expense payment', before, after: { paid: e.paid, status: e.status } })

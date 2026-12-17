@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { notFound } from '../../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../../lib/pagination.js'
 import { validate } from '../../../lib/validate.js'
+import { zMaster } from '../../../lib/masters.js'
 import { TEAM_LEADERS } from '../../../seed/frontendData.js'
 import { canApprove, canCreate, canEdit, canView, zDate, zMonth } from '../common.js'
 import { BENEFICIARY_TYPES, BeneficiaryAccount, TlRule, TlShare } from './model.js'
@@ -24,7 +25,10 @@ const benBody = z.object({
   holder: z.string().trim().min(2).max(120),
   accountNo: z.string().trim().regex(svc.ACC_RE, 'Account number: 9-18 digits'),
   ifsc: z.string().trim().toUpperCase().regex(svc.IFSC_RE, 'IFSC: 11 characters (4 letters + 7 letters or digits)'),
-  accountType: z.enum(['Current', 'Savings']),
+  /** Masters: 'bankAccountTypes' (admin-editable). */
+  accountType: zMaster('bankAccountTypes'),
+  /** Used when no site is given (with a site, the site's model decides). */
+  vertical: z.enum(['Franchise Model', 'Business Model']).optional(),
   documentFileId: z.string().optional(),
   effectiveFrom: zDate,
 })

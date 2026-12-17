@@ -12,6 +12,7 @@ import { statusFor } from './payments.js'
 import { getCompanySettings } from '../../settings/service.js'
 import { DEXTER_GSTIN, requireFiles, zAcc, zFy, zIfsc, zMobile, zPan, zText, zUtr } from '../shared.js'
 import { franchiseHasGstDocument } from './status.js'
+import { assertMaster, zMaster } from '../../../lib/masters.js'
 
 // ── franchise GST mapping ────────────────────────────────────────────────
 export const REGISTRATION_TYPES = ['Regular Taxpayer', 'Composition Scheme', 'SEZ Unit / Developer', 'Consumer / Unregistered'] as const
@@ -28,7 +29,8 @@ const mappingBody = z.object({
   state: zText(60).optional(),
   stateCode: z.string().regex(/^\d{2}$/).optional(),
   registrationType: z.enum(REGISTRATION_TYPES).default('Regular Taxpayer'),
-  filingFrequency: z.enum(['Monthly (GSTR-1 & 3B)', 'Quarterly (QRMP Scheme)']).optional(),
+  /** Masters: 'gstFilingFrequencies' (admin-editable; seeded with Monthly / Quarterly). */
+  filingFrequency: zMaster('gstFilingFrequencies').optional(),
   reverseChargeApplicable: z.enum(['Yes', 'No']).default('No'),
   contactPerson: zText(120).default(''),
   contactPhone: zMobile.optional(),
@@ -63,7 +65,7 @@ const mappingBody = z.object({
       stateCode: z.string().regex(/^\d{2}$/).optional(),
       placeOfSupply: zText(80).optional(),
       registrationType: z.enum(REGISTRATION_TYPES).optional(),
-      filingFrequency: z.enum(['Monthly (GSTR-1 & 3B)', 'Quarterly (QRMP Scheme)']).optional(),
+      filingFrequency: zMaster('gstFilingFrequencies').optional(),
       gstRatePct: z.number().min(0).max(28).optional(),
       cgstRatePct: z.number().min(0).max(28).optional(),
       sgstRatePct: z.number().min(0).max(28).optional(),
@@ -88,8 +90,10 @@ export const gstMappings = financeModule({
   filterFields: ['state', 'registrationType', 'verificationStatus'],
   unique: [{ fields: ['gstin'], message: 'This GSTIN is already mapped to a franchise' }, { fields: ['franchiseId', 'effectiveDate'], message: 'This franchise already has a GST mapping from that date' }],
   hooks: {
-    async prepare(d) {
+    async prepare(d, { existing }) {
       const fr = await requireFranchise(d.franchiseId)
+      d.filingFrequency = await assertMaster('gstFilingFrequencies', d.filingFrequency, { allowStored: existing?.data.filingFrequency, field: 'filingFrequency' })
+      if (d.recipient?.filingFrequency) d.recipient = { ...d.recipient, filingFrequency: await assertMaster('gstFilingFrequencies', d.recipient.filingFrequency, { allowStored: existing?.data.recipient?.filingFrequency, field: 'recipient.filingFrequency' }) }
       if (d.gstStatus === 'Not Applicable') {
         // client 13.12.2026: a franchise with a GST certificate on record cannot be Not Applicable
         if (await franchiseHasGstDocument(fr.frId)) throw conflict('A GST certificate is uploaded for this franchise, so GST cannot be Not Applicable', 'GST_DOCUMENT_ON_RECORD')

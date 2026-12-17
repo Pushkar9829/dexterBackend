@@ -1,12 +1,13 @@
 import { Router } from 'express'
 import { z } from 'zod'
+import { zMaster } from '../../../lib/masters.js'
 import { notFound } from '../../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../../lib/pagination.js'
 import { validate } from '../../../lib/validate.js'
 import { canApprove, canCreate, canEdit, canView, requireSite, zDate, zMonth, zPaise, zPct } from '../common.js'
 import { ZERO_DED, ZERO_TXN, calcFranchise } from './calc.js'
 import {
-  APPLICABLE_FOR, FREQUENCIES, GUARANTEE_TYPES, INCENTIVE_TO, INCENTIVE_TYPES, MAPPING_BENEFICIARIES, MODEL_TYPES, PLAN_CATEGORIES, PLAN_STATUSES, PLAN_TYPES, PayoutPlan, PlanMapping, RENTAL_KINDS, TXN_TYPES, VERTICALS, type PlanDoc,
+  APPLICABLE_FOR, FREQUENCIES, GUARANTEE_TYPES, INCENTIVE_TO, INCENTIVE_TYPES, MAPPING_BENEFICIARIES, MODEL_TYPES, PLAN_CATEGORIES, PLAN_STATUSES, PayoutPlan, PlanMapping, RENTAL_KINDS, VERTICALS, type PlanDoc,
 } from './model.js'
 import * as svc from './service.js'
 
@@ -15,7 +16,7 @@ const pair = z.object({ cash: rate, nonCash: rate })
 const count = z.number().int().min(0)
 const txnSlab = z.object({ from: count, to: count.nullable(), fr: pair, mf: pair, tl: pair })
 const depositSlab = z.object({ from: count, to: count.nullable(), fr: rate, mf: rate, tl: rate })
-const incentive = z.object({ name: z.string().trim().min(1).max(80), type: z.enum(INCENTIVE_TYPES), applicableTo: z.enum(INCENTIVE_TO), basis: z.string().trim().min(1).max(60), txnType: z.enum(TXN_TYPES), threshold: count.nullable(), amount: zPaise, frequency: z.enum(FREQUENCIES) })
+const incentive = z.object({ name: z.string().trim().min(1).max(80), type: z.enum(INCENTIVE_TYPES), applicableTo: z.enum(INCENTIVE_TO), basis: z.string().trim().min(1).max(60), txnType: zMaster('incentiveTxnTypes'), threshold: count.nullable(), amount: zPaise, frequency: z.enum(FREQUENCIES) })
 const rental = z.object({ kind: z.enum(RENTAL_KINDS), from: count, to: count.nullable(), amount: zPaise, applicableTo: z.enum(['Franchisee', 'MF']) })
 /** Whole wizard payload (steps 1-4). Rates are integer paise per transaction; money is integer paise. */
 export const planBody = z.object({
@@ -23,7 +24,8 @@ export const planBody = z.object({
   name: z.string().trim().min(1).max(120),
   vertical: z.enum(VERTICALS),
   siteCategory: z.string().trim().min(1).max(80),
-  planType: z.enum(PLAN_TYPES),
+  /** Masters: 'payoutPlanTypes' (admin-editable). */
+  planType: zMaster('payoutPlanTypes'),
   modelType: z.enum(MODEL_TYPES),
   applicableFor: z.enum(APPLICABLE_FOR),
   eligibility: z.string().trim().max(500),

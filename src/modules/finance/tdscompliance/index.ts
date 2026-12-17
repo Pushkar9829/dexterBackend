@@ -3,12 +3,14 @@ import { z } from 'zod'
 import { badRequest } from '../../../lib/errors.js'
 import { pctOf, requireFranchise, zDate, zPaise, zPct } from '../../payout/common.js'
 import { financeModule } from '../engine.js'
+import { assertMaster, zMaster } from '../../../lib/masters.js'
 import { requireFiles, zPan, zText } from '../shared.js'
 
 const body = z.object({
   franchiseName: zText(120).optional(),
   panNo: zPan,
-  sectionCode: z.enum(['194N', '194C', '194J', '194H']),
+  /** Masters: 'tdsSections' (admin-editable; seeded 194N / 194C / 194J / 194H). */
+  sectionCode: zMaster('tdsSections'),
   financialYear: z.string().regex(/^\d{4}-\d{2}$/),
   annualWithdrawal: zPaise,
   tdsRate: zPct(30),
@@ -32,7 +34,8 @@ export const tdsCompliance = financeModule({
   filterFields: ['sectionCode', 'financialYear', 'complianceStatus', 'form15GStatus'],
   unique: [{ fields: ['panNo', 'sectionCode', 'financialYear'], message: 'A TDS compliance record for this PAN, section and year already exists' }],
   hooks: {
-    async prepare(d, { site }) {
+    async prepare(d, { site, existing }) {
+      d.sectionCode = (await assertMaster('tdsSections', d.sectionCode, { allowStored: existing?.data.sectionCode, field: 'sectionCode' }))!
       if (d.complianceStatus === 'Compliant' && !d.challanBsrCode) throw badRequest('Challan BSR code is required to mark a record Compliant', undefined, 'CHALLAN_REQUIRED')
       await requireFiles([d.certificateFileId])
       const fr = site ? await requireFranchise(site.frId) : null

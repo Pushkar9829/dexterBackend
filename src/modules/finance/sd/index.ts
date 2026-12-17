@@ -15,6 +15,7 @@ import { forbidden } from '../../../lib/errors.js'
 import { requireFiles, zAcc, zIfsc, zText, zUtr } from '../shared.js'
 import { escapeRegex } from '../../../lib/pagination.js'
 import { Category } from '../../categories/model.js'
+import { assertMaster, zMaster } from '../../../lib/masters.js'
 import { requireAccountMapping, siteAccounts } from '../accountMap.js'
 
 /**
@@ -56,7 +57,8 @@ const body = z.object({
   transferTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
   txnNumber: z.string().trim().min(4).max(40),
   amount: zPaise.refine((n) => n > 0, 'Amount must be greater than 0'),
-  depositCategory: z.enum(DEPOSIT_CATEGORIES),
+  /** Masters: 'depositCategories' (admin-editable; DEPOSIT_CATEGORIES is its seed, 'Security Deposit' reserved). */
+  depositCategory: zMaster('depositCategories'),
   hpyAccount: zText(40).optional(),
   cashLiveDate: zDate.optional(),
   frBankName: zText(80),
@@ -100,6 +102,7 @@ export const sd = financeModule({
       const day = d0.transactionDate ?? d0.paymentDate
       if (!day) throw badRequest('Enter the transaction date', { fields: ['transactionDate'] }, 'DATE_REQUIRED')
       const d = { ...d0, transactionDate: day, paymentDate: day, sdPlan: d0.sdPlan || site?.plan || undefined }
+      d.depositCategory = (await assertMaster('depositCategories', d.depositCategory, { allowStored: existing?.data.depositCategory, field: 'depositCategory' }))!
       await checkSdPlan(d, site?.siteId, existing?.recordId)
       if (d.paymentType === 'Cash' && d.amount > 20_000_000) throw badRequest('Cash deposits above ₹2,00,000 are not accepted (Income Tax s.269ST)', undefined, 'CASH_LIMIT')
       await requireFiles([d.attachmentFileId, d.conversationPdfFileId])

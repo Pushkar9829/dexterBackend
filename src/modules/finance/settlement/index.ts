@@ -6,17 +6,19 @@ import { requireFranchise, zDate, zPaise } from '../../payout/common.js'
 import { Site } from '../../sites/model.js'
 import { setAccount } from '../../sites/service.js'
 import { financeModule } from '../engine.js'
+import { assertMaster, zMaster } from '../../../lib/masters.js'
 import { requireFiles, zAcc, zIfsc, zMobile, zPan, zText } from '../shared.js'
 
 const bankBody = z.object({
   bankName: zText(80).min(2),
   accountNo: zAcc,
   accountName: zText(160).min(2),
-  accountType: z.enum(['Nodal', 'Escrow', 'Current', 'Virtual']),
+  /** Masters: 'settlementAccountTypes' / 'settlementCycles' (admin-editable; today's values are the seeds). */
+  accountType: zMaster('settlementAccountTypes'),
   ifscCode: zIfsc,
   branchLocation: zText(160),
   dailyLimit: zPaise,
-  settlementCycle: z.enum(['T+0 (Instant)', 'T+1 (End of Day)', 'T+2 (Batch)']),
+  settlementCycle: zMaster('settlementCycles'),
   bankStatus: z.enum(['Active', 'Primary Nodal', 'Standby', 'Under Audit']).default('Standby'),
   registeredDate: zDate,
 })
@@ -30,6 +32,13 @@ export const settlementBanks = financeModule({
   searchFields: ['bankName', 'accountNo', 'accountName', 'ifscCode'],
   filterFields: ['accountType', 'bankStatus', 'settlementCycle'],
   unique: [{ fields: ['accountNo', 'ifscCode'], message: 'This bank account is already registered' }],
+  hooks: {
+    async prepare(d, { existing }) {
+      d.accountType = (await assertMaster('settlementAccountTypes', d.accountType, { allowStored: existing?.data.accountType, field: 'accountType' }))!
+      d.settlementCycle = (await assertMaster('settlementCycles', d.settlementCycle, { allowStored: existing?.data.settlementCycle, field: 'settlementCycle' }))!
+      return d
+    },
+  },
 })
 
 export const MAPPING_TYPES = ['WLA', 'Axis Indent', 'ICICI'] as const
