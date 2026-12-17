@@ -1,12 +1,13 @@
 import { Router, type Request } from 'express'
 import { assertAccess } from '../access/enforce.js'
 import { z } from 'zod'
+import { zMaster } from '../../lib/masters.js'
 import { escapeRegex } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { requireAnyRight, sendCsv } from '../projects/common.js'
 import { ROLES } from '../../config/constants.js'
-import { BLOCK_LEVELS, MODIFICATION_REASONS, NOTIFICATION_TYPES, PERSON_TYPES, PVC_OPERATIONS } from './pvcModel.js'
+import { BLOCK_LEVELS, NOTIFICATION_TYPES, PERSON_TYPES, PVC_OPERATIONS } from './pvcModel.js'
 import * as pvc from './pvcService.js'
 
 const p = (v: unknown) => String(v)
@@ -149,7 +150,7 @@ pvcComplianceRouter.post('/certificates/:certId/verify', requireAnyRight(['Legal
 pvcComplianceRouter.post('/certificates/:certId/approve', requireAnyRight(['Legal', 'Approve'], ['Legal', 'Reject']), validate({ body: z.object({ decision: z.enum(['Approved', 'Rejected']), remark: z.string().trim().max(500).optional() }) }), async (req, res) => {
   res.json(await pvc.approveCertificate(p(req.params.certId), req.valid.body.decision, req.valid.body.remark))
 })
-pvcComplianceRouter.post('/certificates/:certId/request-modification', requireRight('Legal', 'Approve'), validate({ body: z.object({ code: z.enum(MODIFICATION_REASONS), remark: reason }) }), async (req, res) => {
+pvcComplianceRouter.post('/certificates/:certId/request-modification', requireRight('Legal', 'Approve'), validate({ body: z.object({ code: zMaster('pvcModificationReasons', 80), remark: reason }) }), async (req, res) => {
   res.json(await pvc.requestModification(p(req.params.certId), req.valid.body.code, req.valid.body.remark))
 })
 pvcComplianceRouter.delete('/certificates/:certId', requireAnyRight(['Legal', 'Delete'], ['Legal', 'Edit']), validate({ body: z.object({ reason }) }), async (req, res) => {

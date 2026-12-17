@@ -2,13 +2,14 @@ import { Router } from 'express'
 import { moduleRight } from '../access/enforce.js'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
+import { zMaster } from '../../lib/masters.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { franchiseeOnly, requireAnyRight, sendCsv } from '../projects/common.js'
 import {
-  AUDIT_SOURCES, NOTICE_TYPES, CHEQUE_ACK, CHEQUE_ALLOTTED, CHEQUE_DISPATCH_TO, CHEQUE_TYPES, COURIER_STATUSES, DOC_KINDS, DOC_META, LEGAL_STATUSES, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc,
-  OTHER_CATEGORIES, OTHER_STATUSES, PVC_STATUSES,
+  AUDIT_SOURCES, CHEQUE_ACK, CHEQUE_ALLOTTED, COURIER_STATUSES, DOC_KINDS, DOC_META, LEGAL_STATUSES, LegalCheque, LegalDocument, LegalEvent, LegalOtherDoc, LegalPvc,
+  OTHER_STATUSES, PVC_STATUSES,
 } from './model.js'
 import * as svc from './service.js'
 import { pvcComplianceRouter } from './pvcRoutes.js'
@@ -77,7 +78,7 @@ legalRouter.post('/docs/:docId/reminder', requireRight('Legal', 'Edit'), async (
 legalRouter.post('/docs/:docId/access', requireRight('Legal', 'View'), validate({ body: z.object({ kind: z.enum(['Viewed', 'Downloaded']), source: z.enum(AUDIT_SOURCES).default('Workspace') }) }), async (req, res) => {
   res.json(await svc.recordAccess(p(req.params.docId), req.valid.body.kind, req.valid.body.source))
 })
-legalRouter.post('/docs/:docId/couriers', requireRight('Legal', 'Edit'), validate({ body: z.object({ direction: z.enum(['To Franchise', 'From Franchise', 'To Bank']), courier: z.string().trim().min(2).max(60), awb: z.string().trim().min(3).max(40), dispatchedAt: zIsoDate.optional(), remark: z.string().max(300).optional() }) }), async (req, res) => {
+legalRouter.post('/docs/:docId/couriers', requireRight('Legal', 'Edit'), validate({ body: z.object({ direction: zMaster('legalCourierDirections', 60), courier: z.string().trim().min(2).max(60), awb: z.string().trim().min(3).max(40), dispatchedAt: zIsoDate.optional(), remark: z.string().max(300).optional() }) }), async (req, res) => {
   res.status(201).json(await svc.addCourier(p(req.params.docId), req.valid.body))
 })
 legalRouter.patch('/docs/:docId/couriers/:courierId', requireRight('Legal', 'Edit'), validate({ body: z.object({ status: z.enum(COURIER_STATUSES), deliveredAt: zIsoDate.optional(), receivedBy: z.string().max(100).optional(), remark: z.string().max(300).optional() }) }), async (req, res) => {
@@ -114,7 +115,7 @@ const chequeBase = z.object({
   franchiseeName: z.string().max(150).default(''),
   mobileNumber: z.string().regex(/^[6-9]\d{9}$/).or(z.literal('')).default(''),
   model: z.string().max(20).default(''),
-  type: z.enum(CHEQUE_TYPES),
+  type: zMaster('chequePartyTypes', 60),
   frBankName: z.string().max(100).default(''),
   frPod: z.string().max(60).default(''),
   frPodDate: z.string().max(10).default(''),
@@ -127,14 +128,14 @@ const chequeBase = z.object({
   receivedBy: z.string().max(100).default(''),
   courierName: z.string().trim().max(100).default(''),
   dispatchCourier: z.string().trim().max(100).default(''),
-  dispatchedTo: z.enum([...CHEQUE_DISPATCH_TO, '']).default(''),
-  documentType: z.enum(['Cheque Scan PDF', 'Email Acknowledgment']).default('Cheque Scan PDF'),
+  dispatchedTo: z.union([zMaster('chequeDispatchTo', 60), z.literal('')]).default(''),
+  documentType: zMaster('chequeDocTypes', 80).default('Cheque Scan PDF'),
   documents: z.array(fileRef).max(20).default([]),
   handoverStaff: z.string().max(100).default(''),
   remark: z.string().max(500).default(''),
   chequeEntries: z.array(z.object({ sn: z.number().int().min(1), bankName: z.string().trim().min(2).max(100), accountNumber: z.string().regex(/^\d{6,18}$/), chequeNumber: z.string().regex(/^\d{6}$/, 'Cheque number: 6 digits'), allottedTo: z.enum(CHEQUE_ALLOTTED) })).min(1).max(20),
 })
-legalRouter.get('/cheques', requireRight('Legal', 'View'), validate({ query: paginationQuery.extend({ siteId: z.string().optional(), frId: z.string().optional(), type: z.enum(CHEQUE_TYPES).optional(), acknowledgement: z.enum(CHEQUE_ACK).optional() }) }), async (req, res) => {
+legalRouter.get('/cheques', requireRight('Legal', 'View'), validate({ query: paginationQuery.extend({ siteId: z.string().optional(), frId: z.string().optional(), type: zMaster('chequePartyTypes', 60).optional(), acknowledgement: z.enum(CHEQUE_ACK).optional() }) }), async (req, res) => {
   const q = req.valid.query
   res.json(await paginate(LegalCheque, { deleted: false, ...pickFilters(q, ['siteId', 'frId', 'type', 'acknowledgement']), ...textFilter(q.q, ['chequeId', 'siteId', 'atmId', 'franchiseeName', 'hitachiChequeNumber', 'dexterChequeNumber']) }, q, { defaultSort: '-createdAt' }))
 })
@@ -190,8 +191,8 @@ legalRouter.post('/pvc/:id/request-modification', requireRight('Legal', 'Approve
 })
 
 // ── Other documents ──
-const otherBase = z.object({ ...siteRef, franchiseeName: z.string().max(150).optional(), mobileNumber: z.string().max(15).default(''), model: z.string().max(20).default(''), email: z.string().trim().max(120).default(''), noticeType: z.enum(NOTICE_TYPES).optional(), receivedDate: z.string().max(10).optional(), replyDueDate: z.string().max(10).optional(), category: z.enum(OTHER_CATEGORIES), docTitle: z.string().trim().min(2).max(150), docRefNumber: z.string().max(60).default(''), issuingAuthority: z.string().max(150).default(''), issueDate: z.string().max(10).default(''), expiryDate: z.string().max(10).default(''), documents: z.array(fileRef).max(20).default([]), remark: z.string().max(500).default('') })
-legalRouter.get('/other-docs', requireRight('Legal', 'View'), validate({ query: paginationQuery.extend({ siteId: z.string().optional(), category: z.enum(OTHER_CATEGORIES).optional(), status: z.enum(OTHER_STATUSES).optional() }) }), async (req, res) => {
+const otherBase = z.object({ ...siteRef, franchiseeName: z.string().max(150).optional(), mobileNumber: z.string().max(15).default(''), model: z.string().max(20).default(''), email: z.string().trim().max(120).default(''), noticeType: zMaster('noticeTypes', 80).optional(), receivedDate: z.string().max(10).optional(), replyDueDate: z.string().max(10).optional(), category: zMaster('legalOtherCategories', 80), docTitle: z.string().trim().min(2).max(150), docRefNumber: z.string().max(60).default(''), issuingAuthority: z.string().max(150).default(''), issueDate: z.string().max(10).default(''), expiryDate: z.string().max(10).default(''), documents: z.array(fileRef).max(20).default([]), remark: z.string().max(500).default('') })
+legalRouter.get('/other-docs', requireRight('Legal', 'View'), validate({ query: paginationQuery.extend({ siteId: z.string().optional(), category: zMaster('legalOtherCategories', 80).optional(), status: z.enum(OTHER_STATUSES).optional() }) }), async (req, res) => {
   const q = req.valid.query
   res.json(await paginate(LegalOtherDoc, { deleted: false, ...pickFilters(q, ['siteId', 'category', 'status']), ...textFilter(q.q, ['otherId', 'siteId', 'atmId', 'docTitle', 'docRefNumber', 'franchiseeName']) }, q, { defaultSort: '-createdAt' }))
 })

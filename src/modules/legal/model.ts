@@ -43,7 +43,8 @@ export type SignedUpload = {
   reviewedAt?: Date
 }
 export const COURIER_STATUSES = ['Dispatched', 'In Transit', 'Delivered', 'Returned'] as const
-export type CourierEntry = { courierId: string; direction: 'To Franchise' | 'From Franchise' | 'To Bank'; courier: string; awb: string; dispatchedAt: Date; status: (typeof COURIER_STATUSES)[number]; deliveredAt?: Date; receivedBy?: string; remark?: string; by: string }
+/** direction: master 'legalCourierDirections' (admin-editable; 'To Franchise' / 'From Franchise' are locked, the code branches on them) */
+export type CourierEntry = { courierId: string; direction: string; courier: string; awb: string; dispatchedAt: Date; status: (typeof COURIER_STATUSES)[number]; deliveredAt?: Date; receivedBy?: string; remark?: string; by: string }
 
 export type LegalDocDoc = {
   docId: string
@@ -71,7 +72,7 @@ export type LegalDocDoc = {
 
 const VersionSchema = new Schema({ version: String, fileId: String, file: String, pages: Number, createdAt: Date, createdBy: String, sharedAt: Date, superseded: new Schema({ on: Date, reason: String }, { _id: false }) }, { _id: false })
 const UploadSchema = new Schema({ uploadId: String, version: String, fileId: String, file: String, sizeKb: Number, uploadedAt: Date, by: String, byUserId: String, source: { type: String, enum: AUDIT_SOURCES }, decision: { type: String, enum: ['Approved', 'Rejected', 'Superseded'] }, reason: String, reviewer: String, reviewerUserId: String, reviewedAt: Date }, { _id: false })
-const CourierSchema = new Schema({ courierId: String, direction: { type: String, enum: ['To Franchise', 'From Franchise', 'To Bank'] }, courier: String, awb: String, dispatchedAt: Date, status: { type: String, enum: COURIER_STATUSES }, deliveredAt: Date, receivedBy: String, remark: String, by: String }, { _id: false })
+const CourierSchema = new Schema({ courierId: String, direction: String, courier: String, awb: String, dispatchedAt: Date, status: { type: String, enum: COURIER_STATUSES }, deliveredAt: Date, receivedBy: String, remark: String, by: String }, { _id: false })
 
 const LegalDocSchema = new Schema<LegalDocDoc>(
   {
@@ -147,7 +148,8 @@ export type ChequeDoc = {
   franchiseeName: string
   mobileNumber: string
   model: string
-  type: (typeof CHEQUE_TYPES)[number]
+  /** master 'chequePartyTypes' (CHEQUE_TYPES is the seed; 'FR' locked) */
+  type: string
   frBankName: string
   frPod: string
   frPodDate: string
@@ -158,7 +160,8 @@ export type ChequeDoc = {
   acknowledgement: (typeof CHEQUE_ACK)[number]
   dispatchedBy: string
   receivedBy: string
-  documentType: 'Cheque Scan PDF' | 'Email Acknowledgment'
+  /** master 'chequeDocTypes' ('Cheque Scan PDF' locked: the default) */
+  documentType: string
   documents: FileRef[]
   handoverStaff: string
   remark: string
@@ -167,7 +170,8 @@ export type ChequeDoc = {
   courierReceipt?: FileRef
   /** client 13.12.2026: postal service the cheques were dispatched with (podToBank = its POD no.) and to whom. */
   dispatchCourier?: string
-  dispatchedTo?: (typeof CHEQUE_DISPATCH_TO)[number] | ''
+  /** master 'chequeDispatchTo' (CHEQUE_DISPATCH_TO is the seed); '' = not dispatched */
+  dispatchedTo?: string
   chequeEntries: { sn: number; bankName: string; accountNumber: string; chequeNumber: string; allottedTo: (typeof CHEQUE_ALLOTTED)[number]; purpose?: string; amount?: number; source?: string; return?: ChequeReturnState }[]
   deleted: boolean; deletedAt?: Date; deletedBy?: string; deleteReason?: string
   createdBy: string
@@ -185,7 +189,7 @@ const ChequeSchema = new Schema<ChequeDoc>(
     franchiseeName: String,
     mobileNumber: String,
     model: String,
-    type: { type: String, enum: CHEQUE_TYPES },
+    type: String,
     frBankName: String,
     frPod: String,
     frPodDate: String,
@@ -196,14 +200,14 @@ const ChequeSchema = new Schema<ChequeDoc>(
     acknowledgement: { type: String, enum: CHEQUE_ACK, default: 'Pending' },
     dispatchedBy: String,
     receivedBy: String,
-    documentType: { type: String, enum: ['Cheque Scan PDF', 'Email Acknowledgment'] },
+    documentType: String,
     documents: [FileRefSchema],
     handoverStaff: String,
     remark: String,
     courierName: String,
     courierReceipt: FileRefSchema,
     dispatchCourier: String,
-    dispatchedTo: { type: String, enum: [...CHEQUE_DISPATCH_TO, ''], default: '' },
+    dispatchedTo: { type: String, default: '' },
     chequeEntries: [{ _id: false, sn: Number, bankName: String, accountNumber: String, chequeNumber: String, allottedTo: { type: String, enum: CHEQUE_ALLOTTED }, purpose: String, amount: Number, source: String, return: { type: ChequeReturnSchema, default: undefined } }],
     deleted: { type: Boolean, default: false, index: true },
     deletedAt: Date,
@@ -281,7 +285,8 @@ export type OtherDocDoc = {
   noticeType?: string
   receivedDate?: string
   replyDueDate?: string
-  category: (typeof OTHER_CATEGORIES)[number]
+  /** master 'legalOtherCategories' (OTHER_CATEGORIES is the seed; 'Legal Notice' locked) */
+  category: string
   docTitle: string
   docRefNumber: string
   issuingAuthority: string
@@ -315,7 +320,7 @@ const OtherSchema = new Schema<OtherDocDoc>(
     noticeType: String,
     receivedDate: String,
     replyDueDate: String,
-    category: { type: String, enum: OTHER_CATEGORIES },
+    category: String,
     docTitle: String,
     docRefNumber: String,
     issuingAuthority: String,

@@ -10,6 +10,7 @@ import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { logger } from '../../lib/logger.js'
+import { assertMaster } from '../../lib/masters.js'
 import { DAY } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
 import { Employee } from '../employees/model.js'
@@ -532,6 +533,8 @@ export async function requestModification(certId: string, code: string, remark: 
   return withTransaction(async () => {
     const c = await loadCert(certId)
     if (!['Approved', 'Expired', 'Verified'].includes(c.status)) throw conflict(`PVC ${certId} is ${c.status.toLowerCase()}`, 'INVALID_STATE')
+    // reason code: admin-editable master 'pvcModificationReasons' ('OTHER' locked); a new request needs an ACTIVE code
+    code = (await assertMaster('pvcModificationReasons', code, { field: 'code' }))!
     const p = await loadPerson(c.personId)
     const before = c.status
     c.status = 'Modification required'

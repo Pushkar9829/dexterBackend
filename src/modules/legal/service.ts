@@ -3,6 +3,7 @@ import { recomputeByRef, recomputeSteps } from '../sites/flow.js'
 import { afterLegalChange } from '../sites/lifecycle.js'
 import { currentActor, getContext } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { assertMaster } from '../../lib/masters.js'
 import { DAY } from '../../lib/misc.js'
 import { esignProvider } from '../../providers/esign.js'
 import { audit } from '../audit/service.js'
@@ -296,6 +297,7 @@ export async function recordAccess(docId: string, kind: 'Viewed' | 'Downloaded',
 export async function addCourier(docId: string, c: Omit<CourierEntry, 'courierId' | 'status' | 'by' | 'dispatchedAt'> & { dispatchedAt?: string }) {
   return withTransaction(async () => {
     const d = await loadDoc(docId)
+    c.direction = (await assertMaster('legalCourierDirections', c.direction, { field: 'direction' }))!
     const entry: CourierEntry = { ...c, courierId: `${d.docId}-C${d.couriers.length + 1}`, dispatchedAt: c.dispatchedAt ? new Date(c.dispatchedAt) : new Date(), status: 'Dispatched', by: currentActor().name }
     d.couriers.push(entry)
     await d.save(sess())
@@ -452,6 +454,10 @@ async function siteFields(siteId?: string, atmId?: string): Promise<SiteFields &
 
 export async function createCheque(input: Omit<ChequeDoc, 'chequeId' | 'siteId' | 'atmId' | 'frId' | 'deleted' | 'createdBy' | 'createdAt' | 'updatedAt'> & { siteId?: string; atmId?: string }) {
   return withTransaction(async () => {
+    // admin-editable masters: ACTIVE values on create
+    input.type = (await assertMaster('chequePartyTypes', input.type, { field: 'type' }))!
+    input.dispatchedTo = (await assertMaster('chequeDispatchTo', input.dispatchedTo, { field: 'dispatchedTo' })) ?? ''
+    input.documentType = (await assertMaster('chequeDocTypes', input.documentType, { field: 'documentType' }))!
     const { site: _s, ...sf } = await siteFields(input.siteId, input.atmId)
     const chequeId = await bizId('LEGCHQ', 'CHQ', 5)
     const [doc] = await LegalCheque.create([{ ...input, ...sf, franchiseeName: input.franchiseeName || (await franchiseName(sf.frId)), chequeId, deleted: false, createdBy: currentActor().userId }], sess())
@@ -466,6 +472,10 @@ export async function updateCheque(chequeId: string, patch: Partial<ChequeDoc>) 
     if (!d) throw notFound('Cheque record')
     const before = d.toObject()
     const { chequeId: _c, siteId: _s, atmId: _a, frId: _f, deleted: _d, createdBy: _cb, ...rest } = patch
+    // edit: the record's unchanged stored value stays valid even when the admin deactivated it
+    if (rest.type !== undefined) rest.type = (await assertMaster('chequePartyTypes', rest.type, { allowStored: d.type, field: 'type' }))!
+    if (rest.dispatchedTo !== undefined) rest.dispatchedTo = (await assertMaster('chequeDispatchTo', rest.dispatchedTo, { allowStored: d.dispatchedTo, field: 'dispatchedTo' })) ?? ''
+    if (rest.documentType !== undefined) rest.documentType = (await assertMaster('chequeDocTypes', rest.documentType, { allowStored: d.documentType, field: 'documentType' }))!
     // Site Closure: an entry's return-to-FR state is system-owned (closure + postal) — an edit keeps it by cheque no.
     if (rest.chequeEntries) rest.chequeEntries = rest.chequeEntries.map((e) => ({ ...e, return: d.chequeEntries.find((x) => x.chequeNumber === e.chequeNumber)?.return }))
     Object.assign(d, rest, { updatedBy: currentActor().userId })
@@ -618,6 +628,8 @@ export async function requestPvcModification(pvcId: string, reason: string) {
 
 export async function createOtherDoc(input: Omit<OtherDocDoc, 'otherId' | 'siteId' | 'atmId' | 'frId' | 'deleted' | 'createdBy' | 'createdAt' | 'updatedAt' | 'status' | 'verifiedBy' | 'verificationDate' | 'franchiseeName'> & { siteId?: string; atmId?: string; franchiseeName?: string }) {
   return withTransaction(async () => {
+    input.category = (await assertMaster('legalOtherCategories', input.category, { field: 'category' }))!
+    input.noticeType = await assertMaster('noticeTypes', input.noticeType, { field: 'noticeType' })
     const { site: _s, ...sf } = await siteFields(input.siteId, input.atmId)
     const otherId = await bizId('LEGOTH', 'ODC', 5)
     const [doc] = await LegalOtherDoc.create([{ ...input, ...sf, franchiseeName: input.franchiseeName || (await franchiseName(sf.frId)), otherId, status: 'Pending Review', deleted: false, createdBy: currentActor().userId }], sess())
@@ -638,6 +650,8 @@ export async function updateOtherDoc(otherId: string, patch: Partial<OtherDocDoc
     if (!d) throw notFound('Document')
     const a = currentActor()
     const { otherId: _o, siteId: _s, atmId: _a, frId: _f, deleted: _d, createdBy: _cb, status: wanted, statusReason, verifiedBy: _vb, verificationDate: _vd, statusChangedAt: _sca, statusChangedBy: _scb, ...rest } = patch
+    if (rest.category !== undefined) rest.category = (await assertMaster('legalOtherCategories', rest.category, { allowStored: d.category, field: 'category' }))!
+    if (rest.noticeType !== undefined) rest.noticeType = await assertMaster('noticeTypes', rest.noticeType, { allowStored: d.noticeType, field: 'noticeType' })
     const fields = Object.keys(rest).filter((k) => (rest as Record<string, unknown>)[k] !== undefined)
     if (fields.length && !rights.edit) throw forbidden('Your role can change the status only; editing the details needs the Legal Edit right.', 'FORBIDDEN')
     if (fields.length && d.status === 'Verified') throw conflict('Verified documents are locked', 'LOCKED')
