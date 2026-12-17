@@ -7,6 +7,7 @@ import { nextId } from '../../db/counter.js'
 import { afterCommit, sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { assertMaster, masterValues, zMaster } from '../../lib/masters.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
 import { providers } from '../../providers/index.js'
@@ -15,7 +16,9 @@ import { findCashSource } from '../cbr/lookup.js'
 import { assertNotOwnRecord, emitWorkflow, isOwnRecord } from '../workflow/service.js'
 import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
 import { applyCorrection, assertOwnSite, assertVisible, attachFile, franchiseName, frScope, fundingOf, hist, isFranchisee, maskTail, opsGuard, resolveSite, sendCsv } from '../opsintel/shared.js'
-import { FailedTxnDispute, FTD_OUTCOMES, FTD_STATUSES, FTD_TXN_TYPES, RESPONSE_FROM, type FtdDoc } from './model.js'
+import { FailedTxnDispute, FTD_STATUSES, FTD_TXN_TYPES, type FtdDoc } from './model.js'
+
+const DEFAULT_TXN_TYPE: string = FTD_TXN_TYPES[0]
 
 export const ftdRouter = Router()
 const M = 'Field Transaction Dispute' as const
@@ -31,8 +34,9 @@ const HIDE = { _id: 0 } as const
 const EDITABLE_STATES: FtdDoc['status'][] = ['Draft', 'Returned for Correction', 'Pending Verification']
 const FIELDS = ['txnType', 'txnId', 'utr', 'txnDate', 'txnTime', 'customerName', 'customerMobile', 'accountNo', 'bankName', 'ifscCode', 'cardDetails', 'branch', 'rrn', 'amountPaise', 'remarks', 'recipient'] as const
 
+// txnType: admin-editable master 'ftdTxnTypes'; omitted → 'Withdrawal - Card' (DEFAULT_TXN_TYPE)
 const ftdBody = z.object({
-  atmId: z.string().trim().min(1), txnType: z.enum(FTD_TXN_TYPES).default('Withdrawal - Card'), txnId: z.string().default(''), utr: z.string().default(''), txnDate: zIsoDate.or(z.literal('')).default(''),
+  atmId: z.string().trim().min(1), txnType: zMaster('ftdTxnTypes').optional(), txnId: z.string().default(''), utr: z.string().default(''), txnDate: zIsoDate.or(z.literal('')).default(''),
   txnTime: z.string().default(''), customerName: z.string().default(''), customerMobile: z.string().default(''), accountNo: z.string().default(''), bankName: z.string().default(''), ifscCode: z.string().default(''),
   cardDetails: z.string().default(''), branch: z.string().default(''), rrn: z.string().default(''), amountPaise: z.number().int().min(0).default(0), slipFileId: z.string().optional(), remarks: z.string().default(''),
   recipient: z.object({ name: z.string().default(''), email: z.string().email().or(z.literal('')).default('') }).default({}),
@@ -63,7 +67,10 @@ const save = async (r: InstanceType<typeof FailedTxnDispute>) => {
   await r.save(sess())
 }
 
-ftdRouter.get('/meta', VIEW, (_req, res) => res.json({ statuses: FTD_STATUSES, txnTypes: FTD_TXN_TYPES, outcomes: FTD_OUTCOMES, responseFrom: RESPONSE_FROM }))
+// txn types / outcomes / response sources read the admin-editable masters (the consts are their seeds)
+ftdRouter.get('/meta', VIEW, async (_req, res) =>
+  res.json({ statuses: FTD_STATUSES, txnTypes: await masterValues('ftdTxnTypes'), outcomes: await masterValues('ftdOutcomes'), responseFrom: await masterValues('ftdResponseFrom') }),
+)
 
 const listQuery = paginationQuery.extend({ status: z.enum(FTD_STATUSES).optional(), atmId: z.string().toUpperCase().optional(), frId: z.string().optional(), funding: z.string().optional(), from: zIsoDate.optional(), to: zIsoDate.optional() })
 const filterOf = (req: any) => {
@@ -88,7 +95,8 @@ ftdRouter.post('/', RAISE, validate({ body: ftdBody.extend({ draft: z.boolean().
   const out = await withTransaction(async () => {
     const site = await resolveSite(b.atmId)
     assertOwnSite(req, site)
-    const rec = { ...b, cardDetails: b.cardDetails ? maskTail(b.cardDetails) : '', rrn: b.rrn.trim() }
+    const txnType = b.txnType === undefined ? DEFAULT_TXN_TYPE : (await assertMaster('ftdTxnTypes', b.txnType, { field: 'txnType' }))!
+    const rec = { ...b, txnType, cardDetails: b.cardDetails ? maskTail(b.cardDetails) : '', rrn: b.rrn.trim() }
     const errs = draft ? [] : check(rec)
     if (errs.length) throw badRequest(errs[0]!, errs, 'INVALID_DISPUTE')
     if (!draft && (await FailedTxnDispute.exists({ rrn: rec.rrn, atmId: site.atmId, status: { $nin: ['Rejected', 'Closed'] } }).session(sess().session ?? null))) throw conflict(`An open dispute already exists for RRN ${rec.rrn} on ${site.atmId}`, 'DUPLICATE_DISPUTE')
@@ -150,6 +158,7 @@ ftdRouter.patch('/:id', RAISE, validate({ body: ftdBody.partial().omit({ atmId: 
       r.slip = slip as any
     }
     if (patch.cardDetails) patch.cardDetails = maskTail(patch.cardDetails)
+    if (patch.txnType !== undefined) patch.txnType = await assertMaster('ftdTxnTypes', patch.txnType, { allowStored: r.txnType, field: 'txnType' })
     const keys = FIELDS.filter((k) => patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify((r as any)[k]))
     for (const k of keys) diff.push({ field: k, from: (r as any)[k], to: patch[k] })
     if (!diff.length) throw badRequest('Nothing changed', undefined, 'NO_CHANGE')
@@ -305,10 +314,11 @@ ftdRouter.post('/:id/send-to-bank', FOLLOW, validate({ body: z.object({ recipien
   res.json(out)
 })
 
-ftdRouter.post('/:id/responses', FOLLOW, validate({ body: z.object({ from: z.enum(RESPONSE_FROM), text: z.string().trim().min(2).max(2000), fileId: z.string().optional() }) }), async (req, res) => {
+ftdRouter.post('/:id/responses', FOLLOW, validate({ body: z.object({ from: zMaster('ftdResponseFrom', 60), text: z.string().trim().min(2).max(2000), fileId: z.string().optional() }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Sent to Bank') throw conflict('Responses are recorded after the dispute was sent to the bank', 'INVALID_STATE')
+    req.valid.body.from = (await assertMaster('ftdResponseFrom', req.valid.body.from, { field: 'from' }))!
     const a = currentActor()
     const attachment = req.valid.body.fileId ? { ...(await attachFile(req.valid.body.fileId, { entity: 'FailedTxnDispute', ref: r.disputeId, frId: r.frId })), kind: 'Response', at: new Date(), by: a.name } : undefined
     r.responses.push({ id: `RSP-${r.responses.length + 1}`, at: new Date(), by: a.name, from: req.valid.body.from, text: req.valid.body.text, attachment })
@@ -320,10 +330,11 @@ ftdRouter.post('/:id/responses', FOLLOW, validate({ body: z.object({ from: z.enu
   res.json(out)
 })
 
-ftdRouter.post('/:id/resolve', FOLLOW, validate({ body: z.object({ outcome: z.enum(FTD_OUTCOMES), note: z.string().max(1000).default('') }) }), async (req, res) => {
+ftdRouter.post('/:id/resolve', FOLLOW, validate({ body: z.object({ outcome: zMaster('ftdOutcomes', 200), note: z.string().max(1000).default('') }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Sent to Bank') throw conflict('Only a dispute sent to the bank can be resolved', 'INVALID_STATE')
+    req.valid.body.outcome = (await assertMaster('ftdOutcomes', req.valid.body.outcome, { field: 'outcome' }))!
     r.status = 'Resolved'
     r.resolution = { ...req.valid.body, at: new Date(), by: currentActor().name }
     r.history.push(hist(`Resolved: ${req.valid.body.outcome}${req.valid.body.note ? ` — ${req.valid.body.note}` : ''}`))

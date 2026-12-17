@@ -3,6 +3,7 @@ import type { FilterQuery } from 'mongoose'
 import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
+import { assertMaster } from '../../lib/masters.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { HOUR } from '../../lib/misc.js'
 import { paginate, textFilter, type PaginationQuery } from '../../lib/pagination.js'
@@ -51,6 +52,7 @@ export async function createAlf(input: AlfInput, opts: { submit?: boolean; franc
     const actor = currentActor()
     const onBehalf = opts.channel === 'Web – Authorized Entry'
     if (onBehalf && !opts.onBehalfReason?.trim()) throw badRequest('Staff raising an ALF for a franchise must give the reason for raising on behalf.', { onBehalfReason: 'Required' }, 'ON_BEHALF_REASON_REQUIRED')
+    input.purpose = (await assertMaster('alfPurposes', input.purpose, { field: 'purpose' }))!
     const snap = await alfSite(input.atmId, opts.franchiseId)
     const alfId = await nextId(`ALF-${input.requestDate.slice(0, 4)}`, 4, 100)
     const r = new AlfRecord({
@@ -77,6 +79,7 @@ export async function updateAlf(id: string, input: Partial<AlfInput>, opts: { fr
     assertStaffDraft(r, opts)
     if (r.status !== 'Draft') throw conflict(`${id} is ${r.status} and cannot be edited.`, 'NOT_EDITABLE')
     const before = r.toObject()
+    if (input.purpose !== undefined) input.purpose = (await assertMaster('alfPurposes', input.purpose, { allowStored: r.purpose, field: 'purpose' }))!
     if (input.atmId && input.atmId.toUpperCase() !== r.atmId) Object.assign(r, await alfSite(input.atmId, opts.franchiseId ?? (opts.staff ? r.frId : undefined)))
     for (const k of ['requestDate', 'requestedAmountPaise', 'purpose', 'remarks'] as const) if (input[k] !== undefined) (r as any)[k] = input[k]
     await r.save(sess())

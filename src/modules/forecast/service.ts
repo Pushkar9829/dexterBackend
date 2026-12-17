@@ -3,6 +3,7 @@ import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
+import { assertMaster } from '../../lib/masters.js'
 import { audit } from '../audit/service.js'
 import { CbrDaily, qtyPaise } from '../cbr/model.js'
 import { CashLoadingRecord } from '../cashloading/model.js'
@@ -162,6 +163,7 @@ export async function alfSiteInfo(atmId: string) {
 export async function createAlfFc(i: AlfFcInput) {
   return withTransaction(async () => {
     const actor = currentActor()
+    i.requestedTo = await assertMaster('alfRequestedTo', i.requestedTo, { field: 'requestedTo' })
     const site = await validateAlfFc(i)
     const { frName, mobile } = await frContact(site.frId)
     const [doc] = await AlfForecast.create(
@@ -189,6 +191,7 @@ export async function updateAlfFc(id: string, patch: Partial<AlfFcInput>) {
       atmId: r.atmId, type: r.type, start: r.start, reversal: r.reversal, amountPaise: r.amountPaise, purpose: r.purpose,
       requestedTo: r.requestedTo, issuedFundPaise: r.issuedFundPaise, receivedFundPaise: r.receivedFundPaise, ...patch,
     }
+    if (patch.requestedTo !== undefined) next.requestedTo = await assertMaster('alfRequestedTo', patch.requestedTo, { allowStored: r.requestedTo, field: 'requestedTo' })
     const site = await validateAlfFc(next, id)
     const { frName, mobile } = await frContact(site.frId)
     Object.assign(r, { ...next, atmId: site.atmId, siteId: site.siteId, frId: site.frId, frName, mobile, status: 'Draft', maker: actor.userId, makerName: actor.name })

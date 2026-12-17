@@ -2,6 +2,7 @@ import { Router, type Request } from 'express'
 import { z } from 'zod'
 import { badRequest, forbidden, notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, textFilter } from '../../lib/pagination.js'
+import { masterValues, zMaster } from '../../lib/masters.js'
 import { validate } from '../../lib/validate.js'
 import { blockFranchisee } from '../../middleware/rbac.js'
 import { can } from '../rbac/service.js'
@@ -9,7 +10,7 @@ import { ACK_TEXT, ACK_VERSION, todayIst, zAck, zDate, zMonth, zPaise, zPosPaise
 import { assertOps, requireOps } from '../opsperm/middleware.js'
 import { assertChainStep, chainGuard } from '../access/chains.js'
 import {
-  AUDIT_REASONS, BALANCE_KEYS, CBR_PARTICULARS, EOD_CATEGORIES, EOD_DATA_COLS, EOD_DATA_DENOMS, EOD_PURPOSES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, MONTHLY_MACHINE_TYPES, MonthlyEodRow,
+  BALANCE_KEYS, CBR_PARTICULARS, EOD_DATA_COLS, EOD_DATA_DENOMS, EOD_PURPOSES, EOD_STAGES, EOD_TYPES, EodHistory, EodRecord, MONTHLY_MACHINE_TYPES, MonthlyEodRow,
   defaultPurpose, purposeType, type EodPurpose, type EodType,
 } from './model.js'
 import * as m from './monthly.js'
@@ -29,7 +30,7 @@ const zEodData = z.object({
 /** Fields common to the franchise app and the CRM web form. */
 const requestCommon = z.object({
   type: z.enum(EOD_TYPES).optional(), purpose: z.enum(EOD_PURPOSES).optional(),
-  atmId: z.string().trim().min(1).max(40), eodDate: zDate, category: z.enum(EOD_CATEGORIES).optional(), auditReason: z.enum(AUDIT_REASONS).optional(),
+  atmId: z.string().trim().min(1).max(40), eodDate: zDate, category: zMaster('eodCategories').optional(), auditReason: zMaster('eodAuditReasons', 200).optional(),
   auditReasonOther: z.string().trim().max(500).optional(), slipFileId: z.string().min(1).max(40),
   // CRM EOD docket fields (Sumit 8d8afe2): Mobile No., Remark, Counter (reading file), CBR - For Physical Cash Summary
   mobileNo: z.string().trim().max(20).optional(), remark: z.string().trim().max(500).optional(), counterFileId: z.string().min(1).max(40).optional(),
@@ -135,8 +136,8 @@ const withMeta = (r: any) => ({ ...r, completeness: svc.completeness(r) })
 export const eodRouter = Router()
 eodRouter.use(blockFranchisee)
 
-eodRouter.get('/meta', (_req, res) => {
-  res.json({ types: EOD_TYPES, purposes: EOD_PURPOSES.map((p) => ({ purpose: p, type: purposeType(p) })), stages: EOD_STAGES, categories: EOD_CATEGORIES, auditReasons: AUDIT_REASONS, counterSlipRule: svc.COUNTER_SLIP_RULE, ack: { version: ACK_VERSION, text: ACK_TEXT }, monthly: { formula: m.FORMULA_PENDING_NOTE, businessClose: m.BUSINESS_CLOSE_NOTE }, correctable: svc.EOD_CORRECTABLE.map((c) => ({ key: c.key, label: c.label, money: !!c.num })) })
+eodRouter.get('/meta', async (_req, res) => {
+  res.json({ types: EOD_TYPES, purposes: EOD_PURPOSES.map((p) => ({ purpose: p, type: purposeType(p) })), stages: EOD_STAGES, categories: await masterValues('eodCategories'), auditReasons: await masterValues('eodAuditReasons'), counterSlipRule: svc.COUNTER_SLIP_RULE, ack: { version: ACK_VERSION, text: ACK_TEXT }, monthly: { formula: m.FORMULA_PENDING_NOTE, businessClose: m.BUSINESS_CLOSE_NOTE }, correctable: svc.EOD_CORRECTABLE.map((c) => ({ key: c.key, label: c.label, money: !!c.num })) })
 })
 eodRouter.get('/records', validate({ query: listQuery }), async (req, res) => {
   const q = req.valid.query
@@ -194,7 +195,7 @@ staffAct('approve', ['Approve'], remark, (id, b) => svc.approveEod(id, b.remark)
 /** Controlled correction of an approved / locked record — Admin / EOD Approve or Control holders; reason mandatory. */
 const correctBody = z.object({
   changes: z.object({
-    category: z.enum(EOD_CATEGORIES).optional(), auditReason: z.enum(AUDIT_REASONS).optional(), auditReasonOther: z.string().trim().max(500).optional(),
+    category: zMaster('eodCategories').optional(), auditReason: zMaster('eodAuditReasons', 200).optional(), auditReasonOther: z.string().trim().max(500).optional(),
     declaredCashPaise: zPosPaise.optional(), slipNo: z.string().trim().min(1).max(60).optional(), slipDate: zDate.optional(), slipAmountPaise: zPosPaise.optional(),
     cashAmountPaise: zPosPaise.optional(), cashRemarks: z.string().trim().max(500).optional(),
   }).strict(),

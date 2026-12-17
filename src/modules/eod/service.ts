@@ -7,6 +7,7 @@ import { nextId, nextSeq } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { assertMaster } from '../../lib/masters.js'
 import { plain } from '../../lib/misc.js'
 import { audit } from '../audit/service.js'
 import { assertNotOwnRecord, emitWorkflow, getConfig, type RecordVars } from '../workflow/service.js'
@@ -14,7 +15,7 @@ import { docRefs, findSite, franchiseNameOf, fundingOf, makeAck, todayIst, type 
 import { CashLoadingRecord } from '../cashloading/model.js'
 import { CbrRecord } from '../cbr/model.js'
 import {
-  AUDIT_REASONS, CBR_DENOMS, CBR_PARTICULARS, EOD_CATEGORIES, EOD_DATA_COLS, EOD_DATA_DENOMS, EodHistory, EodRecord, defaultPurpose, ledgerOf,
+  CBR_DENOMS, CBR_PARTICULARS, EOD_DATA_COLS, EOD_DATA_DENOMS, EodHistory, EodRecord, defaultPurpose, ledgerOf,
   type EodData, type EodDataCol, type EodFunding, type EodPurpose, type EodRecordDoc, type EodType,
 } from './model.js'
 
@@ -106,6 +107,9 @@ function eodDataOf(d: EodRequestInput['eodData']): EodData | undefined {
 export async function createEodRequest(i: EodRequestInput, channel: EodRecordDoc['channel'], opts: { franchiseId?: string } = {}) {
   return withTransaction(async () => {
     const actor = currentActor()
+    // admin-editable masters (eodCategories / eodAuditReasons): an ACTIVE value on create
+    i.category = await assertMaster('eodCategories', i.category, { field: 'category' })
+    i.auditReason = await assertMaster('eodAuditReasons', i.auditReason, { field: 'auditReason' })
     const site = await findSite(i.atmId)
     if (opts.franchiseId && site.frId !== opts.franchiseId) throw forbidden('This ATM belongs to another franchise.', 'NOT_OWN_FRANCHISE')
     const errors: Record<string, string> = {}
@@ -467,6 +471,16 @@ const eodSnapshot = (r: EodRecordDoc) => {
  * and audits. No approval step (same as CBR controlled correction); maker-checker: whoever created / submitted the
  * request cannot correct it.
  */
+/** An active master value, or the record's unchanged stored one (deactivated later). */
+async function masterOk(key: string, value: string, stored?: string) {
+  try {
+    await assertMaster(key, value, { allowStored: stored })
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function correctEod(id: string, changes: Partial<Record<EodCorrectableKey, string | number>>, reason: string) {
   return withTransaction(async () => {
     const actor = currentActor()
@@ -479,6 +493,7 @@ export async function correctEod(id: string, changes: Partial<Record<EodCorrecta
     if (!keys.length) throw badRequest('Specify at least one field to correct', undefined, 'NO_CHANGE')
     const before = eodSnapshot(r.toObject())
     const doc = r as unknown as EodRecordDoc
+    const stored = { category: doc.category, auditReason: doc.auditReason }
     const diffs: { key: EodCorrectableKey; label: string; oldValue: string; newValue: string }[] = []
     const errors: Record<string, string> = {}
     for (const key of keys) {
@@ -506,10 +521,10 @@ export async function correctEod(id: string, changes: Partial<Record<EodCorrecta
     if (Object.keys(errors).length) throw badRequest('Correction is invalid', errors, 'EOD_VALIDATION')
     if (!diffs.length) throw badRequest('New values are the same as the current values.', undefined, 'NO_CHANGE')
     // re-run the request validations on the corrected record
-    if (doc.category && !(EOD_CATEGORIES as readonly string[]).includes(doc.category)) errors.category = 'Unknown EOD category'
+    if (doc.category && !(await masterOk('eodCategories', doc.category, stored.category))) errors.category = 'Unknown or inactive EOD category'
     if (doc.channel === 'Mobile App' && categoryRequired({ machineType: doc.machineType, siteType: doc.siteType }) && !doc.category) errors.category = 'EOD category is mandatory for CRM + Full Funding sites'
     if (doc.type === 'Cash Audit' && !doc.auditReason) errors.auditReason = 'Select why the cash audit is being done'
-    if (doc.auditReason && !(AUDIT_REASONS as readonly string[]).includes(doc.auditReason)) errors.auditReason = 'Unknown audit reason'
+    if (doc.auditReason && !(await masterOk('eodAuditReasons', doc.auditReason, stored.auditReason))) errors.auditReason = 'Unknown or inactive audit reason'
     if (doc.type === 'Cash Audit' && doc.auditReason?.startsWith('Other') && !doc.auditReasonOther?.trim()) errors.auditReasonOther = 'Describe the requirement / dispute'
     if (doc.type !== 'Cash Audit' && (doc.auditReason || doc.auditReasonOther)) errors.auditReason = 'Audit reason applies to Cash Audit EODs only'
     // CRM-created requests (client UAT 16.12.2026) may have no counter-slip details: check them only when present or corrected

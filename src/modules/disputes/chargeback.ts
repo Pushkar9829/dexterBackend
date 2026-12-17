@@ -9,6 +9,7 @@ import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { assertMaster, masterValues, zMaster } from '../../lib/masters.js'
 import { HOUR } from '../../lib/misc.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
@@ -18,7 +19,7 @@ import { chargebackExtractor, patternExtractor } from './extractors.js'
 import { Site } from '../sites/model.js'
 import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { applyCorrection, assertVisible, attachFile, franchiseName, frScope, fundingOf, hist, isFranchisee, maskTail, normDate, opsGuard, parseTable, rupeesToPaise, sendCsv, tableUpload } from '../opsintel/shared.js'
-import { CB_OUTCOMES, CB_STATUSES, Chargeback, EVIDENCE_KINDS, type IntakeKind, NATURES_OF_INCIDENT, RESPONSE_WINDOW_HOURS, REVIEW_DECISIONS, SF_NATURE_OF_INCIDENT, TXN_CONFIRMATIONS, type ChargebackDoc } from './model.js'
+import { CB_STATUSES, Chargeback, EVIDENCE_KINDS, type IntakeKind, RESPONSE_WINDOW_HOURS, REVIEW_DECISIONS, SF_NATURE_OF_INCIDENT, type ChargebackDoc } from './model.js'
 
 import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
 
@@ -85,7 +86,13 @@ export async function createDrafts(drafts: Draft[], intake: { kind: IntakeKind; 
   })
 }
 
-chargebackRouter.get('/meta', VIEW, (_req, res) => res.json({ statuses: CB_STATUSES, evidenceKinds: EVIDENCE_KINDS, txnConfirmations: TXN_CONFIRMATIONS, reviewDecisions: REVIEW_DECISIONS, outcomes: CB_OUTCOMES, responseWindowHours: RESPONSE_WINDOW_HOURS, naturesOfIncident: NATURES_OF_INCIDENT }))
+// txn confirmations / outcomes / natures of incident read the admin-editable masters (the consts are their seeds)
+chargebackRouter.get('/meta', VIEW, async (_req, res) =>
+  res.json({
+    statuses: CB_STATUSES, evidenceKinds: EVIDENCE_KINDS, txnConfirmations: await masterValues('cbTxnConfirmations'), reviewDecisions: REVIEW_DECISIONS, outcomes: await masterValues('cbOutcomes'), responseWindowHours: RESPONSE_WINDOW_HOURS,
+    naturesOfIncident: (await masterValues('cbNatureOfIncident')).filter((n) => n !== SF_NATURE_OF_INCIDENT),
+  }),
+)
 
 /** Bank / NPCI file import (CSV / XLSX / TXT). dryRun=true shows the extraction for human checking first. */
 chargebackRouter.post('/import', CRM, tableUpload.single('file'), validate({ query: z.object({ dryRun: z.enum(['true', 'false']).optional(), source: z.enum(['NPCI', 'Bank']).optional(), receivedAt: z.string().datetime().optional() }) }), async (req, res) => {
@@ -222,13 +229,14 @@ chargebackRouter.post('/:id/verify-data', CRM, validate({ body: z.object({ patch
 
 /** Franchise evidence (own franchise only). Allowed after the window lapsed too (flagged late). */
 /** Franchise evidence; CRM staff may submit it on the franchise's behalf (reason mandatory, recorded as such). */
-chargebackRouter.post('/:id/evidence', opsGuard(M, ['Respond', 'Verify', 'Process']), validate({ body: z.object({ txnConfirmation: z.enum(TXN_CONFIRMATIONS), eodDetails: z.string().trim().min(2).max(2000), remarks: z.string().max(2000).default(''), files: z.array(z.object({ fileId: z.string(), kind: z.enum(EVIDENCE_KINDS) })).min(1).max(20), onBehalfReason: z.string().trim().max(500).optional() }).merge(commsBody) }), async (req, res) => {
+chargebackRouter.post('/:id/evidence', opsGuard(M, ['Respond', 'Verify', 'Process']), validate({ body: z.object({ txnConfirmation: zMaster('cbTxnConfirmations'), eodDetails: z.string().trim().min(2).max(2000), remarks: z.string().max(2000).default(''), files: z.array(z.object({ fileId: z.string(), kind: z.enum(EVIDENCE_KINDS) })).min(1).max(20), onBehalfReason: z.string().trim().max(500).optional() }).merge(commsBody) }), async (req, res) => {
   const onBehalf = !isFranchisee(req)
   if (onBehalf && (req.valid.body.onBehalfReason ?? '').length < 3) throw badRequest('Submitting evidence on behalf of the franchise needs a reason', undefined, 'REASON_REQUIRED')
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id), req)
     if (!['Awaiting Franchise Response', 'Escalated'].includes(r.status)) throw conflict(`Evidence cannot be submitted while the chargeback is ${r.status}`, 'INVALID_STATE')
     const b = req.valid.body
+    b.txnConfirmation = (await assertMaster('cbTxnConfirmations', b.txnConfirmation, { allowStored: r.evidence?.txnConfirmation, field: 'txnConfirmation' }))!
     if (!(b.files as { kind: string }[]).some((f) => f.kind === 'Transaction confirmation' || f.kind === 'EOD details')) throw badRequest('Upload at least the transaction confirmation or EOD proof', undefined, 'EVIDENCE_REQUIRED')
     const a = currentActor()
     const files = []
@@ -413,10 +421,11 @@ chargebackRouter.post('/:id/follow-ups', CRM, validate({ body: z.object({ note: 
   res.json(out)
 })
 
-chargebackRouter.post('/:id/close', CRM, validate({ body: z.object({ outcome: z.enum(CB_OUTCOMES), note: z.string().max(1000).default('') }) }), async (req, res) => {
+chargebackRouter.post('/:id/close', CRM, validate({ body: z.object({ outcome: zMaster('cbOutcomes'), note: z.string().max(1000).default('') }) }), async (req, res) => {
   const out = await withTransaction(async () => {
     const r = await load(String(req.params.id))
     if (r.status !== 'Submitted to Bank') throw conflict('Submit the response before closing', 'INVALID_STATE')
+    req.valid.body.outcome = (await assertMaster('cbOutcomes', req.valid.body.outcome, { field: 'outcome' }))!
     r.closure = { ...req.valid.body, at: new Date(), by: currentActor().name }
     r.status = 'Closed'
     r.history.push(hist(`Closed: ${req.valid.body.outcome}`))

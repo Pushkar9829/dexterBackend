@@ -10,6 +10,7 @@ import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { masterValues } from '../../lib/masters.js'
 import { escapeRegex, paginationQuery } from '../../lib/pagination.js'
 import { istDayOf, validate } from '../../lib/validate.js'
 import { audit } from '../audit/service.js'
@@ -82,7 +83,10 @@ async function attachDocs(ids: string[], ref: string, frId: string) {
 
 // ── Options / look-up / CBR reference ───────────────────────────────────
 wlaIndentRouter.get('/options', VIEW, async (_req, res) => {
-  const wlas = [...new Set([DEFAULT_WLA, ...(await WlaIndent.distinct('wla')).filter(Boolean)])].sort((a, b) => a.localeCompare(b))
+  // form options = the admin-editable 'wlaOperators' master (HPY locked); list filters also keep values stored on older indents
+  const active = await masterValues('wlaOperators')
+  const stored = ((await WlaIndent.distinct('wla')) as string[]).filter((w) => w && !active.includes(w)).sort((a, b) => a.localeCompare(b))
+  const wlas = [...new Set([...(active.length ? active : [DEFAULT_WLA]), ...stored])]
   res.json({ statuses: INDENT_STATUSES, wlas, defaultWla: DEFAULT_WLA, denominations: [100, 200, 500], columns: INDENT_COLS, today: todayIst() })
 })
 wlaIndentRouter.get('/lookup/:atm', VIEW, async (req, res) => {

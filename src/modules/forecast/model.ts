@@ -71,7 +71,8 @@ export type AlfForecastDoc = Maker & {
   /** FR name / mobile from the Site Master's franchise at save time. */
   frName?: string
   mobile?: string
-  requestedTo?: (typeof ALF_REQUESTED_TO)[number]
+  /** master 'alfRequestedTo' (admin-editable; ALF_REQUESTED_TO is the seed) */
+  requestedTo?: string
   issuedFundPaise?: number
   receivedFundPaise?: number
   emailStatus?: AlfEmailStatus
@@ -84,7 +85,7 @@ const AlfForecastSchema = new Schema<AlfForecastDoc>(
     alfFcId: { type: String, required: true, unique: true }, atmId: { type: String, index: true }, siteId: String, frId: { type: String, index: true },
     type: { type: String, enum: ALF_FC_TYPES }, start: String, reversal: String, amountPaise: Number, purpose: String,
     status: { type: String, enum: ALF_FC_STATUSES, default: 'Draft', index: true }, ...MakerDef,
-    frName: String, mobile: String, requestedTo: { type: String, enum: ALF_REQUESTED_TO }, issuedFundPaise: Number, receivedFundPaise: Number,
+    frName: String, mobile: String, requestedTo: String, issuedFundPaise: Number, receivedFundPaise: Number,
     emailStatus: { type: String, enum: ALF_EMAIL_STATUSES }, emailRef: String, emailAt: Date, submittedAt: Date,
   },
   { versionKey: false, timestamps: true },

@@ -6,6 +6,7 @@ import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, notFound } from '../../lib/errors.js'
+import { masterValues } from '../../lib/masters.js'
 import { DAY, HOUR } from '../../lib/misc.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
@@ -20,7 +21,7 @@ import { CashLoadingRecord } from '../cashloading/model.js'
 import { CbrRecord } from '../cbr/model.js'
 import { EodRecord } from '../eod/model.js'
 import { recordAiRun, SERVER_RULE_VERSION } from './aiRuns.js'
-import { HAMP_STATUSES, HampRow, RP_COURIERS, RP_DELIVERY_STATUSES, RP_MACHINE_TYPES, RpRoll, type RpMachineType } from './model.js'
+import { HampRow, RP_COURIERS, RP_DELIVERY_STATUSES, RP_MACHINE_TYPES, RpRoll, type RpMachineType } from './model.js'
 import { Franchise } from '../franchises/model.js'
 import { Site } from '../sites/model.js'
 import { franchiseName, FUNDING_MODELS, hist, opsGuard, resolveSite, type FundingModel } from './shared.js'
@@ -278,7 +279,7 @@ opsIntelRouter.get('/hamp', RP_VIEW, validate({ query: paginationQuery.extend({ 
     paginate(HampRow, f, q, { defaultSort: '-date', projection: HIDE }),
     HampRow.aggregate([{ $match: f }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
   ])
-  res.json({ ...page, items: await withHampMobile(page.items), summary: Object.fromEntries(summary.map((s) => [s._id || 'Blank', s.n])), statuses: HAMP_STATUSES.filter(Boolean) })
+  res.json({ ...page, items: await withHampMobile(page.items), summary: Object.fromEntries(summary.map((s) => [s._id || 'Blank', s.n])), statuses: await masterValues('opsChecklistStatuses') })
 })
 const hampBody = z.object({ type: z.enum(['ATM', 'CRM']), spoc: z.string().trim().min(2), atmOrSite: z.string().min(1), cbrDate: z.string().default(''), counterDate: z.string().default(''), status: z.string().max(80).default(''), remarks: z.string().default(''), date: zIsoDate })
 opsIntelRouter.post('/hamp', RP_WRITE, validate({ body: hampBody }), async (req, res) => {

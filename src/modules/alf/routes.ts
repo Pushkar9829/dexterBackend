@@ -1,16 +1,17 @@
 import { Router, type Request } from 'express'
 import { z } from 'zod'
 import { paginationQuery } from '../../lib/pagination.js'
+import { masterOptions, masterValues, zMaster } from '../../lib/masters.js'
 import { validate } from '../../lib/validate.js'
 import { blockFranchisee } from '../../middleware/rbac.js'
 import { zDate, zPosPaise } from '../cbr/shared.js'
 import { requireOps } from '../opsperm/middleware.js'
 import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
-import { ALF_PURPOSES, ALF_STATUSES } from './model.js'
+import { ALF_STATUSES } from './model.js'
 import * as svc from './service.js'
 
 const idParam = z.object({ id: z.string().min(3).max(40) })
-const createBody = z.object({ atmId: z.string().trim().min(1).max(40), requestDate: zDate, requestedAmountPaise: zPosPaise, purpose: z.enum(ALF_PURPOSES), remarks: z.string().trim().max(1000).optional(), submit: z.boolean().optional() }).strict()
+const createBody = z.object({ atmId: z.string().trim().min(1).max(40), requestDate: zDate, requestedAmountPaise: zPosPaise, purpose: zMaster('alfPurposes'), remarks: z.string().trim().max(1000).optional(), submit: z.boolean().optional() }).strict()
 const updateBody = createBody.omit({ submit: true }).partial().strict()
 /** Staff raising on behalf of a franchise: optional frId (site must belong to it) + mandatory reason (checked in the service). */
 const staffCreateBody = createBody.extend({ frId: z.string().trim().min(1).max(40).optional(), onBehalfReason: z.string().trim().min(3).max(500).optional() }).strict()
@@ -23,7 +24,9 @@ const ownScope = (req: Request) => ({ frId: req.auth!.franchiseId ?? '__none__' 
 /** /alf — ALF register (staff). */
 export const alfRouter = Router()
 alfRouter.use(blockFranchisee)
-alfRouter.get('/meta', (_req, res) => res.json({ statuses: ALF_STATUSES, purposes: ALF_PURPOSES }))
+alfRouter.get('/meta', async (_req, res) =>
+  res.json({ statuses: ALF_STATUSES, purposes: await masterValues('alfPurposes'), purposeOptions: (await masterOptions('alfPurposes')).filter((o) => o.active).map((o) => ({ value: o.value, label: o.label })) }),
+)
 alfRouter.get('/records', requireOps('ALF', 'View'), validate({ query: listQuery }), async (req, res) => res.json(await svc.listAlf(req.valid.query, {})))
 alfRouter.get('/kpis', requireOps('ALF', 'View'), validate({ query: listQuery.partial() }), async (req, res) => res.json(await svc.alfKpis(req.valid.query, {})))
 alfRouter.get('/outstanding', requireOps('ALF', 'View'), validate({ query: listQuery.partial() }), async (req, res) => res.json(await svc.alfOutstanding(req.valid.query, {})))

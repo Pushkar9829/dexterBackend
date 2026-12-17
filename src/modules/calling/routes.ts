@@ -8,6 +8,7 @@ import { nextId } from '../../db/counter.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { conflict, notFound } from '../../lib/errors.js'
+import { assertMaster, masterValues, zMaster } from '../../lib/masters.js'
 import { escapeRegex, paginationQuery } from '../../lib/pagination.js'
 import { istDayOf, validate } from '../../lib/validate.js'
 import { audit } from '../audit/service.js'
@@ -16,7 +17,7 @@ import { HampRow } from '../opsintel/model.js'
 import { EXPORT_CAP, sendCsvFile, sendXlsx } from '../opsintel/mis.js'
 import { franchiseName, hist, isValidIsoDate, opsGuard, resolveSite, type Col, type FieldDiff } from '../opsintel/shared.js'
 import { Site } from '../sites/model.js'
-import { CALL_PURPOSES, CALL_SITE_TYPES, CALL_STATUSES, CallingRecord, type CallSiteType, type CallingRecordDoc } from './model.js'
+import { CALL_SITE_TYPES, CALL_STATUSES, CallingRecord, type CallSiteType, type CallingRecordDoc } from './model.js'
 
 export const callingRouter = Router()
 const HIDE = { _id: 0 } as const
@@ -83,7 +84,7 @@ const listQuery = paginationQuery.extend({
   view: z.enum(['all', 'day', 'due']).default('all'),
   spoc: z.string().trim().max(80).optional(),
   callStatus: z.enum([...CALL_STATUSES, 'Blank']).optional(),
-  purpose: z.enum(CALL_PURPOSES).optional(),
+  purpose: zMaster('callPurposes').optional(),
   siteType: z.enum(CALL_SITE_TYPES).optional(),
   atmId: z.string().trim().max(40).toUpperCase().optional(),
 })
@@ -130,7 +131,7 @@ export async function callingTiles(match: FilterQuery<CallingRecordDoc>, dueOn: 
 
 callingRouter.get('/options', VIEW, async (_req, res) => {
   const spocs = (await CallingRecord.distinct('spoc')).filter(Boolean).sort((a, b) => a.localeCompare(b))
-  res.json({ purposes: CALL_PURPOSES, statuses: CALL_STATUSES, siteTypes: CALL_SITE_TYPES, spocs, columns: CALLING_COLS, today: todayIst() })
+  res.json({ purposes: await masterValues('callPurposes'), statuses: CALL_STATUSES, siteTypes: CALL_SITE_TYPES, spocs, columns: CALLING_COLS, today: todayIst() })
 })
 /** Add ATM preview: what the server will fill for this ATM. */
 callingRouter.get('/lookup/:atm', VIEW, async (req, res) => {
@@ -166,7 +167,7 @@ callingRouter.get('/:id', VIEW, async (req, res) => {
 // ── Create (+ Add ATM) ──────────────────────────────────────────────────
 const createBody = z.object({
   atmOrSite: z.string().trim().min(1).max(40),
-  purpose: z.enum(CALL_PURPOSES),
+  purpose: zMaster('callPurposes'),
   date: isoDay.optional(),
   spoc: z.string().trim().max(80).optional(), // blank → auto-filled
   mobile: z.string().trim().max(20).optional(),
@@ -179,6 +180,7 @@ callingRouter.post('/', CREATE, validate({ body: createBody }), async (req, res)
   const { atmOrSite, spoc, mobile, siteType, date: d, ...b } = req.valid.body
   const date = d ?? todayIst()
   const out = await withTransaction(async () => {
+    b.purpose = (await assertMaster('callPurposes', b.purpose, { field: 'purpose' }))!
     const a = await autoFill(atmOrSite)
     if (await CallingRecord.exists({ date, atmId: a.atmId, purpose: b.purpose }).session(sess().session ?? null))
       throw conflict(`${a.atmId} already has a "${b.purpose}" call on ${date}`, 'CALL_EXISTS', { atmId: a.atmId, date, purpose: b.purpose })
@@ -202,7 +204,7 @@ const patchBody = z
     nextCallingDate: isoDay.or(z.literal('')).optional(),
     callSummary: z.string().trim().max(2000).optional(),
     spoc: z.string().trim().max(80).optional(),
-    purpose: z.enum(CALL_PURPOSES).optional(),
+    purpose: zMaster('callPurposes').optional(),
     mobile: z.string().trim().max(20).optional(),
     siteType: z.enum([...CALL_SITE_TYPES, '']).optional(),
   })
@@ -215,8 +217,9 @@ callingRouter.patch('/:id', PROCESS, validate({ body: patchBody }), async (req, 
     const before = r.toObject()
     const diff: FieldDiff[] = []
     for (const k of EDITABLE) {
-      const v = req.valid.body[k]
+      let v = req.valid.body[k]
       if (v === undefined || (r.get(k) ?? '') === v) continue
+      if (k === 'purpose') v = (await assertMaster('callPurposes', v, { allowStored: r.purpose, field: 'purpose' }))!
       diff.push({ field: k, from: r.get(k) ?? '', to: v })
       r.set(k, v)
     }

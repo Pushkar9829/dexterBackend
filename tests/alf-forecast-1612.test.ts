@@ -26,7 +26,7 @@ describe('ALF Forecast (UAT 16.12.2026)', () => {
     expect(badType.body.error.code).toBe('VALIDATION_ERROR')
     const badTo = await api().post(`${P}/forecast/alf`).set(auth(t.finance)).send({ ...body(), requestedTo: 'Other' })
     expect(badTo.status).toBe(400)
-    expect(badTo.body.error.code).toBe('VALIDATION_ERROR')
+    expect(badTo.body.error.code).toBe('MASTER_VALUE') // Requested To = admin-editable master 'alfRequestedTo'
     expect((await api().post(`${P}/forecast/alf`).set(auth(t.finance)).send({ ...body(), issuedFundPaise: -1 })).status).toBe(400)
     const meta = await api().get(`${P}/forecast/meta`).set(auth(t.finance))
     expect(meta.body.alf.types).toEqual(expect.arrayContaining(['Monthly', 'Weekend']))

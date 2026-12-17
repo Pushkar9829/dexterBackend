@@ -2,6 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import { z } from 'zod'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { badRequest, forbidden, notFound } from '../../lib/errors.js'
+import { masterValues } from '../../lib/masters.js'
 import { HOUR } from '../../lib/misc.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
@@ -12,7 +13,7 @@ import { complaintGuard, type ComplaintAccess } from './access.js'
 import { Site } from '../sites/model.js'
 import { assignedComplaintsOnly } from '../access/enforce.js'
 import { assertVisible, frScope, hist, isFranchisee, resolveSite, sendCsv } from '../opsintel/shared.js'
-import { COMPONENTS, Complaint, complaintSubject, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, FlmLog, IMPACTS, LEGACY_REPORTING_AUTHORITIES, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
+import { Complaint, complaintSubject, DEPARTMENT_FOR, DEPARTMENTS, ESCALATION_MATRIX, FlmLog, IMPACTS, LEGACY_REPORTING_AUTHORITIES, MaintenanceTask, OUTCOMES, PRIORITIES, REPORTING_AUTHORITIES, SLA_HOURS, SUB_STATUSES, UPDATE_KINDS } from './model.js'
 import { complaintSlaHours, complaintSlaHoursFor } from './sla.js'
 import { assertComplaintType, categoriesOf, ENGINEER_TYPES, listComplaintTypes, priorityOf } from './typeMaster.js'
 import { complaintSiteContext } from './context.js'
@@ -50,7 +51,7 @@ complaintsRouter.get('/meta', VIEW, async (_req, res) => {
   const active = types.filter((t) => t.active)
   const legacyCategories: Record<string, string[]> = {}
   for (const t of types) if (!t.active) (legacyCategories[t.category] ??= []).push(t.type)
-  res.json({ categories: categoriesOf(active), types: active.map(({ typeId, category, type, flmRequired, department, engineerType, priority }) => ({ typeId, category, type, flmRequired, department, engineerType, priority: priority ?? priorityOf(null, category) })), legacyCategories, engineerTypes: ENGINEER_TYPES, priorities: PRIORITIES, slaHours: await complaintSlaHours(), defaultSlaHours: SLA_HOURS, slaRuleCategory: COMPLAINT_SLA_CATEGORY, departments: DEPARTMENTS, escalationMatrix: ESCALATION_MATRIX, escalation: 'Central hierarchy (Setup › Hierarchy & escalation, module Complaint)', verifyStep: true, components: COMPONENTS, reportingAuthorities: REPORTING_AUTHORITIES, legacyReportingAuthorities: LEGACY_REPORTING_AUTHORITIES, subStatuses: SUB_STATUSES, outcomes: OUTCOMES, impacts: IMPACTS, updateKinds: UPDATE_KINDS })
+  res.json({ categories: categoriesOf(active), types: active.map(({ typeId, category, type, flmRequired, department, engineerType, priority }) => ({ typeId, category, type, flmRequired, department, engineerType, priority: priority ?? priorityOf(null, category) })), legacyCategories, engineerTypes: ENGINEER_TYPES, priorities: PRIORITIES, slaHours: await complaintSlaHours(), defaultSlaHours: SLA_HOURS, slaRuleCategory: COMPLAINT_SLA_CATEGORY, departments: DEPARTMENTS, escalationMatrix: ESCALATION_MATRIX, escalation: 'Central hierarchy (Setup › Hierarchy & escalation, module Complaint)', verifyStep: true, components: await masterValues('atmComponents'), reportingAuthorities: REPORTING_AUTHORITIES, legacyReportingAuthorities: LEGACY_REPORTING_AUTHORITIES, subStatuses: SUB_STATUSES, outcomes: OUTCOMES, impacts: IMPACTS, updateKinds: UPDATE_KINDS })
 })
 
 const listQuery = paginationQuery.extend({
