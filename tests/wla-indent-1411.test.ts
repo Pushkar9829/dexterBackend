@@ -5,6 +5,8 @@ import { P, api, auth, useSeededDb } from './helpers.js'
 import { FR, loginAll, prepareSites, type Tokens } from './operations-a.fixtures.js'
 import { OpsPermission } from '../src/modules/rbac/model.js'
 import { defaultOpsMatrix } from '../src/modules/rbac/defaults.js'
+import { financeModel } from '../src/modules/finance/engine.js'
+import { Franchise } from '../src/modules/franchises/model.js'
 
 useSeededDb()
 
@@ -14,6 +16,9 @@ let s: Awaited<ReturnType<typeof prepareSites>>
 beforeAll(async () => {
   s = await prepareSites()
   t = await loginAll()
+  // 17.12.2026 columns: Mobile = franchise contact mobile; Branch / Sol ID = the site's Axis Indent account mapping
+  await Franchise.updateOne({ frId: FR }, { $set: { contactMobile: '9876500017' } })
+  await financeModel('settlement-mappings').collection.insertOne({ recordId: 'SAM-T1712', siteId: s.ffmSite, atmId: s.ffm, frId: FR, status: 'Approved', version: 1, data: { mappingType: 'Axis Indent', branchSolId: '4417', addressShortName: 'Hazratganj', effectiveDate: '2026-12-01' }, createdAt: new Date(), updatedAt: new Date() })
 })
 
 describe('WLA Indent', () => {
@@ -21,10 +26,10 @@ describe('WLA Indent', () => {
   it('looks up the ATM and saves a draft with denominations (amount = notes total)', async () => {
     const look = await api().get(`${P}/wla-indents/lookup/${s.ffm}`).set(auth(t.ops))
     expect(look.status).toBe(200)
-    expect(look.body).toMatchObject({ atmId: s.ffm, frId: FR, wla: 'HPY' })
+    expect(look.body).toMatchObject({ atmId: s.ffm, frId: FR, wla: 'HPY', frMobile: '9876500017', branch: 'Hazratganj', solId: '4417', openIndent: null })
     const a = await api().post(`${P}/wla-indents`).set(auth(t.ops)).send({ atmOrSite: s.ffm.toLowerCase(), indentDate: DAY, denominations: { d100: 10, d200: 5, d500: 20 }, remarks: 'Weekend load' })
     expect(a.status).toBe(201)
-    expect(a.body).toMatchObject({ atmId: s.ffm, status: 'Draft', indentAmountPaise: (1000 + 1000 + 10000) * 100, wla: 'HPY', indentDate: DAY })
+    expect(a.body).toMatchObject({ atmId: s.ffm, status: 'Draft', indentAmountPaise: (1000 + 1000 + 10000) * 100, wla: 'HPY', indentDate: DAY, frMobile: '9876500017', branch: 'Hazratganj', solId: '4417' })
     expect(a.body.indentId).toMatch(/^WIND/)
     expect(a.body.requestedBy).toBeTruthy()
     id = a.body.indentId
@@ -35,13 +40,29 @@ describe('WLA Indent', () => {
     expect((await api().post(`${P}/wla-indents`).set(auth(t.ops)).send({ atmOrSite: 'NOPE0001', indentAmountPaise: 100 })).body.error.code).toBe('SITE_NOT_FOUND')
   })
 
+  it('edit by ATM ID: the lookup names the open indent and /open/:atm returns it with the FR mobile / branch / Sol ID', async () => {
+    expect((await api().get(`${P}/wla-indents/lookup/${s.ffm}`).set(auth(t.ops))).body.openIndent).toMatchObject({ indentId: id, status: 'Draft' })
+    const o = await api().get(`${P}/wla-indents/open/${s.ffm.toLowerCase()}`).set(auth(t.ops))
+    expect(o.status).toBe(200)
+    expect(o.body).toMatchObject({ indentId: id, atmId: s.ffm, editable: true, frMobile: '9876500017', branch: 'Hazratganj', solId: '4417' })
+    expect((await api().get(`${P}/wla-indents/open/${s.ncr}`).set(auth(t.ops))).status).toBe(404)
+  })
+
   it('edits the draft (history kept), then submit → Raised; raised indents are not edited', async () => {
     const e = await api().patch(`${P}/wla-indents/${id}`).set(auth(t.ops)).send({ denominations: { d100: 0, d200: 0, d500: 40 }, referenceNo: 'HPY/IND/77' })
     expect(e.status).toBe(200)
     expect(e.body).toMatchObject({ indentAmountPaise: 2000000, referenceNo: 'HPY/IND/77' })
+    // revise is for Raised indents only
+    expect((await api().post(`${P}/wla-indents/${id}/revise`).set(auth(t.ops)).send({ revisedRequestedAmountPaise: 1_900_000 })).body.error.code).toBe('INVALID_STATE')
     const sub = await api().post(`${P}/wla-indents/${id}/submit`).set(auth(t.ops))
     expect(sub.status).toBe(200)
     expect(sub.body.status).toBe('Raised')
+    // Revised Requested Amount on the Raised indent (Create right; Finance cannot)
+    expect((await api().post(`${P}/wla-indents/${id}/revise`).set(auth(t.finance)).send({ revisedRequestedAmountPaise: 1_900_000 })).status).toBe(403)
+    const rv = await api().post(`${P}/wla-indents/${id}/revise`).set(auth(t.ops)).send({ revisedRequestedAmountPaise: 1_900_000 })
+    expect(rv.status).toBe(200)
+    expect(rv.body).toMatchObject({ status: 'Raised', revisedRequestedAmountPaise: 1_900_000 })
+    expect((await api().get(`${P}/wla-indents/open/${s.ffm}`).set(auth(t.ops))).body).toMatchObject({ indentId: id, status: 'Raised', editable: false })
     expect((await api().patch(`${P}/wla-indents/${id}`).set(auth(t.ops)).send({ remarks: 'x' })).body.error.code).toBe('INVALID_STATE')
     const one = await api().get(`${P}/wla-indents/${id}`).set(auth(t.finance))
     expect(one.body.history.map((h: any) => h.text)).toEqual(expect.arrayContaining([expect.stringContaining('Edited'), expect.stringContaining('Submitted')]))
@@ -74,6 +95,8 @@ describe('WLA Indent', () => {
   it('Operations issues (≤ indent) and records the withdrawal (≤ issued); CBR reference lists it', async () => {
     expect((await api().post(`${P}/wla-indents/${id}/issue`).set(auth(t.crm)).send({ issuedAmountPaise: 100 })).status).toBe(403)
     expect((await api().post(`${P}/wla-indents/${id}/issue`).set(auth(t.ops)).send({ issuedAmountPaise: 9_000_000 })).body.error.code).toBe('ISSUED_ABOVE_INDENT')
+    // capped by the revised requested amount (₹19,000) when one is set
+    expect((await api().post(`${P}/wla-indents/${id}/issue`).set(auth(t.ops)).send({ issuedAmountPaise: 1_950_000 })).body.error.code).toBe('ISSUED_ABOVE_INDENT')
     const is = await api().post(`${P}/wla-indents/${id}/issue`).set(auth(t.ops)).send({ issuedAmountPaise: 1_800_000, issuedDate: '2026-12-11' })
     expect(is.status).toBe(200)
     expect(is.body).toMatchObject({ status: 'Issued', issuedAmountPaise: 1_800_000, issuedDate: '2026-12-11' })
@@ -95,10 +118,17 @@ describe('WLA Indent', () => {
     expect(l.body.tiles.issuedPaise).toBe(1_800_000)
     expect((await api().get(`${P}/wla-indents?status=Withdrawn`).set(auth(t.finance))).body.items.map((r: any) => r.indentId)).toEqual([id])
     expect((await api().get(`${P}/wla-indents?q=HPY%2FIND`).set(auth(t.finance))).body.total).toBe(1)
-    const csv = await api().get(`${P}/wla-indents/export?format=csv`).set(auth(t.ops))
+    // ATM ID search box (prefix)
+    expect((await api().get(`${P}/wla-indents?atmId=${s.ffm.slice(0, -1).toLowerCase()}`).set(auth(t.finance))).body.items.map((r: any) => r.atmId)).toEqual([s.ffm])
+    // rows saved without the 17.12.2026 fields get them filled for display
+    await (await import('../src/modules/wlaindent/model.js')).WlaIndent.updateOne({ indentId: id }, { $unset: { frMobile: 1, branch: 1, solId: 1 } })
+    expect((await api().get(`${P}/wla-indents?atmId=${s.ffm}`).set(auth(t.finance))).body.items[0]).toMatchObject({ frMobile: '9876500017', branch: 'Hazratganj', solId: '4417' })
+    const csv = await api().get(`${P}/wla-indents/export?format=csv&atmId=${s.ffm}`).set(auth(t.ops))
     expect(csv.status).toBe(200)
-    expect(csv.text.split('\r\n')[0]).toBe('S.N.,Indent No.,Indent Date,ATM ID,Site ID,FR Name,WLA,Indent Amount (₹),₹100 notes,₹200 notes,₹500 notes,Requested By,Status,Issued Amount (₹),Issued Date,Withdrawn Amount (₹),Reference No.,Remarks')
-    expect(csv.text).toContain(',20000,0,0,40,')
+    expect(csv.headers['content-disposition']).toContain('axis-indents-')
+    expect(csv.text.split('\r\n')[0]).toBe('S.N.,Indent Date,ATM ID,FR Name,Mobile,Indent Amount,Revised Requested Amount,Revised Issued Amount,Indent Withdrawn Amount,Status,Branch,Sol ID')
+    expect(csv.text).toContain(`,${s.ffm},`)
+    expect(csv.text).toContain(',9876500017,20000,19000,18000,5000,Withdrawn,Hazratganj,4417')
     const xlsx = await api().get(`${P}/wla-indents/export?format=xlsx`).set(auth(t.ops)).buffer(true)
     expect(xlsx.headers['content-type']).toContain('spreadsheetml')
 

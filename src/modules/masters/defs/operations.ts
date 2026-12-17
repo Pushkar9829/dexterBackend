@@ -105,7 +105,7 @@ export const OPERATIONS_DEFS: MasterDef[] = [
     key: 'wlaOperators',
     title: 'WLA operators',
     section: 'operations',
-    module: 'WLA indent',
+    module: 'Axis indent',
     description: 'White-label ATM operator of an indent. "HPY" is the code default (DEFAULT_WLA).',
     lockedCodes: ['HPY'],
     seed: [{ value: 'HPY', label: 'HPY', description: 'Hitachi Payment Services', locked: true }],

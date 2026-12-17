@@ -194,7 +194,7 @@ export const CHAIN_DEFS: ChainDef[] = [
     key: 'ops.wla-indent.indent',
     section: 'operations',
     module: 'ops.wla-indent',
-    label: 'WLA indent',
+    label: 'Axis indent',
     description: 'Raise → review (advisory) → approve → issue / withdraw.',
     amount: 'indentAmountPaise',
     staffOnly: true,

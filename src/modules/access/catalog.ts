@@ -162,7 +162,7 @@ export const CATALOG: CatalogModule[] = [
   ops('ops.routine-eod', 'operations', 'Routine EOD (overview, CRM EOD)', 'Routine EOD', ['/operations/eod', '/operations/eod/overview', '/operations/eod/crm'], undefined, ['web', 'franchiseApp']),
   ops('ops.cash-audit-eod', 'operations', 'Cash audit EOD', 'Cash Audit EOD', undefined, undefined, ['web', 'franchiseApp']),
   ops('ops.monthly-eod', 'operations', 'Monthly EOD', 'Monthly EOD', ['/operations/eod/monthly'], undefined, ['web', 'franchiseApp']),
-  ops('ops.wla-indent', 'operations', 'WLA Indent', 'WLA Indent', ['/operations/wla-indent']),
+  ops('ops.wla-indent', 'operations', 'Axis Indent', 'WLA Indent', ['/operations/wla-indent']), // label renamed 17.12.2026 (was WLA Indent); key + legacy matrix module unchanged
   ops('ops.txn-data', 'operations', 'Transaction data', 'Transaction Data', ['/operations/txn-data'], undefined, ['web', 'franchiseApp']),
   ops('ops.wla-statement', 'operations', 'WLA statements', 'WLA Statement', ['/operations/wla-statement'], undefined, ['web', 'franchiseApp']),
   ops('ops.tds-letter', 'operations', 'TDS letters', 'TDS Letter', ['/operations/tds'], undefined, ['web', 'franchiseApp']),

@@ -1,5 +1,7 @@
-// WLA Indent (client spec "Final Draft for Web CRM – 14.11.2026", Operations): cash indent requests to the WLA (white-label
-// ATM operator) per ATM and Indent Date, with the 100 / 200 / 500 note counts. Lifecycle (Save → View → Submit):
+// Axis Indent — shown as "WLA Indent" until the client renamed it (UAT WhatsApp 17.12.2026: "WLA Indent ka name badal kar
+// Axis Indent hoga"). Internal keys stay: collection wla_indents, API /wla-indents, Operations matrix module 'WLA Indent',
+// access key ops.wla-indent. Client spec "Final Draft for Web CRM – 14.11.2026", Operations: cash indent requests per ATM
+// and Indent Date, with the 100 / 200 / 500 note counts. Lifecycle (Save → View → Submit):
 //   Draft ──submit──▶ Raised ──approve──▶ Approved ──issue──▶ Issued ──withdraw──▶ Withdrawn
 //             ▲          └──reject──▶ Rejected ──edit──┘ (back to Draft)
 // Every change is kept in the row history (who / when / what) and audited.
@@ -21,12 +23,20 @@ export type WlaIndentDoc = {
   siteId: string
   frId: string
   franchiseeName: string
+  /** FR mobile (franchise contact mobile) — snapshot taken when the ATM is set (17.12.2026 list column "Mobile"). */
+  frMobile?: string
+  /** Bank branch / SOL ID of the site's Axis Indent account mapping (17.12.2026 list columns "Branch", "Sol ID"). */
+  branch?: string
+  solId?: string
   siteType: string
   wla: string
   indentAmountPaise: number
+  /** "Revised Requested Amount" (17.12.2026): a revised ask after the indent was raised; issue is capped by it when set. */
+  revisedRequestedAmountPaise?: number
   denominations: Denominations
   requestedBy: string
   status: IndentStatus
+  /** Shown as "Revised Issued Amount" (17.12.2026). */
   issuedAmountPaise?: number
   issuedDate?: string
   withdrawnAmountPaise?: number
@@ -58,9 +68,13 @@ const WlaIndentSchema = new Schema<WlaIndentDoc>(
     siteId: String,
     frId: { type: String, index: true },
     franchiseeName: String,
+    frMobile: String,
+    branch: String,
+    solId: String,
     siteType: String,
     wla: { type: String, default: DEFAULT_WLA, index: true },
     indentAmountPaise: { type: Number, required: true },
+    revisedRequestedAmountPaise: Number,
     denominations: { _id: false, d100: { type: Number, default: 0 }, d200: { type: Number, default: 0 }, d500: { type: Number, default: 0 } },
     requestedBy: { type: String, default: '' },
     status: { type: String, enum: INDENT_STATUSES, default: 'Draft', index: true },

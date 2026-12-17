@@ -59,7 +59,7 @@ const D = {
   cbr: { name: 'CBR', check: ops('CBR') },
   cashLoading: { name: 'Cash Loading', check: ops('Cash Loading') },
   alf: { name: 'ALF', check: ops('ALF') },
-  wlaIndent: { name: 'WLA Indent', check: ops('WLA Indent') }, // client spec 14.11.2026 WLA Indent documents
+  wlaIndent: { name: 'Axis Indent', check: ops('WLA Indent') }, // client spec 14.11.2026 WLA Indent documents (shown as Axis Indent since 17.12.2026)
   txn: { name: 'Transaction Data', check: ops('Transaction Data') },
   rpRolls: { name: 'RP Rolls', check: any(ops('MIS & Reports'), key('system.rp-roll-documents', 'Download')) },
   privacy: { name: 'Privacy (DPDP)', check: key('privacy.grievances', 'View') }, // privacy officers
