@@ -7,7 +7,7 @@
 //  - validation, Super-Admin-only edits, versions + rollback
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { CHAIN_DEFS, defaultSteps } from '../src/modules/access/chainCatalog.js'
-import { assertChainStep, chainStep, invalidateChainCache, stepEligible } from '../src/modules/access/chains.js'
+import { assertChainStep, chainStep, defaultStepsOf, invalidateChainCache, legacyRoleLists, stepEligible } from '../src/modules/access/chains.js'
 import { invalidateAccessCache } from '../src/modules/access/engine.js'
 import { ownFranchiseOnly } from '../src/modules/access/enforce.js'
 import { legacyCan } from '../src/modules/access/legacy.js'
@@ -43,8 +43,10 @@ afterAll(async () => {
 describe('chain registry + defaults', () => {
   it('every wired chain is seeded insert-only with the default steps', async () => {
     const docs = await AccessChain.find().lean()
-    expect(docs.map((d) => d.key).sort()).toEqual(CHAIN_DEFS.map((d) => d.key).sort())
-    for (const d of CHAIN_DEFS) expect(docs.find((x) => x.key === d.key)!.steps).toEqual(defaultSteps(d))
+    // the Finance approval chain / PVC policy chains are not seeded: they follow their own stores (approval-chains.md §6)
+    const seeded = CHAIN_DEFS.filter((d) => !d.legacyRoles)
+    expect(docs.map((d) => d.key).sort()).toEqual(seeded.map((d) => d.key).sort())
+    for (const d of seeded) expect(docs.find((x) => x.key === d.key)!.steps).toEqual(defaultSteps(d))
     const r = await api().get(`${P}/access/chains`).set(auth(t.admin))
     expect(r.status).toBe(200)
     expect(r.body.items.length).toBe(CHAIN_DEFS.length)
@@ -58,11 +60,12 @@ describe('chain registry + defaults', () => {
     const mismatches: string[] = []
     let n = 0
     for (const def of CHAIN_DEFS) {
-      for (const step of defaultSteps(def)) {
+      const lists = await legacyRoleLists(def)
+      for (const step of await defaultStepsOf(def)) {
         const bind = def.bindings.find((b) => b.step === step.step)!
         for (const u of users) {
           const who = { userId: u.userId, role: u.role, employeeId: u.employeeId, franchiseId: u.franchiseId }
-          let legacy = false
+          let legacy = !!lists?.[step.step]?.includes(u.role) // Finance approval chain / PVC policy: the stored role list
           for (const a of bind.alternatively) if (await legacyCan(u, a.key, a.action as AccessAction)) legacy = true
           if (legacy && bind.ceiling) legacy = await legacyCan(u, 'identity.baseline-actions', bind.ceiling as AccessAction)
           if (def.staffOnly && u.role === 'Franchisee') legacy = false

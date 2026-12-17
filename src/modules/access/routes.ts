@@ -14,7 +14,7 @@ import { can, effectivePermissions, userAccessOf } from './engine.js'
 import { ACCESS_DATA_SCOPES, AccessGrant, AccessRole, AccessShadowLog, AccessUser, AccessVersion, ENGINE_MODES } from './model.js'
 import * as store from './store.js'
 import { CHAIN_DEFS, defaultSteps } from './chainCatalog.js'
-import { chainsOf, getChain, previewChain, signoffsOf } from './chains.js'
+import { chainsOf, defaultStepsOf, getChain, previewChain, signoffsOf } from './chains.js'
 import { AccessChain } from './model.js'
 import * as sa from './superAdmin.js'
 
@@ -130,7 +130,9 @@ accessRouter.get('/chains', async (_req, res) => {
   const items = []
   for (const def of CHAIN_DEFS) {
     const d = docs.get(def.key)
-    items.push({ ...def, steps: await getChain(def.key), defaults: defaultSteps(def), updatedBy: d?.updatedBy, updatedAt: d?.updatedAt })
+    // legacyRoles chains: default = the stored Finance approval chain / PVC policy roles; `followsStore` until saved here
+    const defaults = def.legacyRoles ? await defaultStepsOf(def) : defaultSteps(def)
+    items.push({ ...def, steps: await getChain(def.key), defaults, followsStore: !!def.legacyRoles && !d, updatedBy: d?.updatedBy, updatedAt: d?.updatedAt })
   }
   res.json({ items })
 })

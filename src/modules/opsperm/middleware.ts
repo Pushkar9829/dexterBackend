@@ -32,6 +32,12 @@ export async function assertOps(req: Request, module: OpsModule, ...actions: Ops
   throw forbidden(`Your Operations role cannot ${actions.join(' / ').toLowerCase()} in ${module}.`, 'OPS_FORBIDDEN', { module, actions })
 }
 
+/** Today's Operations-matrix answer WITHOUT the flag (legacy rule of a requireAppAccess guard): any of `actions`. */
+export async function opsLegacyAny(a: NonNullable<Request['auth']>, module: OpsModule, ...actions: OpsAction[]) {
+  for (const act of actions) if (await opsAllowed({ role: a.role, employeeId: a.employeeId }, module, act)) return true
+  return false
+}
+
 export async function hasOps(req: Request, module: OpsModule, action: OpsAction) {
   const a = req.auth
   return !!a && opsDecision(a, module, action)

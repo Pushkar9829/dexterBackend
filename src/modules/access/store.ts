@@ -10,7 +10,7 @@ import { audit } from '../audit/service.js'
 import { RBAC_TO_OPS, type OpsModule, type OpsRole } from '../rbac/defaults.js'
 import { User } from '../users/model.js'
 import { CATALOG, MANAGE_PERMISSIONS, catalogModule, type AccessAction } from './catalog.js'
-import { chainsSnapshot, ensureChains, invalidateChainCache, restoreChains, validateSteps, type StepInput } from './chains.js'
+import { chainsSnapshot, defaultStepsOf, ensureChains, invalidateChainCache, restoreChains, sameSteps, validateSteps, type StepInput } from './chains.js'
 import { chainDef } from './chainCatalog.js'
 import { invalidateAccessCache } from './engine.js'
 import { deriveRoleGrants, deriveUserAccess, loadLegacyState, mapDataScope, opsRoleKey, projectRoleKey, systemRoleDocs, type LegacyState } from './legacy.js'
@@ -395,8 +395,12 @@ export async function removeUserOverride(mgr: Manager, userId: string, id: strin
 export async function setChain(mgr: Manager, key: string, steps: StepInput[], reason: string) {
   if (!chainDef(key)) throw notFound(`Approval chain ${key}`)
   const clean = await validateSteps(key, steps)
+  const def = chainDef(key)!
+  // a legacyRoles chain (Finance approval chain, PVC policy) saved unchanged from its default = follow the store again
+  const follow = !!def.legacyRoles && sameSteps(clean, await defaultStepsOf(def))
   return withTransaction(async () => {
-    await AccessChain.updateOne({ key }, { $set: { steps: clean, updatedBy: mgr.name } }, { upsert: true, ...sess() })
+    if (follow) await AccessChain.deleteOne({ key }, sess())
+    else await AccessChain.updateOne({ key }, { $set: { steps: clean, updatedBy: mgr.name } }, { upsert: true, ...sess() })
     invalidateChainCache()
     const v = await recordVersion('chains', `${chainDef(key)!.label}: ${reason}`)
     invalidateChainCache()

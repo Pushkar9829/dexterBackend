@@ -26,8 +26,8 @@ Paths relative to `src/modules/`. "MC" = maker-checker check in the workflow cod
 | Outward dak | dispatch → admin approval `Postal / Courier · Control` (`courier/routes.ts`) | approver ≠ dispatcher | **`ops.postal.outward` — wired** (multi-sign) |
 | HRMS expense claim | Senior → HR → Admin (`hr.expense-admin-stage`) → Finance (`hr.expense-finance-stage`); route `HRMS · Approve` (`hrms/service.ts decideClaim`) | claimant never signs; one person one stage | **`hr.expenses.claim` — wired** (each stage = a step; the HRMS · Approve route guard stays) |
 | Monthly payout batch | submit `finance.payouts · Edit` → approve / reject `Approve` → release `Approve` (+ baseline right) (`payout/monthly/routes.ts`) | checker ≠ maker / submitter | **`finance.payouts.batch` — wired** (multi-sign on approve) |
-| Finance registers (SD, CLF, GST two-stage; others single-stage) | submit → verify (`finance_approval_chain.verify` roles) → approve (`…approve` roles) (`finance/approvalChain.ts`, `finance/engine.ts`) | yes | **left on its own chain** — already a stage-role list stored as data with its own editor (`finance.approval-chain · Edit`), used by 10 registers + SD refunds. Moving it would duplicate the data; next step: read its stage lists from `access_chains` |
-| PVC certificates | submit → verify → approve; override (`legal/pvcService.ts assertRole`, policy roles stored as data) | yes | **left on its own policy** — `legal.pvc-policy · Edit` edits it; same reason as above |
+| Finance registers (SD, CLF, GST two-stage; others single-stage) | submit → verify (`finance_approval_chain.verify` roles) → approve (`…approve` roles); SD refund approve = approve roles (`finance/approvalChain.ts assertStageRole`, `finance/engine.ts`, `finance/sd/index.ts`) | yes | **`finance.approval.security-deposits`, `finance.approval.clf`, `finance.approval.gst-invoices` — wired** (§6: default = the stored lists, read live) |
+| PVC certificates | submit → verify → approve; modification request (verifier or approver); override / waiver / revoke (`legal/pvcService.ts assertRole`, policy roles stored as data) | yes | **`legal.pvc.policy` — wired** (Verify / Approve / Override; modify = Verify \| Approve; §6) |
 | Payout adjustments | add → decide; above `PAYOUT_ADJ_ADMIN_THRESHOLD_PAISE` needs `finance.payout-large-adjustment` (`payout/monthly/service.ts`) | yes | left on phase-4 keys (the threshold is env-configured; the line-level decision has no batch-level record hook) |
 | Payout business model (BM sites, site changes, BM expenses; auto-approval limit from payout rules) | `canApprove` (`payout/business/service.ts`) | yes | left on `finance.payouts · Approve` (phase 4); single-decision approvals |
 | Onboarding / KYC / LOI | application status (`Onboarding · Edit/Approve`), KYC review / decision, legal document review (`Legal · Approve`) | yes | left on module rights (phase 4): single approver, the status machine is document-driven (KYC must be approved first) |
@@ -120,24 +120,65 @@ before phase 5 = the defaults).
   `ACCESS_CHAIN_STEP_DUE` (Setup › Workflow › E-mail templates, "Approval chain – sign-off due"; inserted insert-only by
   `ensureChains` and on first use; never picked by `emitWorkflow`). Template switched off → in-app only. Recipients
   without an e-mail address → in-app only.
-* **Frontend**: buttons of the 17 chains use `canChain`; the 9 multi-sign screens (CBR, Cash Loading, ALF, field
+* **Frontend**: buttons of the 17 chains use `canChain` (since §6 also the Finance two-stage stages and the PVC steps); the 9 multi-sign screens (CBR, Cash Loading, ALF, field
   dispute, chargeback, WLA indent, outward dak, site closure, payout batch) treat a 202 as "recorded" (info toast,
   record re-read) and show the collected sign-offs (`v2/src/shell/ChainSignoffs.tsx`). `api()` throws a 202
   `pendingApproval` body as `PendingApprovalError`, so no store caches it as a record. Single-sign chains (EOD,
   monthly EOD, forecasting, complaints, penalty, HR expense stages) never answer 202.
 
-## 6. Not done / decisions
+## 6. Finance approval chain and PVC policy as approval chains (follow-up, 2026-12-17)
 
-* **Finance approval chain and PVC policy stay on their own stores** (decision, phase 6). Not moved into
-  `access_chains` because it is not clean: (1) they are not flag-aware — their role lists apply in every engine mode
-  today, so reading them from `access_chains` would either change legacy behaviour or need a second copy per mode;
-  (2) they hold login-role names only and check `currentActor().role` in service code (`finance/approvalChain.ts
-  assertStageRole`, `legal/pvcService.ts assertRole`) for 10 registers + SD refunds and 4 PVC actions with their own
-  audit trail, editors (`finance.approval-chain · Edit`, `legal.pvc-policy · Edit`) and no versioning in
-  `access_versions`; (3) a shared store would make two editors write the same data with different validation.
-  Next step when wanted: register `finance.<register>.two-stage` / `legal.pvc.case` chains whose default steps are
-  generated from the stored lists at migration, switch `assertStageRole` / `assertRole` to `assertChainStep` (flag-
-  aware, legacy = today's list), and make the two editors open the chain editor.
+Earlier decision (phase 6) was to leave both on their own stores. They are now chains, **without changing legacy
+behaviour and without copying the data**:
+
+| Chain | Bindings | Today's rule (= legacy check, unchanged) | Callers |
+|---|---|---|---|
+| `finance.approval.security-deposits` / `.clf` / `.gst-invoices` | `Verify` (Finance verification), `Approve` (final approval) | `finance_approval_chain.<register>.verify / .approve` (login roles; default Finance Team / Super Admin, Admin) | `assertStageRole` in verify / approve / reject of the three two-stage registers + SD refund approve; `GET /finance/approvals` `canAct` (`stageAllowed`) |
+| `legal.pvc.policy` | `Verify` (start / verify / reject), `Approve` (final approval), `Override` (override / waiver grant, revoke) | PVC policy `verifierRoles`, `approverRoles`, `overrideRoles`; a modification request = verifier ∪ approver | `assertRole` in `pvcService.ts` (modify = bindings `Verify \| Approve`) |
+
+* **Registry** (`chainCatalog.ts`): the defs carry `legacyRoles` (`{ store: 'finance.approval-chain', register }` /
+  `{ store: 'legal.pvc-policy' }`). Bindings have no `alternatively` (the rule is a role list), maker-checker built in
+  on Verify / Approve (the services' own submitter / verifier / approver checks stay in every mode), single-sign (the
+  services decide without a chain record; no thresholds, no 202).
+* **Defaults = the stored lists, read live** (`chains.ts legacyRoleLists` / `defaultStepsOf`): Verify roleKeys =
+  `verify` (or `verifierRoles`), Approve = `approve` (`approverRoles`), Override = `overrideRoles` (login role keys =
+  role names). These chains are **not seeded** into `access_chains`; without a stored document the chain *follows its
+  store* (`GET /access/chains` → `followsStore: true`, UI badge "follows Finance" / "follows PVC policy"). So in every
+  mode, with nothing saved, the chain answer equals today's stored list (tests: parity for every seeded user ×
+  register / PVC × stage, `assertStageRole` outcomes identical in legacy and new).
+* **Super Admin rule**: on these chains the Super Admin acts only when listed (as today — Finance verification is
+  Finance Team by default, PVC verification Legal Team). `stepEligible` skips the Super Admin bypass for `legacyRoles`
+  chains; `/access/me chains` and the UI's `canChain` follow (the UI no longer short-cuts the Super Admin when the
+  server sent a row).
+* **Flag**: `assertStageRole` / `assertRole` call `assertChainStep(actor, chainKey, binding, legacy)`, `legacy` = the
+  old check verbatim (same messages and codes `APPROVAL_STAGE` / `PVC_ROLE`). legacy → the stored list decides; shadow
+  → the stored list decides, a disagreement with the chain is logged as `chain:finance.approval.<register>` /
+  `chain:legal.pvc.policy`; new → the chain decides (`CHAIN_STEP_FORBIDDEN`). Finance's `System` actor still passes.
+* **Editing in Access control** (Super Admin, `PUT /access/chains/:key` with a reason): stores the document → the
+  chain no longer follows the store and decides in `new` mode only. Saving the unchanged default ("Defaults" button)
+  deletes the document = follow the store again. Versions: a save is a `chains` version (diff `type: 'chain'`);
+  rollback to a version in which the chain was not stored deletes the document (follows the store again).
+* **Old editors — decision: read-only with a link in `new`, unchanged in legacy / shadow** (no write-through).
+  Write-through was rejected: it would overwrite whatever the Super Admin configured in the chain (extra roles,
+  alternatives, notify) from a role-list screen with less information, and two editors would write the same data. With
+  the chosen design there is one source per mode: legacy / shadow → the old store (edited on its screen exactly as
+  before; the chain follows it while not saved, and the editor save clears the chain cache); new → the chain.
+  * Finance › Controls › Approval chain: `GET /finance/approval-chain` adds `engine`, `managedByAccessChains` and
+    per item `chainKey`; `PUT /finance/approval-chain/:key` answers **409 `CHAIN_MANAGED`** in `new` ("Managed in
+    Access control › Approval chains"). The card shows that link (`/governance/access?tab=chains&chain=…`) and the
+    stored lists read-only.
+  * Legal › PVC › Policy: `PUT /legal/pvc-compliance/policy` answers **409 `CHAIN_MANAGED`** in `new` only when the
+    body changes `verifierRoles` / `approverRoles` / `overrideRoles`; every other policy field stays editable. The
+    role checkboxes are read-only with the same link in `new`.
+* Switch-over note: before `new`, the Super Admin either leaves the chains following the stores (no change at all)
+  or saves them in Access control; in `shadow` the log shows exactly where a saved chain differs from the store.
+* Tests: `tests/access-franchise-app-chains.test.ts` (registry, not seeded, defaults = stored lists, parity, Super
+  Admin change effective in `new` only with shadow logging, CHAIN_MANAGED in `new` / editor working in legacy with
+  the chain following it, PVC override roles change, versions + rollback back to following, unchanged default keeps
+  following). `access-chains` / `access-rbac-phase6` include the four new chains in their parity checks.
+
+## 7. Not done / decisions
+
 * Payout adjustments, payout business model, onboarding / KYC / LOI, transfers / exits, single-decision requests: on
   phase-4 keys (see §1).
 * CBR / Cash Loading: correcting a franchise-submitted record before verification and the franchise's own submit keep

@@ -88,6 +88,24 @@ export function requireAnyAccess(pairs: [string, AccessAction][], d?: Deny) {
   }
 }
 
+/**
+ * Franchise-app write whose server rule today is NOT the key's catalogue legacy source (e.g. any franchise user may
+ * request RP rolls; the forecast / TXN entry accept Create or View Own) while the app shows the button on one
+ * catalogue `key · action`. The server checks that same key · action through the flag:
+ *   legacy → `legacyRule` (today's route rule, verbatim) · shadow → legacyRule, a disagreement with the engine is
+ *   logged · new → the engine's answer for key · action (the Super Admin's grants), exactly what the app asks.
+ */
+export function requireAppAccess(key: string, action: AccessAction, legacyRule: (req: Request) => boolean | Promise<boolean>, d?: Deny | ((req: Request) => Deny)) {
+  assertKey(key, action)
+  return async (req: Request, _res: Response, next: NextFunction) => {
+    const a = req.auth
+    if (!a) throw unauthorized()
+    const { decide } = await engine()
+    if (await decide(subj(a), key, action, await legacyRule(req), `${req.method} ${req.baseUrl}${req.route?.path ?? ''}`)) return next()
+    throw await denial(a, key, action, typeof d === 'function' ? d(req) : d)
+  }
+}
+
 /** Legacy role-list wording for the deny message (kept while the legacy rule decides). */
 export const limitedTo = (roles: string[], code = 'ROLE_REQUIRED'): Deny => ({ message: `This action is limited to ${roles.join(' / ')}.`, code, details: { roles } })
 

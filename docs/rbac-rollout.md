@@ -11,7 +11,9 @@ last full test pass: `test-report-rbac.md`.
   * `access_roles`, `access_grants`, `access_users` are derived from the legacy module rights, Operations matrix,
     functional roles and employee mappings — only missing documents / role·key pairs are inserted. Nothing is updated,
     nothing is deleted, no legacy collection is written.
-  * `access_chains`: the 17 approval chains with their default steps (= today's route guards and maker-checker).
+  * `access_chains`: the 17 approval chains with their default steps (= today's route guards and maker-checker). The
+    4 role-list chains (`finance.approval.*` ×3, `legal.pvc.policy`) are **not** inserted: they follow the stored
+    Finance approval chain / PVC policy role lists until the Super Admin saves them (`approval-chains.md` §6).
   * `email_templates` `ACCESS_CHAIN_STEP_DUE` (chain "sign-off due" e-mail), insert-only (an edited copy is kept).
   * A version is recorded in `access_versions` when something was inserted (the first one is the rollback point
     "Initial migration …").
@@ -25,7 +27,8 @@ Checks after the deploy (Super Admin, Identity & Access › Access control):
 
 1. Super Admin tab: exactly one Super Admin, no conflict banner; engine = **legacy**.
 2. Roles / Matrix tabs show the migrated grants; History shows the migration version.
-3. Approval chains tab: 17 chains, none marked "custom".
+3. Approval chains tab: 21 chains, none marked "custom"; the 3 Finance approval chains and the PVC policy chain show
+   "follows Finance" / "follows PVC policy" with the stored role lists.
 4. Server log has no `access model migration failed`.
 
 ## 2. Switch-over: legacy → shadow → new
@@ -45,7 +48,20 @@ user would LOSE access in `new` mode; `legacy: false, engine: true` = would GAIN
 editing grants / user roles / chains, then clear and watch again.
 
 In `new` mode the UI also follows the engine (`/access/me`): menus, page guards, buttons, and the approval buttons of
-the 17 chains (`canChain`), so a user approved through a chain role list sees the button.
+the 17 chains (`canChain`), so a user approved through a chain role list sees the button; the Finance two-stage and
+PVC buttons follow `finance.approval.*` / `legal.pvc.policy`. The old Finance approval-chain and PVC-policy role
+editors become read-only with a link "Managed in Access control › Approval chains" (server: 409 `CHAIN_MANAGED`).
+
+**Franchise app writes before `new`.** `POST /my/rp-rolls` (`ops.rp-rolls` · Request), `POST/PATCH
+/my/forecast/cash` (`ops.forecasting` · Create) and the franchise `POST /txn-data` (`ops.txn-data` · Create) now check
+the app button's key · action in `new` (legacy / shadow: today's rule — any franchise user for RP rolls, Operations
+matrix Create or View Own for forecast / TXN entry). The migrated Franchise grants do NOT include these (the legacy
+matrix gives Franchise only View Own on Forecasting / Transaction Data and nothing on MIS & Reports), so the shadow
+log shows `legacy: true, engine: false` for franchise users on these keys. If franchises should keep these actions,
+grant the Franchise role(s) `ops.rp-rolls` · Request, `ops.forecasting` · Create, `ops.txn-data` · Create before
+switching. Caution: `ops.txn-data` · Create is also the key of the CRM TXN edit / verify / return / import routes and
+`ops.forecasting` · Create of the staff forecast create (staff routes behind `blockFranchisee` are not affected; the
+`/txn-data` router is not franchise-blocked) — a later catalogue split (e.g. `ops.txn-entry`) would separate them.
 
 ## 3. Rollback
 
@@ -81,5 +97,5 @@ the 17 chains (`canChain`), so a user approved through a chain role list sees th
 8. Keep `legacy` as the instant way back (section 3).
 
 Not routed through the engine (unchanged in every mode, see `access-enforcement-inventory.md`): Super Admin
-protections, the workflows' own maker-checker checks, the finance two-stage approval chain and the PVC policy role
-lists (both still edited on their own screens — `approval-chains.md` §5).
+protections, the workflows' own maker-checker checks. The finance two-stage approval chain and the PVC policy role
+lists ARE routed since 2026-12-17 (approval chains following the stored lists — `approval-chains.md` §6).

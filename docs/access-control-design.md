@@ -297,8 +297,11 @@ error codes (and the old wording while the legacy rule decides; in `new` mode th
   Extra roles add permissions, never widen the scope.
 * File downloads: every domain is a list of catalogue keys of the owning module; security admins =
   `system.all-documents` · Download.
-* Kept hard-coded: the Super Admin rails (phase 1), maker-checker, workflow stage lists stored as data (finance
-  approval chain, PVC policy roles — editing them is gated by `finance.approval-chain` / `legal.pvc-policy`).
+* Kept hard-coded: the Super Admin rails (phase 1), maker-checker. Workflow stage lists stored as data (finance
+  approval chain, PVC policy roles) are approval chains since 2026-12-17 (§2.8, `approval-chains.md` §6).
+* Franchise-app writes whose route rule differed from the app's key (`/my/rp-rolls`, `/my/forecast/cash`, franchise
+  `POST /txn-data`) use `requireAppAccess(key, action, legacyRule)` (`enforce.ts`): legacy / shadow = today's rule,
+  new = the app button's key · action.
 
 ### 2.8 Phase 5 — configurable approval chains (`chains.ts`, `chainCatalog.ts`)
 
@@ -312,7 +315,8 @@ as `chain:<key>`; `new` → the chain decides, extra sign-offs answer **202** un
 maker-checker checks are kept in every mode. Chains are part of the version snapshot (diff `type: 'chain'`, version
 kind `chains`) and of rollback. 17 chains wired (CBR, cash loading, routine / cash-audit / monthly EOD, ALF, cash and
 ALF forecasts, failed-txn and chargeback disputes, complaints CRM check, penalty, site closure FNF, WLA indent, outward
-dak, HRMS expense, payout batch). Inventory, model, engine, what stays legacy and why: **`docs/approval-chains.md`**.
+dak, HRMS expense, payout batch) + 4 role-list chains (Finance approval chain per two-stage register, PVC policy) whose
+defaults are the stored lists, read live, not seeded. Inventory, model, engine, what stays legacy and why: **`docs/approval-chains.md`**.
 
 Full list (file:line → old rule → key): `docs/access-enforcement-inventory.md`. Tests: `tests/access-enforcement.test.ts`
 (data-scope + file-access parity for every seeded user; legacy vs new on DMS writes, security admin, a custom Penalty
@@ -323,8 +327,8 @@ approver, schedulers, payouts, data scope).
 `GET /access/me` returns `chains` (per chain and transition, for the current flag mode); the UI's `canChain` uses it
 in `new` mode for the approval buttons of the 17 chains. A 202 sign-off says who signs next; record pages list the
 collected sign-offs (`GET /access/chains/:key/signoffs/:refId`); due steps are e-mailed through the workflow mail path
-(template `ACCESS_CHAIN_STEP_DUE`, insert-only). Finance approval chain / PVC policy deliberately left on their own
-stores (reasons: `approval-chains.md` §6). Deploy / switch-over / rollback: **`docs/rbac-rollout.md`**. Test pass:
+(template `ACCESS_CHAIN_STEP_DUE`, insert-only). Finance approval chain / PVC policy are chains since 2026-12-17
+(`approval-chains.md` §6). Deploy / switch-over / rollback: **`docs/rbac-rollout.md`**. Test pass:
 **`docs/test-report-rbac.md`**.
 
 ## 3. API (`/access`)

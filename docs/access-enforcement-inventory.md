@@ -143,7 +143,7 @@ Extended: `finance.payouts` + Create / Edit [SA, Admin, Sub-Admin, Finance Team]
 |---|---|---|
 | users/service.ts:35, :91, :152, :171, :193, :214, :239; auth/service.ts:57; security/service.ts:103; access/superAdmin.ts | Super Admin uniqueness / cannot be edited, disabled, blocked, demoted or locked except by the Super Admin | phase-1 safety rails (hard-coded on purpose) |
 | `src/middleware/rbac.ts` `requireAccessReader`, access/superAdmin.ts `requirePermissionAdmin` | permission screens | phase-1 rails (Manage permissions) |
-| finance/approvalChain.ts:37 (`assertStageRole`), legal/pvcService.ts:433 (`assertRole`) | stage role lists **stored as data** (finance approval chain, PVC policy) | workflow configuration edited on their own screens; editing them is gated by `finance.approval-chain` / `legal.pvc-policy` |
+| finance/approvalChain.ts `assertStageRole`, legal/pvcService.ts `assertRole` | stage role lists **stored as data** (finance approval chain, PVC policy) | **moved 2026-12-17**: now approval chains `finance.approval.<register>` / `legal.pvc.policy` through `assertChainStep` (legacy = the stored list, verbatim; default chain = the stored list, read live) — `approval-chains.md` §6 |
 | hrms/service.ts, payout, nontxn, closure, franchises/requests, … `assertNotOwnRecord`, `assertChecker`, "already signed an earlier stage" | maker-checker | business rules (approver ≠ maker) |
 | auth/service.ts:32 `isField` | device-approval policy for field roles | authentication policy, not module access |
 | users/service.ts:41 | Franchisee user must have a franchiseId | data validation |
@@ -151,3 +151,24 @@ Extended: `finance.payouts` + Create / Edit [SA, Admin, Sub-Admin, Finance Team]
 | rbac/service.ts, opsperm/service.ts, projects/roles.ts `installCan` | the legacy engine itself | it is the legacy answer the flag compares against |
 | opsperm/routes.ts:38 | "what would the legacy matrix say" diagnostic | read-only tool of the legacy editor |
 | projects/service.ts:67, :90, :1013 | functional-role membership of an assignee | assignment validation (data) |
+
+## 7. Franchise-app writes aligned with the app's key · action (2026-12-17)
+
+The app (`rbac-fe/v2/src/mobile`, `useActionAccess`) shows these buttons on one catalogue key · action; the route rule
+was looser. Now `requireAppAccess(key, action, legacyRule)` (`access/enforce.ts`): legacy / shadow = today's rule
+verbatim (shadow logs `key · action` disagreements), new = the engine's key · action.
+
+| Route | Today's rule (= legacy) | Key · action (= the app button) |
+|---|---|---|
+| `POST /my/rp-rolls` (opsintel/rpSelf.ts) | any franchise user (the `/my` router admits franchise users only) | `ops.rp-rolls` · Request |
+| `POST /my/forecast/cash`, `PATCH /my/forecast/cash/:id` (forecast/routes.ts) | Operations matrix Forecasting Create or View Own | `ops.forecasting` · Create |
+| `POST /txn-data` as a franchise user (txndata/routes.ts `ENTRY`) | Operations matrix Transaction Data Create or View Own | `ops.txn-data` · Create |
+
+Scanned and already aligned (route guard = the app's key · action through `opsDecision`): `/my/cbr`,
+`/my/cash-loading` (+ `/daily` counters / upsert: CBR Create), `/my/alf` (ALF Request), `/my/eod` (Routine / Cash Audit
+EOD Submit), `/my/cash-submissions` (CBR / Cash Loading Create), franchise complaint raise / updates / reopen
+(Complaint Raise), failed-txn raise / submit (Raise \| Verify), chargeback evidence / communication (Respond \| Verify
+\| Process), WLA statement upload / withdraw (Upload \| Verify). Not governed by a catalogue key (own records,
+unchanged): `/my/finance`, `/my/gst`, `/my/legal`, `/my/installations`, `/my/broadcasts` read / ack, `/my/privacy`,
+`/my/pvc`, `/my/devices`. Reads left as they are: `GET /my/rp-rolls` (no check; the app screen needs `ops.rp-rolls` ·
+View / View Own in `new`), `GET /my/forecast/cash/suggest` (Forecasting Create or View Own).

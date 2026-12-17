@@ -12,6 +12,7 @@ import { conflict } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { audit } from '../audit/service.js'
+import { requireAppAccess } from '../access/enforce.js'
 import { RP_DELIVERY_STATUSES, RpRoll } from './model.js'
 import { assertOwnSite, franchiseName, frScope, hist, resolveSite, todayIso } from './shared.js'
 
@@ -30,7 +31,13 @@ const requestBody = z.object({
   rolls: z.number().int().min(1).max(50).default(1),
   note: z.string().trim().max(500).optional(),
 }).strict()
-rpSelfRouter.post('/', validate({ body: requestBody }), async (req, res) => {
+/**
+ * RBAC: the request checks the key · action the app shows the button on (ops.rp-rolls · Request) through the flag —
+ * legacy / shadow = today's rule (every franchise user; the /my router already admits franchise users only), new = the
+ * Super Admin's grant of ops.rp-rolls · Request.
+ */
+const RP_REQUEST = requireAppAccess('ops.rp-rolls', 'Request', () => true)
+rpSelfRouter.post('/', RP_REQUEST, validate({ body: requestBody }), async (req, res) => {
   const b = req.valid.body
   const out = await withTransaction(async () => {
     const s = await resolveSite(b.atmId)
