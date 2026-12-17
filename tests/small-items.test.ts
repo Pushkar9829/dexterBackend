@@ -40,7 +40,7 @@ describe('1. EOD controlled correction (approved / locked record)', () => {
   it('creates a new version with snapshots, corrections[], ledger update, workflow event + audit', async () => {
     const before = (await EodRecord.findOne({ eodId: id }).lean())!
     const newAmt = (before.cash!.amountPaise ?? 0) + 10_000
-    const r = await api().post(`${P}/eod/records/${id}/correct`).set(auth(t.admin)).send({ changes: { declaredCashPaise: before.declaredCashPaise + 1_000, slipNo: 'CS-CORR-1', cashAmountPaise: newAmt }, reason: 'Counter slip re-read with the bank' })
+    const r = await api().post(`${P}/eod/records/${id}/correct`).set(auth(t.admin)).send({ changes: { declaredCashPaise: (before.declaredCashPaise ?? 0) + 1_000, slipNo: 'CS-CORR-1', cashAmountPaise: newAmt }, reason: 'Counter slip re-read with the bank' })
     expect(r.status).toBe(200)
     expect(r.body).toMatchObject({ stage: 'Approved', status: 'Locked', version: 2 })
     expect(r.body.versions.map((v: any) => v.version)).toEqual([1, 2])

@@ -99,17 +99,46 @@ before phase 5 = the defaults).
 | `PUT /access/chains/:key {steps, reason}` | **Super Admin only** — one version per save |
 | `POST /access/versions/:v/rollback` | Super Admin (restores chains too) |
 
-## 5. Not done / follow-ups
+## 5. Phase 6 — chain-aware UI, 202 handling, notifications
 
-* The finance approval chain and the PVC policy keep their own stored role lists (see §1).
-* Frontend: the CBR / Cash Loading client shows the 202 "signed, waiting for the next approver" message (and does not
-  cache the body as a record). The other workflow screens (ALF, disputes, WLA indent, closure, outward dak, payout
-  batches) do not yet recognise the 202 body; an "awaiting second approval" badge there is a follow-up — only reachable
-  in `new` mode after the Super Admin adds an extra sign-off.
-* CBR / Cash Loading: correcting a franchise-submitted record before verification (`PATCH`, `Create | Verify`) and the
-  franchise's own submit keep their Operations guards (they are data entry, not chain steps).
-* E-mail delivery of chain notifications uses in-app notifications (with the address); routing them through the
-  workflow mail templates is a follow-up.
-* Frontend buttons keep their phase-4 checks (catalogue keys). In `new` mode a user who acts on a step only through a
-  chain role list (no catalogue grant) is accepted by the server but may not see the button; exposing the user's
-  chain steps in `/access/me` for the screens is the next step.
+* **`GET /access/me` → `chains`**: `{ [chainKey]: { [transition]: boolean } }` for the signed-in user, computed for the
+  flag mode (`chains.ts chainsOf`): `new` → the stored chain (`stepEligible`: role lists ∪ alternatively, own-franchise
+  and assigned-only rules); `legacy` / `shadow` → today's rule (the transition's route guard via `legacyCan`, payouts
+  baseline ceiling, Franchisee / Engineer rules) without shadow logging. With the default chains the answer is the
+  same in all three modes for every seeded user (test `access-rbac-phase6`). The frontend's `canChain(chainKey,
+  transition, legacy)` (rbac-fe `src/lib/access.ts`) uses it in `new` mode only; legacy / shadow keep the old checks.
+  Record rules (maker-checker, thresholds, sign-offs given) stay server-side.
+* **202 body**: `{ pendingApproval, chain, refId, signed[], next, nextWho[], remaining, message }`, message
+  `Your approval is recorded — waiting for "<next step>" (<roles / permissions>).`
+* **`GET /access/chains/:key/signoffs/:refId`** (any signed-in staff user who may view the chain's module or act on a
+  step; own-franchise users 403): per transition with stored signatures → `signed[]` and `waitingFor { label, who[] }`.
+  Empty when nothing is pending (always outside `new`; the last signer deletes the record). A stored round that the
+  record has left (returned / resubmitted) is still listed until the next sign-off overwrites it — the UI shows the
+  card only while the record is at the signing status.
+* **Notifications**: a due step (notify roles + L1–L5 of the signer's line, the signer excluded) is e-mailed through the
+  workflow mail path (`queueEmail`: email log, provider after commit, in-app notification per address) with template
+  `ACCESS_CHAIN_STEP_DUE` (Setup › Workflow › E-mail templates, "Approval chain – sign-off due"; inserted insert-only by
+  `ensureChains` and on first use; never picked by `emitWorkflow`). Template switched off → in-app only. Recipients
+  without an e-mail address → in-app only.
+* **Frontend**: buttons of the 17 chains use `canChain`; the 9 multi-sign screens (CBR, Cash Loading, ALF, field
+  dispute, chargeback, WLA indent, outward dak, site closure, payout batch) treat a 202 as "recorded" (info toast,
+  record re-read) and show the collected sign-offs (`v2/src/shell/ChainSignoffs.tsx`). `api()` throws a 202
+  `pendingApproval` body as `PendingApprovalError`, so no store caches it as a record. Single-sign chains (EOD,
+  monthly EOD, forecasting, complaints, penalty, HR expense stages) never answer 202.
+
+## 6. Not done / decisions
+
+* **Finance approval chain and PVC policy stay on their own stores** (decision, phase 6). Not moved into
+  `access_chains` because it is not clean: (1) they are not flag-aware — their role lists apply in every engine mode
+  today, so reading them from `access_chains` would either change legacy behaviour or need a second copy per mode;
+  (2) they hold login-role names only and check `currentActor().role` in service code (`finance/approvalChain.ts
+  assertStageRole`, `legal/pvcService.ts assertRole`) for 10 registers + SD refunds and 4 PVC actions with their own
+  audit trail, editors (`finance.approval-chain · Edit`, `legal.pvc-policy · Edit`) and no versioning in
+  `access_versions`; (3) a shared store would make two editors write the same data with different validation.
+  Next step when wanted: register `finance.<register>.two-stage` / `legal.pvc.case` chains whose default steps are
+  generated from the stored lists at migration, switch `assertStageRole` / `assertRole` to `assertChainStep` (flag-
+  aware, legacy = today's list), and make the two editors open the chain editor.
+* Payout adjustments, payout business model, onboarding / KYC / LOI, transfers / exits, single-decision requests: on
+  phase-4 keys (see §1).
+* CBR / Cash Loading: correcting a franchise-submitted record before verification and the franchise's own submit keep
+  their Operations guards (data entry, not chain steps).

@@ -14,7 +14,7 @@ import { can, effectivePermissions, userAccessOf } from './engine.js'
 import { ACCESS_DATA_SCOPES, AccessGrant, AccessRole, AccessShadowLog, AccessUser, AccessVersion, ENGINE_MODES } from './model.js'
 import * as store from './store.js'
 import { CHAIN_DEFS, defaultSteps } from './chainCatalog.js'
-import { getChain, previewChain } from './chains.js'
+import { chainsOf, getChain, previewChain, signoffsOf } from './chains.js'
 import { AccessChain } from './model.js'
 import * as sa from './superAdmin.js'
 
@@ -33,10 +33,31 @@ accessRouter.get('/catalog', (_req, res) => {
 })
 
 accessRouter.get('/me', async (req, res) => {
-  const { subj } = await subjectOf(req.auth!.userId)
+  const { user, subj } = await subjectOf(req.auth!.userId)
   const eff = await effectivePermissions(subj)
   const manager = await sa.managerOf(req.auth!)
-  res.json({ ...eff, canManagePermissions: !!manager, isSuperAdmin: !!manager?.isSuperAdmin })
+  // RBAC phase 6: approval-chain transitions this user may act on (chain-aware buttons), for the current flag mode
+  const chains = await chainsOf({ userId: user.userId, role: user.role, employeeId: user.employeeId, franchiseId: user.franchiseId, name: user.name })
+  res.json({ ...eff, chains, canManagePermissions: !!manager, isSuperAdmin: !!manager?.isSuperAdmin })
+})
+
+/**
+ * Sign-offs collected on a record of an approval chain (RBAC phase 6, record pages). Staff only (own-franchise users
+ * never see approver names): the Super Admin, anyone who may view the chain's module, or anyone who may act on a step.
+ */
+accessRouter.get('/chains/:key/signoffs/:refId', async (req, res) => {
+  const a = req.auth
+  if (!a) throw unauthorized()
+  const key = String(req.params.key)
+  const def = CHAIN_DEFS.find((d) => d.key === key)
+  if (!def) throw notFound(`Approval chain ${key}`)
+  if (a.role !== 'Super Admin') {
+    const { allowed, ownFranchiseOnly } = await import('./enforce.js')
+    if (await ownFranchiseOnly(a)) throw forbidden('Approval sign-offs are visible to staff only.', 'CHAIN_SIGNOFFS_FORBIDDEN')
+    const steps = (await chainsOf(a))[key] ?? {}
+    if (!Object.values(steps).some(Boolean) && !(await allowed(a, def.module, 'View', `GET /access/chains/${key}/signoffs`))) throw forbidden(`Your access does not include ${def.label}.`, 'CHAIN_SIGNOFFS_FORBIDDEN')
+  }
+  res.json(await signoffsOf(key, String(req.params.refId)))
 })
 
 /** Readers of the access configuration: Super Admin, holders of identity.roles View (Admin by default), permission managers. */

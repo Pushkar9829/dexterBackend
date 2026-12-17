@@ -66,8 +66,17 @@ export async function ensureChains(): Promise<number> {
     const r = await AccessChain.updateOne({ key }, { $setOnInsert: { key, steps, updatedBy: 'System migration' } }, { upsert: true })
     n += r.upsertedCount
   }
+  await ensureChainTemplate()
   invalidateChainCache()
   return n
+}
+
+/** Insert-only default of the "sign-off due" e-mail template (never overwrites an edited copy). */
+export async function ensureChainTemplate() {
+  const { EmailTemplate } = await import('../workflow/model.js')
+  const { chainStepDueTemplate } = await import('../workflow/templates.js')
+  const t = chainStepDueTemplate()
+  await EmailTemplate.updateOne({ code: t.code }, { $setOnInsert: { ...t, updatedBy: 'System migration' } }, { upsert: true })
 }
 
 /** Current chains for snapshots (versions). */
@@ -278,7 +287,9 @@ export function chainGuard(chainKey: string, binding: string | string[], ...lega
   }
 }
 
-export type SignoffResult = { proceed: true; signed: { label: string; name: string }[] } | { proceed: false; pending: { chain: string; signed: { label: string; name: string; at: Date }[]; next: string; remaining: number } }
+export type SignoffResult =
+  | { proceed: true; signed: { label: string; name: string }[] }
+  | { proceed: false; pending: { chain: string; refId: string; signed: { label: string; name: string; at: Date }[]; next: string; nextWho: string[]; remaining: number } }
 
 /**
  * Multi-sign bindings, called by the handler once the record is loaded and before the transition runs. Outside the
@@ -301,31 +312,132 @@ export async function chainSignoff(w: ChainWho | undefined, chainKey: string, bi
   await AccessChainSignoff.updateOne({ chainKey, refId: record.id, binding }, { $set: { round: record.round ?? '', signed } }, { upsert: true })
   const steps = await getChain(chainKey)
   const nextStep = steps[due.remaining[0]!.index]!
-  await notifyStep(chainKey, nextStep, record, w).catch((err) => logger.error({ err }, 'approval chain notification failed'))
-  return { proceed: false, pending: { chain: chainKey, signed, next: nextStep.label, remaining: due.remaining.length } }
+  const nextWho = await stepWho(nextStep)
+  await notifyStep(chainKey, nextStep, record, w, signed, nextWho).catch((err) => logger.error({ err }, 'approval chain notification failed'))
+  return { proceed: false, pending: { chain: chainKey, refId: record.id, signed, next: nextStep.label, nextWho, remaining: due.remaining.length } }
 }
 /** 202 body for a stored (not final) sign-off. */
-export const pendingBody = (r: Extract<SignoffResult, { proceed: false }>) => ({ pendingApproval: true, ...r.pending, message: `Signed. "${r.pending.next}" must sign before the transition runs.` })
+export const pendingBody = (r: Extract<SignoffResult, { proceed: false }>) => ({
+  pendingApproval: true,
+  ...r.pending,
+  message: `Your approval is recorded — waiting for "${r.pending.next}"${r.pending.nextWho.length ? ` (${r.pending.nextWho.join(', ')})` : ''}.`,
+})
 
-/** In-app notification (with the e-mail address) to the step's notify roles and L1–L5 of the signer's reporting line. */
-async function notifyStep(chainKey: string, s: ChainStep, record: ChainRecord, signer: ChainWho) {
+/** Who may sign a step, in words: role names, then "Module · Action" alternatives (202 bodies, sign-off card, e-mails). */
+export async function stepWho(s: ChainStep): Promise<string[]> {
+  const st = await loadState()
+  return [...s.roleKeys.map((k) => st.roles.get(k)?.name ?? k), ...s.alternatively.map((a) => `${catalogModule(a.key)?.label ?? a.key} · ${a.action}`)]
+}
+
+/**
+ * GET /access/me `chains`: per chain and transition, may the user act on some step of it? Computed for the flag mode:
+ * new → the Super Admin's chain (stepEligible: role lists ∪ alternatively, own-franchise / assigned-only rules);
+ * legacy / shadow → today's rule: the transition's route guard (legacyCan on its default catalogue key · action) and
+ * the legacy data-scope rules (Franchisee never on staff steps, Engineer never verifies complaints). No shadow logging
+ * here (it is a UI hint; the server decides each request). Record rules (maker-checker, thresholds) are not included.
+ */
+export async function chainsOf(w: ChainWho): Promise<Record<string, Record<string, boolean>>> {
+  const mode = await engineMode().catch(() => 'legacy' as const)
+  const out: Record<string, Record<string, boolean>> = {}
+  let who = w
+  if (mode === 'new' && w.ownFranchiseOnly === undefined) {
+    const { ownFranchiseOnly } = await import('./enforce.js')
+    who = { ...w, ownFranchiseOnly: await ownFranchiseOnly(w) }
+  }
+  const { legacyCan } = await import('./legacy.js')
+  for (const def of CHAIN_DEFS) {
+    const row: Record<string, boolean> = Object.fromEntries(def.bindings.map((x) => [x.step, false]))
+    if (mode === 'new') {
+      for (const st of await getChain(def.key)) if (!row[st.step] && (await stepEligible(who, def, st))) row[st.step] = true
+    } else if (w.role === 'Super Admin') {
+      for (const x of def.bindings) row[x.step] = true
+    } else if (!(def.staffOnly && w.role === 'Franchisee') && !(def.key === 'ops.complaints.crm-check' && w.role === 'Engineer')) {
+      const u = { role: w.role as Role, employeeId: w.employeeId }
+      for (const x of def.bindings) {
+        for (const a of x.alternatively) if (await legacyCan(u, a.key, a.action as AccessAction)) row[x.step] = true
+        // payouts: the legacy guard also needs the baseline (global) action right
+        if (row[x.step] && x.ceiling) row[x.step] = await legacyCan(u, 'identity.baseline-actions', x.ceiling as AccessAction)
+      }
+    }
+    out[def.key] = row
+  }
+  return out
+}
+
+/**
+ * Sign-offs collected on a record (GET /access/chains/:key/signoffs/:refId): per transition with stored signatures,
+ * who signed and the next step that must sign (with who may sign it). Empty when nothing is pending — always outside
+ * the new engine, and after the last signer ran the transition (the record is then deleted).
+ */
+export async function signoffsOf(chainKey: string, refId: string) {
+  const def = chainDef(chainKey)
+  if (!def) throw notFound(`Approval chain ${chainKey}`)
+  const steps = await getChain(chainKey)
+  const items = []
+  for (const d of await AccessChainSignoff.find({ chainKey, refId }).sort({ binding: 1 }).lean()) {
+    const next = steps.find((x) => x.step === d.binding && !d.signed.some((g) => g.stepId === x.id))
+    items.push({
+      binding: d.binding,
+      label: def.bindings.find((x) => x.step === d.binding)?.label ?? d.binding,
+      round: d.round,
+      signed: d.signed.map((g) => ({ stepId: g.stepId, label: g.label, name: g.name, at: g.at })),
+      waitingFor: next ? { label: next.label, who: await stepWho(next) } : null,
+      updatedAt: d.updatedAt,
+    })
+  }
+  return { chain: chainKey, label: def.label, refId, items }
+}
+
+/**
+ * A sign-off is due: e-mail through the workflow mail path (template ACCESS_CHAIN_STEP_DUE, email log + provider after
+ * commit) plus the in-app notification queueEmail writes for each address, to the step's notify roles and L1–L5 of the
+ * signer's reporting line. Recipients without an e-mail address get the in-app notification only. If the template was
+ * switched off (status ≠ Active) only the in-app notifications are sent.
+ */
+async function notifyStep(chainKey: string, s: ChainStep, record: ChainRecord, signer: ChainWho, signed: { label: string; name: string }[] = [], nextWho: string[] = []) {
   if (!s.notify.roles.length && !s.notify.levels.length) return
   const { User } = await import('../users/model.js')
   const { AccessUser } = await import('./model.js')
   const extra = s.notify.roles.length ? (await AccessUser.find({ roles: { $in: s.notify.roles } }, { userId: 1 }).lean()).map((u) => u.userId) : []
-  const users = await User.find({ status: { $ne: 'Disabled' }, $or: [{ role: { $in: s.notify.roles } }, { userId: { $in: extra } }] }, { userId: 1, email: 1 }).lean()
-  const recipients: { email?: string; userId?: string }[] = users.map((u) => ({ userId: u.userId, email: u.email }))
+  const users = s.notify.roles.length ? await User.find({ status: { $ne: 'Disabled' }, $or: [{ role: { $in: s.notify.roles } }, { userId: { $in: extra } }] }, { userId: 1, email: 1 }).lean() : []
+  const recipients: { email?: string; userId?: string }[] = users.filter((u) => u.userId !== signer.userId).map((u) => ({ userId: u.userId, email: u.email }))
   if (s.notify.levels.length && signer.employeeId) {
     const { chainFor } = await import('../workflow/service.js')
     const line = await chainFor(signer.employeeId)
     for (const l of s.notify.levels) {
       const e = line[l]
-      if (e) recipients.push({ email: (e as { email?: string }).email })
+      if (e?.email && !recipients.some((r) => r.email === e.email)) recipients.push({ email: e.email, userId: (e as { userId?: string }).userId })
     }
   }
   if (!recipients.length) return
+  const def = defOf(chainKey)
+  const text = `${def.label} ${record.id}: "${s.label}" is due.`
+  const noEmail = recipients.filter((r) => !r.email)
+  const withEmail = recipients.filter((r) => r.email)
+  const { withTransaction } = await import('../../db/transaction.js')
+  const { EmailTemplate } = await import('../workflow/model.js')
+  const { CHAIN_STEP_DUE_CODE } = await import('../workflow/templates.js')
   const { notifyRecipients } = await import('../projects/common.js')
-  await notifyRecipients({ module: defOf(chainKey).label, refId: record.id, text: `${defOf(chainKey).label} ${record.id}: "${s.label}" is due.`, recipients })
+  let tpl = await EmailTemplate.findOne({ code: CHAIN_STEP_DUE_CODE }).lean()
+  if (!tpl) {
+    await ensureChainTemplate()
+    tpl = await EmailTemplate.findOne({ code: CHAIN_STEP_DUE_CODE }).lean()
+  }
+  await withTransaction(async () => {
+    if (tpl && tpl.status === 'Active' && withEmail.length) {
+      const { env } = await import('../../config/env.js')
+      const { fillTemplate, queueEmail } = await import('../workflow/service.js')
+      const last = signed[signed.length - 1]
+      const vars: Record<string, string> = {
+        Module_Name: def.label, Record_ID: record.id, Pending_Action: s.label, Current_Status: 'Awaiting sign-off', Employee_Name: signer.name ?? last?.name ?? '—',
+        Signed_Step: last?.label ?? '—', Signed_List: signed.map((g) => `${g.label} — ${g.name}`).join('; ') || '—', Waiting_For: nextWho.join(', ') || s.label,
+        Submission_Date: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }), Portal_Link: `${env.PORTAL_URL}/`,
+      }
+      type Rcpt = Parameters<typeof queueEmail>[0]['recipients'][number]
+      await queueEmail({ tpl, module: def.label, refId: record.id, event: 'Pending', subject: fillTemplate(tpl.subject, vars), body: fillTemplate(tpl.body, vars), recipients: withEmail.map((r) => ({ email: r.email, userId: r.userId }) as unknown as Rcpt) })
+    } else if (withEmail.length) await notifyRecipients({ module: def.label, refId: record.id, text, recipients: withEmail })
+    if (noEmail.length) await notifyRecipients({ module: def.label, refId: record.id, text, recipients: noEmail })
+  })
 }
 
 /** "Who acts at each step": eligible users (sample) per step, for the editor preview. */

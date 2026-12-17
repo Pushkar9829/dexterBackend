@@ -130,7 +130,7 @@ describe('Super Admin edits a chain (CBR approval)', () => {
     expect(role.status).toBe(201)
     expect((await api().put(`${P}/access/users/${financeUserId}/roles`).set(auth(sa)).send({ roles: ['custom:finance-executive'], reason: 'phase 5 test' })).status).toBe(200)
     const def = CHAIN_DEFS.find((d) => d.key === 'ops.cbr.record')!
-    const steps = defaultSteps(def).flatMap((x) =>
+    const steps = defaultSteps(def).flatMap((x): Record<string, unknown>[] =>
       x.step === 'Approve'
         ? [
             { ...x, label: 'Finance Executive approval', roleKeys: ['custom:finance-executive'], alternatively: [] },

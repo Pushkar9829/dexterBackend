@@ -25,6 +25,24 @@ export function complaintSubmitTemplate(): T {
   return { ...t('COMPLAINT_SUBMIT', 'Complaint', 'Submit', '{Email_Subject}', 'Hierarchy L1'), name: 'Complaint – Submit (level 1)', body: COMPLAINT_SUBMIT_BODY, history: [{ version: 1, at: SEED_AT, by: 'System', subject: '{Email_Subject}', body: COMPLAINT_SUBMIT_BODY, to: 'Hierarchy L1', cc: [], bcc: [] }] }
 }
 
+/**
+ * RBAC phase 6: an approval-chain sign-off is due (access/chains.ts notifyStep — sent when a signer leaves the record
+ * waiting for the next step of a chain the Super Admin configured). Not in the seed list: inserted insert-only by
+ * ensureChains (boot) and on first use, so it never overwrites an edited copy. Never picked by emitWorkflow
+ * (pickTemplate skips ACCESS_CHAIN_*). Placeholders = the vars notifyStep passes to fillTemplate.
+ */
+export const CHAIN_STEP_DUE_CODE = 'ACCESS_CHAIN_STEP_DUE'
+export const CHAIN_STEP_DUE_SUBJECT = 'Approval needed: {Module_Name} {Record_ID} – "{Pending_Action}"'
+export const CHAIN_STEP_DUE_BODY = `Dear colleague,\n\n{Module_Name} {Record_ID} is waiting for your sign-off: "{Pending_Action}".\n{Employee_Name} signed "{Signed_Step}" on {Submission_Date}.\nSigned so far: {Signed_List}.\nWho may sign next: {Waiting_For}.\n\nOpen: {Portal_Link}\n\nDexter India ERP`
+export function chainStepDueTemplate(): T {
+  return {
+    ...t(CHAIN_STEP_DUE_CODE, 'Work Management', 'Pending', CHAIN_STEP_DUE_SUBJECT, 'Approver'),
+    name: 'Approval chain – sign-off due',
+    body: CHAIN_STEP_DUE_BODY,
+    history: [{ version: 1, at: SEED_AT, by: 'System', subject: CHAIN_STEP_DUE_SUBJECT, body: CHAIN_STEP_DUE_BODY, to: 'Approver', cc: [], bcc: [] }],
+  }
+}
+
 export function seedTemplateList(): T[] {
   return [
     t('CBR_SUBMIT', 'CBR', 'Submit', 'CBR {Record_ID} submitted for verification – {ATM_ID}', 'Assigned Employee'),

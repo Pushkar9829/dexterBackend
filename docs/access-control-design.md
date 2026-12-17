@@ -318,6 +318,15 @@ Full list (file:line → old rule → key): `docs/access-enforcement-inventory.m
 (data-scope + file-access parity for every seeded user; legacy vs new on DMS writes, security admin, a custom Penalty
 approver, schedulers, payouts, data scope).
 
+### 2.9 Phase 6 — chain-aware UI, 202 sign-offs, chain e-mails
+
+`GET /access/me` returns `chains` (per chain and transition, for the current flag mode); the UI's `canChain` uses it
+in `new` mode for the approval buttons of the 17 chains. A 202 sign-off says who signs next; record pages list the
+collected sign-offs (`GET /access/chains/:key/signoffs/:refId`); due steps are e-mailed through the workflow mail path
+(template `ACCESS_CHAIN_STEP_DUE`, insert-only). Finance approval chain / PVC policy deliberately left on their own
+stores (reasons: `approval-chains.md` §6). Deploy / switch-over / rollback: **`docs/rbac-rollout.md`**. Test pass:
+**`docs/test-report-rbac.md`**.
+
 ## 3. API (`/access`)
 
 | Route | Who |
@@ -327,6 +336,7 @@ approver, schedulers, payouts, data scope).
 | `PUT /grants {changes, reason}`, `POST /roles`, `POST /roles/:key/copy`, `PATCH /roles/:key`, `POST /roles/:key/deactivate|activate`, `PUT /users/:id/roles`, `POST /users/:id/overrides`, `DELETE /users/:id/overrides/:oid` | Super Admin or Manage permissions (reason ≥ 3 chars; each write = one version) |
 | `GET /chains`, `GET\|POST /chains/:key/preview` | readers (phase 5) |
 | `PUT /chains/:key {steps, reason}` | Super Admin only (phase 5) |
+| `GET /chains/:key/signoffs/:refId` | staff who may view the chain's module or act on a step (phase 6; registered before the reader guard) |
 | `POST /versions/:v/rollback`, `PUT /settings`, `POST /super-admin/transfer[/confirm|/cancel]`, `POST /super-admin/conflicts/:id/resolve` | Super Admin only |
 
 Rollback restores roles, grants and user access from the version snapshot; roles created later are **deactivated,

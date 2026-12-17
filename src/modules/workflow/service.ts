@@ -68,8 +68,9 @@ const fmtDate = (d: Date) => d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata
 
 async function pickTemplate(module: string, event: WfEvent) {
   return (
-    // GENERIC_* are the fallbacks below; TASK_ESCALATION_MANUAL is read directly by the manual escalation (workflow/escalate.ts).
-    (await EmailTemplate.findOne({ module, event, status: 'Active', code: { $not: /^(GENERIC_|TASK_ESCALATION_MANUAL$)/ } }, null, sess()).lean()) ??
+    // GENERIC_* are the fallbacks below; TASK_ESCALATION_MANUAL is read directly by the manual escalation (workflow/escalate.ts);
+    // ACCESS_CHAIN_* by the approval-chain notifications (access/chains.ts).
+    (await EmailTemplate.findOne({ module, event, status: 'Active', code: { $not: /^(GENERIC_|TASK_ESCALATION_MANUAL$|ACCESS_CHAIN_)/ } }, null, sess()).lean()) ??
     (await EmailTemplate.findOne({ code: `GENERIC_${event.toUpperCase()}`, status: 'Active' }, null, sess()).lean())
   )
 }

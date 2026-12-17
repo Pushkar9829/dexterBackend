@@ -5,9 +5,9 @@ import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
 
 useSeededDb({ withNetwork: false })
 
-let finance: string, sub: string, fr: string, admin: string
+let finance: string, sub: string, fr: string, admin: string, mis: string
 beforeAll(async () => {
-  ;[finance, sub, fr, admin] = (await Promise.all([EMAIL.finance, EMAIL.subAdmin, EMAIL.franchisee, EMAIL.admin].map(async (e) => (await login(e)).token))) as [string, string, string, string]
+  ;[finance, sub, fr, admin, mis] = (await Promise.all([EMAIL.finance, EMAIL.subAdmin, EMAIL.franchisee, EMAIL.admin, EMAIL.mis].map(async (e) => (await login(e)).token))) as [string, string, string, string, string]
 })
 
 const ALERT = { alertId: 'Negative net|2026-10|DX-MH-01482', type: 'Negative net', month: '2026-10', ref: 'DX-MH-01482' }
@@ -40,8 +40,11 @@ describe('payout analytics alert reviews (/payout/alert-reviews)', () => {
     expect(list.status).toBe(200)
     expect(list.body.items.map((x: { alertId: string }) => x.alertId).sort()).toEqual(['Negative net|2026-10|DX-MH-01482', 'No plan|2026-10|DX-GJ-02187'])
     expect((await api().get(`${P}/payout/alert-reviews`).set(auth(sub)).query({ month: '2026-09' })).body.items).toHaveLength(0)
-    // Sub-Admin: Finance View / Export / Download only
-    const denied = await api().post(`${P}/payout/alert-reviews`).set(auth(sub)).send({ ...ALERT, alertId: 'x|y|z', status: 'Acknowledged' })
+    // Client UAT 07.12 (commit 7b7e8f5, rbac/defaults.ts): Sub-Admin's default Finance rights now include Create / Edit,
+    // so the Sub-Admin may review. MIS Team (Finance View / Create / Export, no Edit / Approve) may not.
+    const subOk = await api().post(`${P}/payout/alert-reviews`).set(auth(sub)).send({ ...ALERT, alertId: 'x|y|z', status: 'Acknowledged' })
+    expect(subOk.status, JSON.stringify(subOk.body)).toBe(201)
+    const denied = await api().post(`${P}/payout/alert-reviews`).set(auth(mis)).send({ ...ALERT, alertId: 'x|y|w', status: 'Acknowledged' })
     expect(denied.status).toBe(403)
     expect((await api().get(`${P}/payout/alert-reviews`).set(auth(fr))).status).toBe(403)
   })
