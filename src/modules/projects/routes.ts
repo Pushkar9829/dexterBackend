@@ -175,10 +175,7 @@ installationsRouter.post('/test-email', requireRight('Setup', 'Edit'), validate(
   const emailId = await withTransaction(() => queueEmail({ tpl: { code: tpl.code, version: tpl.version, cc: [], bcc: [] }, module: tpl.module, refId: `TEST-${tpl.code}`, event: 'Test', subject: `[TEST] ${fillTemplate(tpl.subject, sample)}`, body: fillTemplate(tpl.body, sample), recipients: [to] }))
   res.status(202).json({ emailId, to, code: tpl.code, version: tpl.version })
 })
-const itemSchema = z.object({ key: z.string().regex(/^[a-z0-9_]{2,40}$/), label: z.string().trim().min(2).max(80), statuses: z.array(z.string().max(50)).min(1).max(10), photos: z.enum(['Multiple', 'Optional', 'None']), mandatory: z.boolean(), active: z.boolean() })
-installationsRouter.put('/checklists', requireRight('Setup', 'Edit'), validate({ body: z.object({ readiness: z.array(itemSchema).max(50), equipment: z.array(itemSchema).max(50) }) }), async (req, res) => {
-  res.json(await svc.setChecklists(req.valid.body))
-})
+// 17.12.2026: the installation checklists are final (client) — read-only; the saved list (or DEFAULT_CHECKLISTS) is used as is.
 installationsRouter.get('/export.csv', requireAction('Export'), async (req, res) => {
   const recs = await SiteInstallation.find(scopeFilter(await scopeOf(who(req)))).sort('installId').lean<InstallDoc[]>()
   const rows = await Promise.all(recs.map(async (r) => { const d = await svc.decorate(r); return [r.installId, r.siteId, r.atmId, r.frId, r.executive, r.crmExecutive, r.status, r.approval, d.currentStage!.label, `${d.completion.pct}%`, r.activation.techLive, r.activation.techLiveDate, r.activation.cashLive, r.activation.cashLiveDate, d.overall, r.submittedBy, r.submittedAt, r.approvedBy, r.approvedAt] }))
