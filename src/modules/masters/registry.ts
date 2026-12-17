@@ -3,6 +3,7 @@
 // (Category rows: key, code, name = label, value = stored value, locked, sort, meta, active).
 // Seed values are today's code constants (inventory docs/dropdown-inventory.md §14) and are inserted ONCE per key
 // (seed.ts); admin edits and deactivations are never overwritten. Design + wiring guide: docs/masters-design.md.
+import { BANK_SEED, STATE_SEED } from './defs/locations.js'
 import { ATTACHMENT_DOCUMENT_TYPES, COURIER_COMPANIES } from '../courier/model.js'
 import { COMMUNICATION_DEFS } from './defs/communication.js'
 import { FINANCE_DEFS } from './defs/finance.js'
@@ -33,13 +34,13 @@ const LEGACY: MasterDef[] = [
     description: 'WLA / AXIS / ICICI settlement route. Codes are fixed (the system branches on them); labels can be renamed.',
   },
   { key: 'machineTypes', title: 'Machine types (ATM makes)', section: 'projects', module: 'Site master', seed: [], legacy: { valueField: 'name' }, lockedCodes: ['CRM'] },
-  { key: 'engineerTypes', title: 'Engineer types', section: 'operations', module: 'Complaints', seed: [], legacy: { valueField: 'name' } },
+  { key: 'engineerTypes', title: 'Engineer types', section: 'operations', module: 'Complaints', seed: ['ATM', 'Network', 'UPS'], seedRev: 2, legacy: { valueField: 'name' } },
   { key: 'tisCreatedBy', title: 'TIS created by', section: 'projects', module: 'TIS', seed: [], legacy: { valueField: 'code' }, lockedCodes: ['OTHER'] },
-  { key: 'banks', title: 'Banks', section: 'finance', module: 'Banks & accounts', seed: [], legacy: { valueField: 'name', autoPrefix: 'BNK' } },
+  { key: 'banks', title: 'Banks', section: 'finance', module: 'Banks & accounts', seed: BANK_SEED, seedRev: 2, legacy: { valueField: 'name', autoPrefix: 'BNK' } },
   { key: 'bankBranches', title: 'Bank branches', section: 'finance', module: 'Banks & accounts', parentKey: 'banks', seed: [], legacy: { valueField: 'name', autoPrefix: 'BR' } },
   { key: 'craAgencies', title: 'CRA agencies', section: 'operations', module: 'Cash', seed: [], legacy: { valueField: 'name', autoPrefix: 'CRA' } },
   { key: 'vendors', title: 'Registered vendors', section: 'franchise', module: 'Sourcing', seed: [], legacy: { valueField: 'name', autoPrefix: 'VEN' } },
-  { key: 'states', title: 'States / UTs', section: 'system', module: 'Locations', seed: [], legacy: { valueField: 'name', autoPrefix: 'ST' } },
+  { key: 'states', title: 'States / UTs', section: 'system', module: 'Locations', seed: STATE_SEED, seedRev: 2, legacy: { valueField: 'name', autoPrefix: 'ST' } },
   { key: 'districts', title: 'Districts', section: 'system', module: 'Locations', parentKey: 'states', seed: [], legacy: { valueField: 'name', autoPrefix: 'DT' } },
   { key: 'cities', title: 'Cities', section: 'system', module: 'Locations', parentKey: 'districts', seed: [], legacy: { valueField: 'name', autoPrefix: 'CT' }, description: 'Parent = "State|District".' },
   { key: 'payeeAccounts', title: 'Payee accounts (SD)', section: 'finance', module: 'Security deposit', seed: [], legacy: { valueField: 'name', autoPrefix: 'PA' }, description: 'name = account number, parent = vendor category, description = bank / holder.' },

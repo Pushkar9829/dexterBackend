@@ -58,6 +58,8 @@ export type MasterDef = {
   parentKey?: string
   /** Today's values (exact text of today's code consts, merged and de-duplicated). Inserted once, never re-inserted. */
   seed: SeedValue[]
+  /** Bump when values are added to `seed` after a key was first seeded: inserts the new values once (insert-only; existing / deactivated values untouched). */
+  seedRev?: number
   usage?: UsageSource[]
   /**
    * Pre-existing Category key (before the registry): rows may lack `value`; records store this field of the row.

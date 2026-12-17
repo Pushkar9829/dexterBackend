@@ -12,7 +12,8 @@ import { DakMasterValue } from '../courier/model.js'
 import { SetupSeedMark } from '../setupcfg/model.js'
 import { MASTER_DEFS, seedOptions, type MasterDef } from './registry.js'
 
-export const seedMarkId = (key: string) => `master:${key}`
+/** Marker id per key; a def with `seedRev` gets a new marker so values added to its seed later are inserted once more (existing values are still skipped). */
+export const seedMarkId = (key: string, rev?: number) => (rev ? `master:${key}@${rev}` : `master:${key}`)
 const done = new Set<string>()
 const inflight = new Map<string, Promise<number>>()
 
@@ -46,7 +47,7 @@ export async function ensureMasterSeeded(def: MasterDef): Promise<number> {
 }
 
 async function seedKey(def: MasterDef): Promise<number> {
-  const id = seedMarkId(def.key)
+  const id = seedMarkId(def.key, def.seedRev)
   if (await SetupSeedMark.exists({ _id: id })) {
     done.add(def.key)
     return 0
@@ -109,7 +110,7 @@ export async function seedMasters(): Promise<{ keys: string[]; rows: number }> {
   const keys: string[] = []
   let rows = 0
   for (const d of MASTER_DEFS) {
-    if (marks.has(seedMarkId(d.key))) {
+    if (marks.has(seedMarkId(d.key, d.seedRev))) {
       done.add(d.key)
       continue
     }

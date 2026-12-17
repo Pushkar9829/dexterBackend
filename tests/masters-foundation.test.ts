@@ -74,6 +74,28 @@ describe('insert-only seed', () => {
     expect(await ensureMasterSeeded(masterDef(key)!)).toBe(0)
     await SiteClosure.deleteOne({ closureId: 'CLS-LEGACY' })
   })
+  it('seedRev tops up a key seeded earlier: new seed values inserted once, admin rows untouched', async () => {
+    const key = 'banks'
+    const def = masterDef(key)!
+    await Category.deleteMany({ key })
+    await Category.create({ key, code: 'BNK-9001', name: 'HDFC Bank', value: 'HDFC Bank', active: false })
+    await Category.create({ key, code: 'BNK-9002', name: 'My Local Bank', value: 'My Local Bank', active: true })
+    await SetupSeedMark.deleteOne({ _id: seedMarkId(key, def.seedRev) })
+    await SetupSeedMark.updateOne({ _id: seedMarkId(key) }, { $set: { at: new Date() } }, { upsert: true }) // seeded before (rev 1)
+    resetMasterSeedMemo()
+    await seedMasters()
+    invalidateMasters()
+    const opts = await masterOptions(key)
+    expect(opts.find((o) => o.value === 'State Bank of India')?.active).toBe(true)
+    expect(opts.find((o) => o.value === 'HDFC Bank')?.active).toBe(false) // deactivated stays deactivated
+    expect(opts.filter((o) => o.value === 'HDFC Bank')).toHaveLength(1)
+    expect(opts.find((o) => o.value === 'My Local Bank')?.active).toBe(true)
+    const n = opts.length
+    resetMasterSeedMemo()
+    await seedMasters()
+    invalidateMasters()
+    expect((await masterOptions(key)).length).toBe(n)
+  })
 })
 
 describe('/masters API: reads, rights, locked rules', () => {
