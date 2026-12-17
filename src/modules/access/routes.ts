@@ -57,7 +57,7 @@ accessRouter.get('/chains/:key/signoffs/:refId', async (req, res) => {
     const steps = (await chainsOf(a))[key] ?? {}
     if (!Object.values(steps).some(Boolean) && !(await allowed(a, def.module, 'View', `GET /access/chains/${key}/signoffs`))) throw forbidden(`Your access does not include ${def.label}.`, 'CHAIN_SIGNOFFS_FORBIDDEN')
   }
-  res.json(await signoffsOf(key, String(req.params.refId)))
+  res.json(await signoffsOf(key, String(req.params.refId), a))
 })
 
 /** Readers of the access configuration: Super Admin, holders of identity.roles View (Admin by default), permission managers. */

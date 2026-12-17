@@ -403,16 +403,28 @@ export async function chainsOf(w: ChainWho): Promise<Record<string, Record<strin
 /**
  * Sign-offs collected on a record (GET /access/chains/:key/signoffs/:refId): per transition with stored signatures,
  * who signed and the next step that must sign (with who may sign it). Empty when nothing is pending — always outside
- * the new engine, and after the last signer ran the transition (the record is then deleted).
+ * the new engine, and after the last signer ran the transition (the record is then deleted). With `who` each item also
+ * says whether that user already signed it (`mySigned`) and may sign the step it is waiting for (`canSignNext`).
  */
-export async function signoffsOf(chainKey: string, refId: string) {
+export async function signoffsOf(chainKey: string, refId: string, who?: ChainWho) {
   const def = chainDef(chainKey)
   if (!def) throw notFound(`Approval chain ${chainKey}`)
   const steps = await getChain(chainKey)
   const items = []
+  let me = who
+  if (me && me.ownFranchiseOnly === undefined) {
+    const { ownFranchiseOnly } = await import('./enforce.js')
+    me = { ...me, ownFranchiseOnly: await ownFranchiseOnly(me) }
+  }
   for (const d of await AccessChainSignoff.find({ chainKey, refId }).sort({ binding: 1 }).lean()) {
     const next = steps.find((x) => x.step === d.binding && !d.signed.some((g) => g.stepId === x.id))
+    // for the requesting user: already signed this transition? may they sign the next step (role / permission, and
+    // maker-checker against the collected signatures — the record's own actors are checked again by the server)?
+    const mySigned = !!me?.userId && d.signed.some((g) => g.userId === me!.userId)
+    const canSignNext = !!me && !!next && !(next.minDistinctFromPrevious && mySigned) && (await stepEligible(me, def, next))
     items.push({
+      mySigned,
+      canSignNext,
       binding: d.binding,
       label: def.bindings.find((x) => x.step === d.binding)?.label ?? d.binding,
       round: d.round,

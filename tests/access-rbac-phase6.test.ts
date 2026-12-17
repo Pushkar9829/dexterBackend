@@ -132,6 +132,14 @@ describe('chain-only approver, 202 sign-off, sign-offs list, notification e-mail
     expect(so.body.items).toHaveLength(1)
     expect(so.body.items[0]).toMatchObject({ binding: 'Approve', waitingFor: { label: 'Admin second approval', who: ['Admin'] } })
     expect(so.body.items[0].signed.map((g: { label: string }) => g.label)).toEqual(['P6 first approval'])
+    // per requesting user: the Admin has not signed and may sign next (Approve button stays)
+    expect(so.body.items[0]).toMatchObject({ mySigned: false, canSignNext: true })
+    // the finance user signed the first step and is not on the Admin step → button hidden
+    const mine = await api().get(`${P}/access/chains/ops.cbr.record/signoffs/${id}`).set(auth(t.finance))
+    expect(mine.status, JSON.stringify(mine.body)).toBe(200)
+    expect(mine.body.items[0]).toMatchObject({ mySigned: true, canSignNext: false })
+    // Super Admin: not signed, eligible for every step
+    expect((await api().get(`${P}/access/chains/ops.cbr.record/signoffs/${id}`).set(auth(sa))).body.items[0]).toMatchObject({ mySigned: false, canSignNext: true })
     expect((await api().get(`${P}/access/chains/ops.cbr.record/signoffs/${id}`).set(auth(t.fr))).status).toBe(403)
     expect((await api().get(`${P}/access/chains/nope/signoffs/${id}`).set(auth(t.admin))).status).toBe(404)
 
