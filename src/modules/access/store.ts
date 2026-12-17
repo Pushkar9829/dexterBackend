@@ -38,6 +38,13 @@ export async function takeSnapshot(): Promise<Snapshot> {
   return { roles: roles.map((r) => strip(r) as Snapshot['roles'][number]), grants: g, users: users.map((u) => strip(u) as Snapshot['users'][number]), chains: await chainsSnapshot() }
 }
 
+/** JSON with object keys sorted, so the same data read back in a different field order compares equal. */
+function stableJson(v: unknown): string {
+  return JSON.stringify(v, (_k, x) => (x && typeof x === 'object' && !Array.isArray(x) && !(x instanceof Date)
+    ? Object.fromEntries(Object.keys(x as Record<string, unknown>).sort().map((k) => [k, (x as Record<string, unknown>)[k]]))
+    : x))
+}
+
 export function diffSnapshots(a: Snapshot | null, b: Snapshot): VersionChange[] {
   const out: VersionChange[] = []
   const rk = new Set([...Object.keys(a?.grants ?? {}), ...Object.keys(b.grants)])
@@ -52,14 +59,14 @@ export function diffSnapshots(a: Snapshot | null, b: Snapshot): VersionChange[] 
   const roleMap = new Map((a?.roles ?? []).map((x) => [x.key, x]))
   for (const r of b.roles) {
     const prev = roleMap.get(r.key)
-    if (!prev || JSON.stringify(prev) !== JSON.stringify(r)) out.push({ type: 'role', ref: r.key, before: prev, after: r })
+    if (!prev || stableJson(prev) !== stableJson(r)) out.push({ type: 'role', ref: r.key, before: prev, after: r })
     roleMap.delete(r.key)
   }
   for (const [k, prev] of roleMap) out.push({ type: 'role', ref: k, before: prev, after: undefined })
   const userMap = new Map((a?.users ?? []).map((x) => [x.userId, x]))
   for (const u of b.users) {
     const prev = userMap.get(u.userId)
-    if (!prev || JSON.stringify(prev) !== JSON.stringify(u)) out.push({ type: 'user', ref: u.userId, before: prev, after: u })
+    if (!prev || stableJson(prev) !== stableJson(u)) out.push({ type: 'user', ref: u.userId, before: prev, after: u })
     userMap.delete(u.userId)
   }
   for (const [k, prev] of userMap) out.push({ type: 'user', ref: k, before: prev, after: undefined })
@@ -68,7 +75,7 @@ export function diffSnapshots(a: Snapshot | null, b: Snapshot): VersionChange[] 
   for (const k of ck) {
     const before = a?.chains?.[k]
     const after = b.chains?.[k]
-    if (JSON.stringify(before ?? null) !== JSON.stringify(after ?? null)) out.push({ type: 'chain', ref: k, before, after })
+    if (stableJson(before ?? null) !== stableJson(after ?? null)) out.push({ type: 'chain', ref: k, before, after })
   }
   return out
 }
