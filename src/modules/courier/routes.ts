@@ -13,12 +13,12 @@ import { assertNotOwnRecord, emitWorkflow } from '../workflow/service.js'
 import { attachFile, opsGuard, resolveSite, sendCsv } from '../opsintel/shared.js'
 import { syncClosureFromDak } from '../closure/sync.js'
 import {
-  addressSnapshot, BY_HAND_COURIERS, DAK_MASTER_KINDS, CHEQUE_LINK_TYPES, CHEQUE_VERIFICATION, DAK_BRANCHES, DAK_DEPARTMENTS, DakCheque, DAK_MODES, DAK_TAGS, DakAddress, DELIVERY_STATUSES, DOCUMENT_CATEGORIES, DOCUMENT_TYPES, ENVELOPE_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
+  addressSnapshot, BY_HAND_COURIERS, DAK_MASTER_KINDS, CHEQUE_LINK_TYPES, CHEQUE_VERIFICATION, DakCheque, DAK_MODES, DakAddress, DELIVERY_STATUSES, DOCUMENT_TYPES, INWARD_STATUSES, InwardDak, OutwardDak, PAID_BY_KINDS, RACKS,
   type CustodyEvent, type DakFile, type DakMasterKind, type InwardStatus,
 } from './model.js'
 
 import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
-import { invalidateMasters, masterOptions, masterValues } from '../../lib/masters.js'
+import { assertMaster, invalidateMasters, masterOptions, masterValues } from '../../lib/masters.js'
 import { Category } from '../categories/model.js'
 import { codeFor } from '../masters/seed.js'
 
@@ -56,8 +56,11 @@ async function addMasterValue(kind: DakMasterKind, raw: string): Promise<string>
 }
 
 courierRouter.get('/meta', VIEW, async (_req, res) => {
-  const [courierCompanies, attachmentDocumentTypes] = await Promise.all([masterList('courier'), masterList('documentType')])
-  res.json({ modes: DAK_MODES, courierCompanies, envelopeTypes: ENVELOPE_TYPES, documentTypes: DOCUMENT_TYPES, documentCategories: DOCUMENT_CATEGORIES, attachmentDocumentTypes, departments: DAK_DEPARTMENTS, tags: DAK_TAGS, racks: RACKS, inwardStatuses: INWARD_STATUSES, deliveryStatuses: DELIVERY_STATUSES, paidByKinds: PAID_BY_KINDS, branches: DAK_BRANCHES, chequeLinkTypes: CHEQUE_LINK_TYPES, chequeVerification: CHEQUE_VERIFICATION })
+  // admin-editable lists come from the masters (System Configuration › Masters); fixed codes stay constants
+  const [courierCompanies, attachmentDocumentTypes, envelopeTypes, documentCategories, departments, tags, racks, branches] = await Promise.all([
+    masterList('courier'), masterList('documentType'), masterValues('dakEnvelopeTypes'), masterValues('dakDocumentCategories'), masterValues('dakDepartments'), masterValues('dakTags'), masterValues('dakRacks'), masterValues('dakBranches'),
+  ])
+  res.json({ modes: DAK_MODES, courierCompanies, envelopeTypes, documentTypes: DOCUMENT_TYPES, documentCategories, attachmentDocumentTypes, departments, tags, racks, inwardStatuses: INWARD_STATUSES, deliveryStatuses: DELIVERY_STATUSES, paidByKinds: PAID_BY_KINDS, branches, chequeLinkTypes: CHEQUE_LINK_TYPES, chequeVerification: CHEQUE_VERIFICATION })
 })
 
 /** Add a Courier Provider / Document type to the dropdown (searchable select with "+ Add"). */
@@ -127,6 +130,15 @@ function inwardMissing(i: { register?: string; department?: string; owner?: stri
   if (idx >= 3 && !i.rack) return 'Rack / storage location is required to mark the dak Stored.'
   return null
 }
+/** Master-valued inward fields (admin-editable lists). `stored` = the record being edited: its unchanged values stay valid. */
+async function inwardMasters(b: { branch?: string; department?: string; rack?: string; documentType?: string; envelope?: { type?: string } }, stored?: { branch?: string | null; department?: string | null; rack?: string | null; documentType?: string | null; envelope?: { type?: string | null } | null }) {
+  const s = (v: string | null | undefined) => v ?? undefined
+  if (b.branch !== undefined) b.branch = (await assertMaster('dakBranches', b.branch, { allowStored: s(stored?.branch), field: 'branch' })) ?? ''
+  if (b.department !== undefined) b.department = (await assertMaster('dakDepartments', b.department, { allowStored: s(stored?.department), field: 'department' })) ?? ''
+  if (b.rack !== undefined) b.rack = (await assertMaster('dakRacks', b.rack, { allowStored: s(stored?.rack), field: 'rack' })) ?? ''
+  if (b.documentType !== undefined) b.documentType = (await assertMaster('dakDocumentCategories', b.documentType, { allowStored: s(stored?.documentType), field: 'documentType' })) ?? ''
+  if (b.envelope?.type !== undefined) b.envelope.type = (await assertMaster('dakEnvelopeTypes', b.envelope.type, { allowStored: s(stored?.envelope?.type), field: 'envelope.type' })) ?? ''
+}
 const inwardBody = z.object({
   receivedAt: z.coerce.date(), branch: z.string().trim().max(80).default(''), mode: z.enum(DAK_MODES), courierCompany: z.string().default(''), docketNo: z.string().default(''),
   sender: z.object({ name: z.string().trim().min(2), organization: z.string().default(''), address: z.string().default(''), phone: z.string().default(''), email: z.union([z.literal(''), z.string().trim().email()]).default('') }),
@@ -146,6 +158,7 @@ courierRouter.post('/inward', WRITE, validate({ body: inwardBody }), async (req,
   const out = await withTransaction(async () => {
     if (b.mode === 'Courier' && !b.docketNo.trim()) throw badRequest('Docket / AWB number is required for courier receipts', undefined, 'DOCKET_REQUIRED')
     const mapping = { legalRef: b.mapping.legalRef, ...(await mapSite(b.mapping)) }
+    await inwardMasters(b)
     const status: InwardStatus = b.rack ? 'Stored' : b.owner && b.department ? 'Assigned' : b.register ? 'Inwarded' : 'Received'
     const miss = inwardMissing(b, status)
     if (miss) throw badRequest(miss, undefined, 'INWARD_INCOMPLETE')
@@ -176,6 +189,7 @@ courierRouter.patch('/inward/:dakId', WRITE, validate({ body: inwardBody.pick({ 
     if (d.status === 'Dispatched') throw conflict('Dispatched dak is locked', 'LOCKED')
     const before = d.toObject()
     const { reason, mapping, ...patch } = req.valid.body
+    await inwardMasters(patch, before)
     Object.assign(d, patch)
     if (mapping) d.mapping = { legalRef: mapping.legalRef, ...(await mapSite(mapping)) } as any
     if (d.mode === 'Courier' && !d.docketNo?.trim()) throw badRequest('Docket / AWB number is required for courier receipts', undefined, 'DOCKET_REQUIRED')
@@ -209,6 +223,7 @@ courierRouter.post('/inward/:dakId/custody', WRITE, validate({ body: z.object({ 
     if (!d) throw notFound('Inward dak')
     if (d.status === 'Dispatched') throw conflict('Dispatched dak is locked', 'LOCKED')
     const b = req.valid.body
+    b.location = (await assertMaster('dakRacks', b.location, { allowStored: d.rack ?? undefined, field: 'location' })) ?? ''
     d.history.push(ev('Custody transferred', { from: d.custodian, to: b.to, location: b.location || undefined, note: b.note }))
     d.custodian = b.to
     if (b.location) d.rack = b.location
@@ -243,7 +258,7 @@ const outwardBody = z.object({
   document: z.object({ name: z.string().trim().min(2), type: z.string().default('Other'), reference: z.string().default(''), particulars: z.string().trim().max(500).default('') }), copyFileId: z.string().optional(),
   // UAT 16.12: Courier Provider is searchable + addable — any name; new names join the courier master on save
   courierCompany: z.string().trim().min(2).max(80), awb: z.string().trim().default(''), chargesPaise: z.number().int().min(0).default(0),
-  paidBy: z.object({ kind: z.enum(PAID_BY_KINDS), name: z.string().trim().min(2) }), paymentProofFileId: z.string().optional(), department: z.enum(DAK_DEPARTMENTS), costCentre: z.string().default(''),
+  paidBy: z.object({ kind: z.enum(PAID_BY_KINDS), name: z.string().trim().min(2) }), paymentProofFileId: z.string().optional(), department: z.string().trim().min(1).max(80), costCentre: z.string().default(''),
   mapping: z.object({ siteId: z.string().optional(), atmId: z.string().optional() }).optional(), inwardRef: z.string().optional(),
   handledBy: z.string().trim().max(80).default(''), remarks: z.string().trim().max(500).default(''),
   /** Employee code of the Handled By staff; resolved from the Employee master when omitted. */
@@ -278,6 +293,9 @@ export async function createOutwardDak(b: OutwardInput) {
   return withTransaction(async () => {
     const addr = await DakAddress.findOne({ addressId: b.addressId, active: true }, null, sess()).lean()
     if (!addr) throw badRequest('Pick an active dispatch address from the Address Master', undefined, 'ADDRESS_NOT_FOUND')
+    // admin-editable masters: dispatching branch / department (outward dak is never edited, so active values only)
+    b.branch = (await assertMaster('dakBranches', b.branch, { field: 'branch' })) ?? ''
+    b.department = (await assertMaster('dakDepartments', b.department, { field: 'department' }))!
     if (!BY_HAND_COURIERS.includes(b.courierCompany) && !b.awb) throw badRequest('AWB / tracking number is required for courier and postal dispatch', undefined, 'AWB_REQUIRED')
     if (b.chargesPaise > 0 && b.paidBy.kind === 'Employee' && !b.paymentProofFileId) throw badRequest('Attach the payment proof for charges paid by an employee', undefined, 'PROOF_REQUIRED')
     const inward = b.inwardRef ? await InwardDak.findOne({ dakId: b.inwardRef }, null, sess()) : null

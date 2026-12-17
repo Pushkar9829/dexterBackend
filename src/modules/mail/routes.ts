@@ -3,6 +3,7 @@ import { limitedTo, requireAccess } from '../access/enforce.js'
 import { z } from 'zod'
 import { notFound } from '../../lib/errors.js'
 import { paginationQuery } from '../../lib/pagination.js'
+import { zMaster } from '../../lib/masters.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { MAIL_PRIORITIES, MAIL_STATUSES, MailMessage } from './model.js'
@@ -42,7 +43,7 @@ mailRouter.get('/:id', requireRight('Email', 'View'), async (req, res) => {
 })
 const compose = z.object({
   to: z.array(z.string().max(200)).max(100).optional(), cc: z.array(z.string().max(200)).max(100).optional(), bcc: z.array(z.string().max(200)).max(100).optional(),
-  subject: z.string().max(300).optional(), body: z.string().max(100_000).optional(), priority: z.enum(MAIL_PRIORITIES).optional(), department: z.string().max(60).optional(),
+  subject: z.string().max(300).optional(), body: z.string().max(100_000).optional(), priority: z.enum(MAIL_PRIORITIES).optional(), department: zMaster('departments', 60).or(z.literal('')).optional(),
   attachments: z.array(z.object({ fileId: z.string().max(40).optional(), name: z.string().max(200), size: z.number().int().min(0) })).max(20).optional(), replyTo: z.string().max(40).optional(),
   link: zLink.optional(),
 })

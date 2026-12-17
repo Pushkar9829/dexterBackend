@@ -198,7 +198,7 @@ describe('postal & courier', () => {
 
   it('inward dak: status requirements, custody chain, dispatch link from outward', async () => {
     const site = (await Site.findOne({}).lean())!
-    const i = await api().post(`${P}/courier/inward`).set(auth(T.ops)).send({ receivedAt: '2026-11-25T10:00:00+05:30', mode: 'Courier', courierCompany: 'BlueDart', docketNo: 'BD1', sender: { name: 'Axis Bank' }, documentType: 'Bank letter', receivedBy: 'Neha Sharma', register: 'INW/1', mapping: { atmId: site.atmId } })
+    const i = await api().post(`${P}/courier/inward`).set(auth(T.ops)).send({ receivedAt: '2026-11-25T10:00:00+05:30', mode: 'Courier', courierCompany: 'BlueDart', docketNo: 'BD1', sender: { name: 'Axis Bank' }, documentType: 'NOC & Bank Solvency Certificate', receivedBy: 'Neha Sharma', register: 'INW/1', mapping: { atmId: site.atmId } })
     expect(i.status).toBe(201)
     expect(i.body).toMatchObject({ status: 'Inwarded', mapping: { siteId: site.siteId, frId: site.frId } })
     expect((await api().post(`${P}/courier/inward/${i.body.dakId}/status`).set(auth(T.ops)).send({ status: 'Stored' })).body.error.code).toBe('INWARD_INCOMPLETE')

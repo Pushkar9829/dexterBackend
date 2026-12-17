@@ -3,6 +3,7 @@ import { moduleRight } from '../access/enforce.js'
 import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
+import { assertMaster, assertMasterList } from '../../lib/masters.js'
 import { escapeRegex, textFilter } from '../../lib/pagination.js'
 import { logger } from '../../lib/logger.js'
 import { pushProvider } from '../../providers/push.js'
@@ -51,9 +52,20 @@ function checkSchedule(input: Pick<BroadcastInput, 'publishType' | 'scheduledFor
   }
 }
 
+/** Master-valued fields of a broadcast (admin-editable lists). `stored` = the record being edited (its unchanged values stay valid). */
+async function checkMasters(input: Partial<BroadcastInput>, stored?: Pick<BroadcastDoc, 'type' | 'language' | 'audience'> & { approvalLevel?: string }) {
+  if (input.type !== undefined) input.type = (await assertMaster('broadcastTypes', input.type, { allowStored: stored?.type, field: 'type' }))!
+  if (input.language !== undefined) input.language = (await assertMaster('broadcastLanguages', input.language, { allowStored: stored?.language, field: 'language' }))!
+  if (input.approvalLevel !== undefined) input.approvalLevel = await assertMaster('broadcastApprovalLevels', input.approvalLevel, { allowStored: stored?.approvalLevel, field: 'approvalLevel' })
+  if (input.audience) {
+    input.audience.departments = (await assertMasterList('departments', input.audience.departments, { allowStored: stored?.audience?.departments, field: 'audience.departments' }))!
+  }
+}
+
 export async function createBroadcast(input: BroadcastInput) {
   return withTransaction(async () => {
     checkSchedule(input)
+    await checkMasters(input)
     const a = currentActor()
     const recipients = await resolveAudience(input.audience)
     if (!recipients.length) throw badRequest('The selected audience has no active recipients', undefined, 'EMPTY_AUDIENCE')
@@ -70,6 +82,7 @@ export async function updateBroadcast(id: string, patch: Partial<BroadcastInput>
     if (!['Draft', 'Changes Requested', 'Rejected'].includes(b.status)) throw conflict(`A ${b.status} broadcast cannot be edited`, 'LOCKED')
     if (b.createdBy !== currentActor().userId) throw conflict('Only the author can edit a broadcast', 'NOT_OWNER')
     const before = b.toObject()
+    await checkMasters(patch, before)
     const { submit, scheduledFor, ...rest } = patch
     Object.assign(b, rest)
     if (scheduledFor !== undefined) b.scheduledFor = scheduledFor ? new Date(scheduledFor) : undefined
@@ -280,6 +293,11 @@ export const campaignStatus = (c: Pick<PushCampaignDoc, 'enabled' | 'fromDate' |
 export async function createCampaign(input: Omit<PushCampaignDoc, 'campaignId' | 'enabled' | 'sentAt' | 'sentCount' | 'deleted' | 'createdBy' | 'createdAt' | 'updatedAt'>) {
   return withTransaction(async () => {
     if (input.toDate < input.fromDate) throw badRequest('toDate is before fromDate', undefined, 'INVALID_RANGE')
+    // master-valued targets ('All …' are the "everyone" sentinels, not master values)
+    const real = (xs: string[]) => xs.filter((x) => !x.startsWith('All '))
+    await assertMasterList('departments', real(input.departments), { field: 'departments' })
+    await assertMasterList('designations', real(input.designations), { field: 'designations' })
+    input.audience = (await assertMaster('pushAudiences', input.audience, { field: 'audience' }))!
     const campaignId = `PN-${new Date().getFullYear()}-${(await bizId('PUSHCAMP', 'X', 3)).slice(2)}`
     const c = new PushCampaign({ ...input, organizationUnits: input.organizationUnits.length ? input.organizationUnits : ['All Organization Units'], departments: input.departments.length ? input.departments : ['All Departments'], designations: input.designations.length ? input.designations : ['All Designations'], campaignId, enabled: true, sentCount: 0, deleted: false, createdBy: currentActor().userId })
     if (campaignStatus(c) === 'Active') await sendCampaign(c)

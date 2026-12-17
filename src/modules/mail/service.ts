@@ -1,6 +1,7 @@
 import { afterCommit, sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
+import { assertMaster } from '../../lib/masters.js'
 import { logger } from '../../lib/logger.js'
 import { providers } from '../../providers/index.js'
 import { audit } from '../audit/service.js'
@@ -34,10 +35,12 @@ export async function saveDraft(id: string | null, input: ComposeInput) {
     if (id) {
       const d = await loadOwn(id)
       if (d.folder !== 'drafts') throw conflict('Only drafts can be edited', 'INVALID_STATE')
+      if (input.department !== undefined) input.department = await assertMaster('departments', input.department, { allowStored: d.department, field: 'department' })
       Object.assign(d, { ...input, to: input.to ? norm(input.to) : d.to, cc: input.cc ? norm(input.cc) : d.cc, bcc: input.bcc ? norm(input.bcc) : d.bcc, at: new Date() })
       await d.save(sess())
       return d.toObject()
     }
+    if (input.department) input.department = await assertMaster('departments', input.department, { field: 'department' })
     const mailId = await bizId('MAIL', 'ML', 6)
     let threadId = mailId
     if (input.replyTo) {
@@ -101,6 +104,7 @@ export async function send(draftId: string | null, input: ComposeInput) {
     const d = draftId ? await loadOwn(draftId) : await MailMessage.findOne({ mailId: (await saveDraft(null, input)).mailId }, null, sess())
     if (!d) throw notFound('Mail')
     if (d.folder !== 'drafts') throw conflict('Message was already sent', 'INVALID_STATE')
+    if (draftId && input.department !== undefined) input.department = await assertMaster('departments', input.department, { allowStored: d.department, field: 'department' })
     if (draftId && Object.keys(input).length) Object.assign(d, { ...input, to: input.to ? norm(input.to) : d.to, cc: input.cc ? norm(input.cc) : d.cc, bcc: input.bcc ? norm(input.bcc) : d.bcc })
     if (!d.to.length && !d.cc.length && !d.bcc.length) throw badRequest('Add at least one recipient', undefined, 'NO_RECIPIENTS')
     const bad = [...d.to, ...d.cc, ...d.bcc].filter((e) => !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e))

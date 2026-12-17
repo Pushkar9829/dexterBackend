@@ -5,6 +5,7 @@ import { ROLES } from '../../config/constants.js'
 import { notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
+import { zMaster } from '../../lib/masters.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { franchiseeOnly, sendCsv } from '../projects/common.js'
 import { BROADCAST_PRIORITIES, BROADCAST_STATUSES, Broadcast, BroadcastDelivery, CHANNELS, PushCampaign } from './model.js'
@@ -14,11 +15,11 @@ import * as svc from './service.js'
 export const broadcastRouter = Router()
 const p = (v: unknown) => String(v)
 
-const audience = z.object({ allStaff: z.boolean().default(false), allFranchisees: z.boolean().default(false), roles: z.array(z.enum(ROLES)).max(12).default([]), departments: z.array(z.string().max(60)).max(30).default([]), franchiseIds: z.array(z.string().max(40)).max(2000).default([]), states: z.array(z.string().max(60)).max(40).default([]) })
+const audience = z.object({ allStaff: z.boolean().default(false), allFranchisees: z.boolean().default(false), roles: z.array(z.enum(ROLES)).max(12).default([]), departments: z.array(zMaster('departments', 60)).max(30).default([]), franchiseIds: z.array(z.string().max(40)).max(2000).default([]), states: z.array(z.string().max(60)).max(40).default([]) /* 'states' master is a legacy Category key with no seed: kept free */ })
 const body = z.object({
-  title: z.string().trim().min(3).max(200), subject: z.string().trim().max(250).default(''), type: z.string().max(60).default('Announcement'), audienceLabel: z.string().max(120).default(''), audience,
-  priority: z.enum(BROADCAST_PRIORITIES).default('Normal'), language: z.string().max(40).default('English'), message: z.string().trim().min(3).max(10_000), publishType: z.enum(['Instant', 'Scheduled']).default('Instant'),
-  scheduledFor: z.string().datetime({ offset: true }).optional(), channels: z.array(z.enum(CHANNELS)).min(1).default(['In-App']), ackRequired: z.boolean().default(false), approvalLevel: z.string().max(60).optional(),
+  title: z.string().trim().min(3).max(200), subject: z.string().trim().max(250).default(''), type: zMaster('broadcastTypes', 60).default('Announcement'), audienceLabel: z.string().max(120).default(''), audience,
+  priority: z.enum(BROADCAST_PRIORITIES).default('Normal'), language: zMaster('broadcastLanguages', 40).default('English'), message: z.string().trim().min(3).max(10_000), publishType: z.enum(['Instant', 'Scheduled']).default('Instant'),
+  scheduledFor: z.string().datetime({ offset: true }).optional(), channels: z.array(z.enum(CHANNELS)).min(1).default(['In-App']), ackRequired: z.boolean().default(false), approvalLevel: zMaster('broadcastApprovalLevels', 60).or(z.literal('')).optional(),
   attachment: z.object({ fileId: z.string().max(40).optional(), name: z.string().max(200), sizeKb: z.number().int().min(0) }).optional(), submit: z.boolean().default(true),
 })
 
@@ -77,7 +78,7 @@ broadcastRouter.get('/push', requireRight('Broadcast', 'View'), async (_req, res
   const rows = await PushCampaign.find({ deleted: false }).sort('-createdAt').lean()
   res.json({ items: rows.map((c) => ({ ...c, status: svc.campaignStatus(c) })) })
 })
-broadcastRouter.post('/push', requireRight('Broadcast', 'Create'), validate({ body: z.object({ campaignName: z.string().trim().min(3).max(120), title: z.string().trim().min(3).max(120), description: z.string().trim().min(3).max(1000), organizationUnits: z.array(z.string().max(100)).max(20).default([]), departments: z.array(z.string().max(100)).max(20).default([]), designations: z.array(z.string().max(100)).max(20).default([]), audience: z.string().max(120).default('All Active Users (System-wide)'), fromDate: zIsoDate, toDate: zIsoDate, priority: z.enum(['High', 'Normal', 'Critical']).default('High') }) }), async (req, res) => {
+broadcastRouter.post('/push', requireRight('Broadcast', 'Create'), validate({ body: z.object({ campaignName: z.string().trim().min(3).max(120), title: z.string().trim().min(3).max(120), description: z.string().trim().min(3).max(1000), organizationUnits: z.array(z.string().max(100)).max(20).default([]), departments: z.array(zMaster('departments', 100)).max(20).default([]), designations: z.array(zMaster('designations', 100)).max(20).default([]), audience: zMaster('pushAudiences').default('All Active Users (System-wide)'), fromDate: zIsoDate, toDate: zIsoDate, priority: z.enum(['High', 'Normal', 'Critical']).default('High') }) }), async (req, res) => {
   res.status(201).json(await svc.createCampaign(req.valid.body))
 })
 broadcastRouter.post('/push/:id/toggle', requireRight('Broadcast', 'Edit'), async (req, res) => {
