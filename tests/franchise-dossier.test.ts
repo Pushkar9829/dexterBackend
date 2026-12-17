@@ -141,7 +141,6 @@ describe('PATCH /franchises/:id dossier', () => {
     for (const bad of [
       { unknownKey: 'x' },
       { hitachiAtms: [row('1'), row('2'), row('3')] }, // 48 has rows A–B only
-      { nearestAtms: [{ ...row('1'), siteType: 'Roof' }] },
       { nearestAtms: [{ ...row('1'), extra: 1 }] },
       { images: Array.from({ length: 16 }, () => null) },
       { documents: [{ status: 'Maybe' }] },
@@ -151,6 +150,10 @@ describe('PATCH /franchises/:id dossier', () => {
       expect(r.status, JSON.stringify(bad)).toBe(400)
       expect(r.body.error.code).toBe('VALIDATION_ERROR')
     }
+    // ATM site type comes from the admin-editable 'atmLocationTypes' master (masters wiring): an unknown value is a MASTER_VALUE error
+    const roof = await api().patch(url).set(auth(admin)).send({ dossier: { nearestAtms: [{ ...row('1'), siteType: 'Roof' }] } })
+    expect(roof.status).toBe(400)
+    expect(roof.body.error.code).toBe('MASTER_VALUE')
     // 146 stays system provisioned
     const erp = (await Franchise.findOne({ frId: fr.frId }).lean())!.dossier?.dexterErpUserId
     await api().patch(url).set(auth(admin)).send({ dossier: { dexterErpUserId: 'DXT-HACK' } }).expect(200)

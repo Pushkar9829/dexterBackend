@@ -8,7 +8,7 @@ import { DOSSIER_KEYS, DOSSIER_STRUCT_KEYS, MASTER_DOSSIER_KEYS, type FranchiseD
 export const fileRef = z.object({ name: z.string().trim().min(1).max(200), size: z.number().int().min(0).max(200 * 1024 * 1024), fileId: z.string().trim().max(60).optional() }).strict()
 const cell = z.string().trim().max(100)
 /** 47 / 48 table row (A–E / A–B). */
-export const atmRow = z.object({ atmId: cell, bank: cell, siteType: z.enum(['', 'Onsite', 'Offsite']), distance: cell, direction: cell, avgTxn: cell }).partial().strict()
+export const atmRow = z.object({ atmId: cell, bank: cell, siteType: z.string().trim().max(60) /* 'atmLocationTypes' master ('' = not set); checked in the service */, distance: cell, direction: cell, avgTxn: cell }).partial().strict()
 /** Checklist for WLA Site (8 documents, Sumit's DOCUMENTS order): Yes / No + attachment. */
 export const docRow = z.object({ status: z.enum(['', 'Yes', 'No']).optional(), file: fileRef.nullable().optional() }).strict()
 

@@ -9,7 +9,7 @@ import { escapeRegex } from '../../lib/pagination.js'
 import { AlfRecord, outstandingOf } from '../alf/model.js'
 import { AuditLog } from '../audit/model.js'
 import { audit } from '../audit/service.js'
-import { addressSnapshot, DakAddress, OutwardDak, type DAK_DEPARTMENTS } from '../courier/model.js'
+import { addressSnapshot, DakAddress, OutwardDak } from '../courier/model.js'
 import { createOutwardDak } from '../courier/routes.js'
 import { financeModel } from '../finance/engine.js'
 import { Franchise } from '../franchises/model.js'
@@ -18,7 +18,7 @@ import { attachFile, resolveSite } from '../opsintel/shared.js'
 import { lifecycleStatusOf } from '../sites/lifecycle.js'
 import { Site } from '../sites/model.js'
 import {
-  ACTIVE_STATUSES, CHECKLIST_ITEMS, chequesDone, CLOSURE_STATUSES, DEDUCTION_HEADS, FNF_PAYMENT_MODES, latestReturns, MANUAL_CHECKS, OUTSTANDING_HEADS, refreshDerived, RETURN_STATUSES, SiteClosure, UTR_MODES,
+  ACTIVE_STATUSES, CHECKLIST_ITEMS, chequesDone, CLOSURE_STATUSES, FNF_PAYMENT_MODES, latestReturns, MANUAL_CHECKS, refreshDerived, RETURN_STATUSES, SiteClosure, UTR_MODES,
   type ChecklistKey, type ChequeReturn, type FnfCalc, type FnfLine, type FnfPayment, type SiteClosureDoc,
 } from './model.js'
 import { setChequeReturnState } from './sync.js'
@@ -31,7 +31,7 @@ const rupees = (p: number) => `₹${(p / 100).toLocaleString('en-IN', { minimumF
 export const closureMeta = async () => ({
   statuses: CLOSURE_STATUSES, reasons: await masterValues('closureReasons'),
   reasonOptions: (await masterOptions('closureReasons')).filter((o) => o.active).map((o) => ({ value: o.value, label: o.label })), checklist: CHECKLIST_ITEMS, returnStatuses: RETURN_STATUSES,
-  outstandingHeads: OUTSTANDING_HEADS, deductionHeads: DEDUCTION_HEADS, paymentModes: FNF_PAYMENT_MODES, utrModes: UTR_MODES,
+  outstandingHeads: await masterValues('fnfOutstandingHeads'), deductionHeads: await masterValues('fnfDeductionHeads'), paymentModes: FNF_PAYMENT_MODES, utrModes: UTR_MODES,
 })
 
 async function load(closureId: string) {
@@ -206,7 +206,7 @@ export type ReturnInput = {
   chargesPaise: number
   paidBy: { kind: 'Employee' | 'Department' | 'Company'; name: string }
   paymentProofFileId?: string
-  department: (typeof DAK_DEPARTMENTS)[number]
+  department: string
   branch: string
   handledBy: string
   handledByCode: string
@@ -315,6 +315,10 @@ export async function saveFnf(closureId: string, b: { outstanding: ManualLine[];
     assertNotAwaitingApproval(c, 'FNF calculation')
     if (c.payment) throw conflict('The FNF payment is already recorded — the calculation is locked', 'FNF_PAID')
     for (const d of b.deductions) if (!d.remark?.trim()) throw badRequest(`Give the reason for the "${d.head}" deduction`, { fields: ['deductions'] }, 'REASON_REQUIRED')
+    // heads come from admin-editable masters; heads already on the saved FNF stay valid when re-saved
+    const savedHeads = (k: 'outstanding' | 'deductions') => (c.fnf?.[k] ?? []).filter((l) => l.source === 'Manual').map((l) => l.head)
+    for (const l of b.outstanding) l.head = (await assertMaster('fnfOutstandingHeads', l.head, { allowStored: savedHeads('outstanding'), field: 'outstanding.head' }))!
+    for (const l of b.deductions) l.head = (await assertMaster('fnfDeductionHeads', l.head, { allowStored: savedHeads('deductions'), field: 'deductions.head' }))!
     const sd = await sdOf(c.siteId)
     const sys = await systemOutstanding(c.siteId)
     const manual = (list: ManualLine[], p: string): FnfLine[] => list.map((l, i) => ({ lineId: `${p}${i + 1}`, source: 'Manual', head: l.head, ref: l.ref, amountPaise: l.amountPaise, remark: l.remark }))

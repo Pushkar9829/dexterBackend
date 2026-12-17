@@ -8,11 +8,11 @@ import type { Action, AppModule } from '../../config/constants.js'
 import { forbidden, unauthorized } from '../../lib/errors.js'
 import { paginate, paginationQuery } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
-import { DAK_DEPARTMENTS, PAID_BY_KINDS } from '../courier/model.js'
+import { PAID_BY_KINDS } from '../courier/model.js'
 import { sendCsv } from '../opsintel/shared.js'
 import { zDate, zPaise } from '../payout/common.js'
 import { zMaster } from '../../lib/masters.js'
-import { CHECKLIST_ITEMS, CLOSURE_STATUSES, DEDUCTION_HEADS, FNF_PAYMENT_MODES, OUTSTANDING_HEADS, RETURN_STATUSES, SiteClosure, type ChecklistKey } from './model.js'
+import { CHECKLIST_ITEMS, CLOSURE_STATUSES, FNF_PAYMENT_MODES, RETURN_STATUSES, SiteClosure, type ChecklistKey } from './model.js'
 import * as svc from './service.js'
 
 import { chainGuard, chainSignoff, pendingBody } from '../access/chains.js'
@@ -124,7 +124,7 @@ closureRouter.post(
       chargesPaise: zPaise.default(0),
       paidBy: z.object({ kind: z.enum(PAID_BY_KINDS), name: z.string().trim().min(2).max(120) }).default({ kind: 'Company', name: 'Dexter India' }),
       paymentProofFileId: z.string().max(40).optional(),
-      department: z.enum(DAK_DEPARTMENTS).default('Projects'),
+      department: zMaster('dakDepartments', 80).default('Projects'),
       branch: z.string().trim().max(80).default(''),
       handledBy: z.string().trim().max(80).default(''),
       handledByCode: z.string().trim().max(40).default(''),
@@ -143,8 +143,8 @@ closureRouter.post('/:closureId/no-cheques', PROJECT, validate({ body: z.object(
 closureRouter.get('/:closureId/fnf', VIEW, async (req, res) => {
   res.json(await svc.fnfPreview(id(req)))
 })
-const line = (heads: readonly [string, ...string[]]) => z.object({ head: z.enum(heads), amountPaise: zPaise.refine((n) => n > 0, 'Amount must be greater than 0'), ref: z.string().trim().max(60).optional(), remark: z.string().trim().max(300).optional() })
-closureRouter.post('/:closureId/fnf', FINANCE, validate({ body: z.object({ outstanding: z.array(line(OUTSTANDING_HEADS)).max(30).default([]), deductions: z.array(line(DEDUCTION_HEADS)).max(30).default([]), remark: z.string().trim().max(500).optional() }) }), async (req, res) => {
+const line = (key: string) => z.object({ head: zMaster(key, 80), amountPaise: zPaise.refine((n) => n > 0, 'Amount must be greater than 0'), ref: z.string().trim().max(60).optional(), remark: z.string().trim().max(300).optional() })
+closureRouter.post('/:closureId/fnf', FINANCE, validate({ body: z.object({ outstanding: z.array(line('fnfOutstandingHeads')).max(30).default([]), deductions: z.array(line('fnfDeductionHeads')).max(30).default([]), remark: z.string().trim().max(500).optional() }) }), async (req, res) => {
   res.json(await svc.saveFnf(id(req), req.valid.body))
 })
 closureRouter.post('/:closureId/payment', FINANCE, validate({ body: z.object({ date: zDate, amountPaise: zPaise, utr: z.string().trim().toUpperCase().regex(/^[A-Z0-9]{6,22}$/, 'UTR: 6-22 letters / digits').optional(), mode: z.enum(FNF_PAYMENT_MODES), proofFileId: z.string().max(40).optional(), remark: z.string().trim().max(500).optional() }) }), async (req, res) => {
