@@ -3,6 +3,7 @@
 // is audited by the service. Defaults (the current app's sample values) are inserted on the first read.
 // Complaint Type Master → /setup-config/complaint-types (model + service in complaints/typeMaster.ts).
 // Address master → /courier/addresses and installation checklists → /installations/checklists (existing endpoints).
+import { masterValues, zMaster } from '../../lib/masters.js'
 import { limitedTo, requireAccess } from '../access/enforce.js'
 import { Router, type Response } from 'express'
 import type { FilterQuery, Model } from 'mongoose'
@@ -13,8 +14,8 @@ import { validate } from '../../lib/validate.js'
 import { sendCsv, type Col } from '../opsintel/shared.js'
 import { WF_MODULES } from '../workflow/model.js'
 import {
-  CFG_STATUSES, CONTACT_STATUSES, ESC_CATEGORIES, ESC_CHANNELS, ESC_LEVEL_TITLES, EscalationContact, NotificationSchedule, ORG_ROOT, ORG_TYPES, OrgUnit,
-  SLA_CATEGORIES, SLA_SEVERITIES, SlaRule,
+  CFG_STATUSES, CONTACT_STATUSES, ESC_LEVEL_TITLES, EscalationContact, NotificationSchedule, ORG_ROOT, OrgUnit,
+  SLA_SEVERITIES, SlaRule,
 } from './model.js'
 import * as svc from './service.js'
 import { DEPARTMENTS, PRIORITIES } from '../complaints/model.js'
@@ -38,10 +39,12 @@ async function exportCsv<T>(res: Response, name: string, model: Model<T>, filter
   sendCsv(res, name, cols, rows.map((d, i) => ({ n: i + 1, ...map(d) })))
 }
 
-setupConfigRouter.get('/meta', (_req, res) => {
+// SLA categories, escalation categories / channels and org unit types are admin-editable masters (System Configuration ›
+// Masters); the consts in model.ts are only their seeds.
+setupConfigRouter.get('/meta', async (_req, res) => {
   res.json({
-    slaCategories: SLA_CATEGORIES, slaSeverities: SLA_SEVERITIES, statuses: CFG_STATUSES, contactStatuses: CONTACT_STATUSES, escalationCategories: ESC_CATEGORIES,
-    channels: ESC_CHANNELS, levelTitles: ESC_LEVEL_TITLES, orgTypes: ORG_TYPES, orgRoot: ORG_ROOT, modules: WF_MODULES,
+    slaCategories: await masterValues('slaCategories'), slaSeverities: SLA_SEVERITIES, statuses: CFG_STATUSES, contactStatuses: CONTACT_STATUSES, escalationCategories: await masterValues('escalationCategories'),
+    channels: await masterValues('escalationChannels'), levelTitles: ESC_LEVEL_TITLES, orgTypes: await masterValues('orgUnitTypes'), orgRoot: ORG_ROOT, modules: WF_MODULES,
   })
 })
 
@@ -50,7 +53,7 @@ const slaBody = z
   .object({
     ruleCode: code,
     ruleName: req('Rule name', 120),
-    category: z.enum(SLA_CATEGORIES),
+    category: zMaster('slaCategories'),
     severity: z.enum(SLA_SEVERITIES),
     targetHours: hours,
     warningHours: hours.optional(),
@@ -62,7 +65,7 @@ const slaBody = z
   })
   .strict()
 const slaPatch = slaBody.partial().extend({ ruleCode: z.string().optional(), warningHours: hours.optional() }).strict()
-const slaQ = listQ.extend({ category: z.enum(SLA_CATEGORIES).optional(), severity: z.enum(SLA_SEVERITIES).optional(), status: z.enum(CFG_STATUSES).optional(), module: z.enum(WF_MODULES).optional() })
+const slaQ = listQ.extend({ category: z.string().trim().max(120).optional(), severity: z.enum(SLA_SEVERITIES).optional(), status: z.enum(CFG_STATUSES).optional(), module: z.enum(WF_MODULES).optional() })
 const slaFilter = (q: z.infer<typeof slaQ>) => ({ ...pickFilters(q, ['category', 'severity', 'status', 'module']), ...textFilter(q.q, ['ruleCode', 'ruleName', 'category', 'breachAction']) })
 
 setupConfigRouter.get('/sla-rules', validate({ query: slaQ }), async (req, res) => {
@@ -95,13 +98,13 @@ setupConfigRouter.delete('/sla-rules/:code', WRITE, async (req, res) => {
 const contactBody = z
   .object({
     level: z.number().int().min(1).max(5),
-    category: req('Incident category', 80),
+    category: zMaster('escalationCategories', 80),
     role: req('Role / designation', 120),
     contactName: req('Contact name', 120),
     email: email.default(''),
     phone: phone.default(''),
     triggerTime: text(160).default(''),
-    channels: z.array(z.enum(ESC_CHANNELS)).max(ESC_CHANNELS.length).default(['Email']).refine((a) => new Set(a).size === a.length, 'Channels are listed twice'),
+    channels: z.array(zMaster('escalationChannels', 60)).max(30).default(['Email']).refine((a) => new Set(a).size === a.length, 'Channels are listed twice'),
     status: z.enum(CONTACT_STATUSES).default('Active'),
     backupContact: text(160).default(''),
     modules: z.array(z.enum(WF_MODULES)).max(WF_MODULES.length).default([]).refine((a) => new Set(a).size === a.length, 'Modules are listed twice'),
@@ -143,7 +146,7 @@ const unitBody = z
   .object({
     code,
     name: req('Unit name', 120),
-    type: z.enum(ORG_TYPES),
+    type: zMaster('orgUnitTypes'),
     parentUnit: req('Parent unit', 120),
     headOfUnit: req('Head of unit', 160),
     location: req('Location', 120),
@@ -155,7 +158,7 @@ const unitBody = z
   })
   .strict()
 const unitPatch = unitBody.partial().extend({ code: z.string().optional() }).strict()
-const unitQ = listQ.extend({ type: z.enum(ORG_TYPES).optional(), status: z.enum(CFG_STATUSES).optional(), parentUnit: z.string().max(120).optional() })
+const unitQ = listQ.extend({ type: z.string().trim().max(120).optional(), status: z.enum(CFG_STATUSES).optional(), parentUnit: z.string().max(120).optional() })
 const unitFilter = (q: z.infer<typeof unitQ>) => ({ ...pickFilters(q, ['type', 'status', 'parentUnit']), ...textFilter(q.q, ['code', 'name', 'headOfUnit', 'location']) })
 
 setupConfigRouter.get('/org-units', validate({ query: unitQ }), async (req, res) => {

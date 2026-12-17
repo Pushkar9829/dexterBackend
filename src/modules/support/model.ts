@@ -7,7 +7,8 @@ export const TICKET_STATUSES = ['Open', 'In Progress', 'Waiting on user', 'Resol
 export type TicketStatus = (typeof TICKET_STATUSES)[number]
 /** Ticket types of the v1 page (frontend/src/pages/user/SupportTickets.tsx "Ticket Type"). */
 export const TICKET_CATEGORIES = ['Operations & CBR', 'Account Mapping', 'Settlement & Payout', 'ATM Terminal Error', 'KYC & Verification', 'General Support'] as const
-export type TicketCategory = (typeof TICKET_CATEGORIES)[number]
+/** Masters: 'ticketCategories' (admin-editable; TICKET_CATEGORIES is its seed). */
+export type TicketCategory = string
 /** Priorities and their response SLA (v1 form: High 4h, Medium 24h, Low 48h). */
 export const TICKET_PRIORITIES = ['High', 'Medium', 'Low'] as const
 export type TicketPriority = (typeof TICKET_PRIORITIES)[number]
@@ -57,7 +58,7 @@ const schema = new Schema<SupportTicketDoc>(
   {
     ticketNo: { type: String, required: true, unique: true },
     subject: { type: String, required: true },
-    category: { type: String, enum: TICKET_CATEGORIES, required: true, index: true },
+    category: { type: String, required: true, index: true },
     priority: { type: String, enum: TICKET_PRIORITIES, required: true, index: true },
     priorityRank: Number,
     description: { type: String, default: '' },

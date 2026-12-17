@@ -27,7 +27,8 @@ export const ORG_ROOT = 'Dexter India Ltd'
 export type SlaRuleDoc = {
   ruleCode: string
   ruleName: string
-  category: (typeof SLA_CATEGORIES)[number]
+  /** Masters: 'slaCategories' (admin-editable; SLA_CATEGORIES is its seed, COMPLAINT_SLA_CATEGORY reserved). */
+  category: string
   severity: (typeof SLA_SEVERITIES)[number]
   targetHours: number
   warningHours?: number
@@ -45,7 +46,7 @@ const SlaRuleSchema = new Schema<SlaRuleDoc>(
   {
     ruleCode: { type: String, required: true, unique: true, uppercase: true, trim: true },
     ruleName: { type: String, required: true },
-    category: { type: String, enum: SLA_CATEGORIES, required: true },
+    category: { type: String, required: true },
     severity: { type: String, enum: SLA_SEVERITIES, required: true },
     targetHours: { type: Number, required: true, min: 0.25 },
     warningHours: Number,
@@ -101,7 +102,8 @@ export const EscalationContact = mongoose.model<EscalationContactDoc>('Escalatio
 export type OrgUnitDoc = {
   code: string
   name: string
-  type: (typeof ORG_TYPES)[number]
+  /** Masters: 'orgUnitTypes' (admin-editable; ORG_TYPES is its seed). */
+  type: string
   parentUnit: string
   headOfUnit: string
   location: string
@@ -116,7 +118,7 @@ const OrgUnitSchema = new Schema<OrgUnitDoc>(
   {
     code: { type: String, required: true, unique: true, uppercase: true, trim: true },
     name: { type: String, required: true, trim: true },
-    type: { type: String, enum: ORG_TYPES, required: true },
+    type: { type: String, required: true },
     parentUnit: { type: String, required: true },
     headOfUnit: { type: String, required: true },
     location: { type: String, required: true },

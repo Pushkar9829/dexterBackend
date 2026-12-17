@@ -8,6 +8,7 @@ import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { escapeRegex } from '../../lib/pagination.js'
 import { env } from '../../config/env.js'
 import { audit } from '../audit/service.js'
+import { assertMaster, assertMasterList } from '../../lib/masters.js'
 import type { WfModule } from '../workflow/model.js'
 import { DEFAULT_ESCALATION_CONTACTS, DEFAULT_ORG_UNITS, DEFAULT_SLA_RULES, defaultSchedules, type ScheduleKey } from './defaults.js'
 import {
@@ -67,6 +68,7 @@ export async function createSlaRule(input: SlaInput) {
     const ruleCode = input.ruleCode.trim().toUpperCase()
     if (await SlaRule.exists({ ruleCode }).session(sess().session ?? null)) throw conflict(`Rule code ${ruleCode} already exists`, 'DUPLICATE')
     checkWarning(input.targetHours, input.warningHours)
+    input = { ...input, category: (await assertMaster('slaCategories', input.category, { field: 'category' }))! }
     await assertOneActivePerModule(input.module, input.status)
     const { module, ...rest } = input
     const [doc] = await SlaRule.create([{ ...rest, ruleCode, ...(module ? { module } : {}), updatedBy: by() }], sess())
@@ -83,6 +85,7 @@ export async function updateSlaRule(code: string, patch: Partial<SlaInput>) {
     immutable('Rule code', patch.ruleCode, doc.ruleCode)
     const before = doc.toObject()
     const { ruleCode: _c, module, ...rest } = patch
+    if (rest.category !== undefined) rest.category = (await assertMaster('slaCategories', rest.category, { allowStored: before.category, field: 'category' }))!
     Object.assign(doc, rest)
     if (module !== undefined) doc.module = module ?? undefined
     checkWarning(doc.targetHours, doc.warningHours ?? undefined)
@@ -136,6 +139,7 @@ async function assertNoDuplicateContact(i: Pick<ContactInput, 'level' | 'categor
 export async function createContact(input: ContactInput) {
   await ready.contacts()
   return withTransaction(async () => {
+    input = { ...input, category: (await assertMaster('escalationCategories', input.category, { field: 'category' }))!, channels: (await assertMasterList('escalationChannels', input.channels, { field: 'channels' }))! }
     await assertNoDuplicateContact(input)
     const contactId = await nextId('ESCC', 3)
     const [doc] = await EscalationContact.create([{ ...input, contactId, updatedBy: by() }], sess())
@@ -152,6 +156,8 @@ export async function updateContact(id: string, patch: Partial<ContactInput> & {
     immutable('Contact ID', patch.contactId, doc.contactId)
     const before = doc.toObject()
     const { contactId: _c, ...rest } = patch
+    if (rest.category !== undefined) rest.category = (await assertMaster('escalationCategories', rest.category, { allowStored: before.category, field: 'category' }))!
+    if (rest.channels !== undefined) rest.channels = (await assertMasterList('escalationChannels', rest.channels, { allowStored: before.channels, field: 'channels' }))!
     Object.assign(doc, rest)
     await assertNoDuplicateContact(doc, doc.contactId)
     doc.updatedBy = by()
@@ -201,6 +207,7 @@ export async function createUnit(input: UnitInput) {
     if (await OrgUnit.exists({ name: nameRx(input.name) }).session(sess().session ?? null)) throw conflict(`A unit named "${input.name}" already exists`, 'DUPLICATE_NAME')
     if (input.name.trim().toLowerCase() === ORG_ROOT.toLowerCase()) throw badRequest(`"${ORG_ROOT}" is the organisation root`, { field: 'name' }, 'VALIDATION_ERROR')
     await assertParent(input.parentUnit)
+    input = { ...input, type: (await assertMaster('orgUnitTypes', input.type, { field: 'type' }))! }
     const [doc] = await OrgUnit.create([{ ...input, code, updatedBy: by() }], sess())
     await audit({ category: 'workflow', entity: 'OrgUnit', ref: code, action: 'Organisation unit created', after: doc!.toObject() })
     return out(doc!.toObject())
@@ -215,6 +222,7 @@ export async function updateUnit(code: string, patch: Partial<UnitInput>) {
     immutable('Unit code', patch.code, doc.code)
     const before = doc.toObject()
     const { code: _c, ...rest } = patch
+    if (rest.type !== undefined) rest.type = (await assertMaster('orgUnitTypes', rest.type, { allowStored: before.type, field: 'type' }))!
     const oldName = doc.name
     if (rest.name && rest.name.trim().toLowerCase() !== oldName.toLowerCase()) {
       if (await OrgUnit.exists({ name: nameRx(rest.name), code: { $ne: doc.code } }).session(sess().session ?? null)) throw conflict(`A unit named "${rest.name}" already exists`, 'DUPLICATE_NAME')

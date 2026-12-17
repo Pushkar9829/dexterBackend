@@ -9,7 +9,8 @@ import { notFound } from '../../lib/errors.js'
 import { allowed, limitedTo, requireAccess } from '../access/enforce.js'
 import { providers } from '../../providers/index.js'
 import { audit } from '../audit/service.js'
-import { PRIORITY_SLA_HOURS, REOPEN_WINDOW_DAYS, SUPPORT_ROLES, TICKET_CATEGORIES, TICKET_PRIORITIES, TICKET_STATUSES } from './model.js'
+import { masterOptions, masterValues, zMaster } from '../../lib/masters.js'
+import { PRIORITY_SLA_HOURS, REOPEN_WINDOW_DAYS, SUPPORT_ROLES, TICKET_PRIORITIES, TICKET_STATUSES } from './model.js'
 import { addComment, assignTicket, attachmentOf, changeStatus, createTicket, deskUsers, exportRows, isDesk, listTickets, loadVisible, view, type Me } from './service.js'
 
 export const supportRouter = Router()
@@ -26,7 +27,7 @@ const listQuery = z.object({
   q: z.string().trim().max(100).optional(),
   status: z.enum(TICKET_STATUSES).optional().or(z.literal('').transform(() => undefined)),
   priority: z.enum(TICKET_PRIORITIES).optional().or(z.literal('').transform(() => undefined)),
-  category: z.enum(TICKET_CATEGORIES).optional().or(z.literal('').transform(() => undefined)),
+  category: z.string().trim().max(120).optional().or(z.literal('').transform(() => undefined)),
   /** Desk only: `me`, `none` (unassigned) or a user id. */
   assigned: z.string().trim().max(40).optional(),
   mine: z.enum(['true', 'false', '1', '0']).optional().transform((v) => v === 'true' || v === '1'),
@@ -37,7 +38,7 @@ const fileIds = z.array(z.string().trim().min(1).max(40)).max(10).optional()
 const createBody = z
   .object({
     subject: z.string().trim().min(3, 'Subject: at least 3 characters').max(160),
-    category: z.enum(TICKET_CATEGORIES),
+    category: zMaster('ticketCategories'),
     priority: z.enum(TICKET_PRIORITIES).default('Medium'),
     description: z.string().trim().max(4000).default(''),
     contactName: z.string().trim().max(80).optional(),
@@ -55,7 +56,8 @@ supportRouter.get('/meta', async (req, res) => {
   const desk = isDesk(await me(req))
   res.json({
     statuses: TICKET_STATUSES,
-    categories: TICKET_CATEGORIES,
+    categories: await masterValues('ticketCategories'),
+    categoryOptions: (await masterOptions('ticketCategories')).filter((o) => o.active).map((o) => ({ value: o.value, label: o.label })),
     priorities: TICKET_PRIORITIES.map((p) => ({ value: p, slaHours: PRIORITY_SLA_HOURS[p] })),
     reopenWindowDays: REOPEN_WINDOW_DAYS,
     isDesk: desk,

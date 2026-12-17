@@ -19,6 +19,7 @@
 //  - Desk public reply / status change → the requester (not for internal notes, not when the requester did it).
 //  - Requester reply / close / reopen → the assignee, or every desk user when unassigned.
 //  - Assignment → the new assignee.
+import { assertMaster } from '../../lib/masters.js'
 import { allowed } from '../access/enforce.js'
 import type { AuthInfo } from '../../middleware/auth.js'
 import { nextSeq } from '../../db/counter.js'
@@ -209,6 +210,8 @@ async function applyUpdate(t: SupportTicketDoc, update: Record<string, unknown>)
 export type CreateInput = { subject: string; category: TicketCategory; priority: TicketPriority; description: string; contactName?: string; employeeCode?: string; attachments?: string[] }
 
 export async function createTicket(input: CreateInput, me: Me) {
+  // Masters: the ticket type is an active value of the admin-editable 'ticketCategories' list
+  input = { ...input, category: (await assertMaster('ticketCategories', input.category, { field: 'category' }))! }
   return withTransaction(async () => {
     const year = new Date().getFullYear()
     const n = await nextSeq(`TKT-${year}`)
