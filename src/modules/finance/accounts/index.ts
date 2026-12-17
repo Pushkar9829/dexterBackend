@@ -6,7 +6,7 @@ import { requireFranchise, zDate } from '../../payout/common.js'
 import { setAccount, setPayout } from '../../sites/service.js'
 import { financeModule } from '../engine.js'
 import { assertMaster, zMaster } from '../../../lib/masters.js'
-import { requireFiles, zAcc, zEmail, zFileIds, zIfsc, zMobile, zPan, zText } from '../shared.js'
+import { requireDocTypes, requireFiles, zAcc, zEmail, zFileIds, zIfsc, zMobile, zPan, zText } from '../shared.js'
 
 // ── account opening ──────────────────────────────────────────────────────
 // client UAT 13.12.2026: Franchise Details (application date set by the system, account type + account opening name),
@@ -47,6 +47,7 @@ export const accountOpenings = financeModule({
   hooks: {
     async prepare(d, { site, existing }) {
       await requireFiles(d.documentFileIds)
+      await requireDocTypes(d.documentFileIds, 'accountOpening', existing?.data.documentFileIds)
       const fr = site ? await requireFranchise(site.frId) : null
       // application date: set by the system on the first save and kept after that
       const applicationDate = existing?.data.applicationDate ?? new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10)
@@ -87,13 +88,14 @@ export const acChangeRequests = financeModule({
   computed: ['siteSync'],
   searchFields: ['franchiseeName', 'mobileNo'],
   hooks: {
-    async prepare(d, { site }) {
+    async prepare(d, { site, existing }) {
       if (d.hasSettlementChange && !d.settlementNew) throw badRequest('New settlement account particulars are required', undefined, 'SETTLEMENT_REQUIRED')
       if (d.hasPayoutChange && !d.payoutNew) throw badRequest('New payout account particulars are required', undefined, 'PAYOUT_REQUIRED')
       if (!d.hasSettlementChange && !d.hasPayoutChange) throw badRequest('Nothing to change — select the settlement and / or payout account')
       if (d.hasSettlementChange && d.settlementNew && d.settlementExisting?.accountNumber === d.settlementNew.accountNumber) throw badRequest('The new settlement account equals the existing one', undefined, 'SAME_ACCOUNT')
       // Sumit's form: documents are optional (client 12.12.2026)
       await requireFiles(d.documentFileIds)
+      await requireDocTypes(d.documentFileIds, 'acChange', existing?.data.documentFileIds)
       const fr = site ? await requireFranchise(site.frId) : null
       // existing particulars come from the Site Master, not the client; the franchisee name is editable as in Sumit's form
       return {
@@ -155,6 +157,7 @@ export const payoutAccounts = financeModule({
     async prepare(d, { site, existing }) {
       d.accountType = await assertMaster('bankAccountTypes', d.accountType, { allowStored: existing?.data.accountType, field: 'accountType' })
       await requireFiles([...d.documentFileIds, d.documentFileId])
+      await requireDocTypes(d.documentFileIds, 'payoutAccount', existing?.data.documentFileIds)
       const fr = site ? await requireFranchise(site.frId) : null
       // effective date: the system sets it (today, IST) — not typed by the user
       return { ...d, frName: d.frName?.trim() || fr?.name, effectiveFrom: new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10) }

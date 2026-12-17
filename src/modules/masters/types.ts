@@ -30,7 +30,11 @@ export type SeedValue =
       /** parent option value (dependent lists, e.g. circle → state) */
       parent?: string
       description?: string
-      /** behaviour flags read by code (e.g. { dispatch: true }, { gstStateCode: '09' }) */
+      /**
+       * behaviour flags read by code (e.g. { dispatch: true }, { gstStateCode: '09' }). Common flags:
+       * hideOnForm = not offered for NEW entries on forms (a record that stores it still shows / saves it);
+       * <tags.field> = the form lists the value applies to (see MasterDef.tags).
+       */
       meta?: Record<string, unknown>
     }
 
@@ -56,9 +60,19 @@ export type MasterDef = {
   allowInlineAdd?: boolean
   /** Dependent list: each option names its parent option of this key (e.g. districts → states). */
   parentKey?: string
+  /**
+   * One master shared by several form lists: each value carries `meta[field]` = the list ids it applies to (e.g.
+   * financeDocTypes meta.lists = ['vendorKyc', 'settlementWla']). Forms read it with a filter ({ field, value });
+   * a value WITHOUT the tag applies to every list. The admin screen edits the tags with these options.
+   */
+  tags?: { field: string; title: string; options: { value: string; label: string }[] }
   /** Today's values (exact text of today's code consts, merged and de-duplicated). Inserted once, never re-inserted. */
   seed: SeedValue[]
-  /** Bump when values are added to `seed` after a key was first seeded: inserts the new values once (insert-only; existing / deactivated values untouched). */
+  /**
+   * Bump when `seed` changes after a key was first seeded: inserts the new values once (insert-only; existing /
+   * deactivated values untouched) and fills seed `meta` flags that an existing row of the same value does not have yet
+   * (a flag the admin already set — even to false — is never overwritten).
+   */
   seedRev?: number
   usage?: UsageSource[]
   /**

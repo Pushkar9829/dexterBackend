@@ -3,6 +3,7 @@
 // inactive value is accepted on edit (another inactive value is not).
 import { beforeAll, describe, expect, it } from 'vitest'
 import { Franchise } from '../src/modules/franchises/model.js'
+import { KycCase } from '../src/modules/onboarding/model.js'
 import { Site } from '../src/modules/sites/model.js'
 import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
 
@@ -82,5 +83,25 @@ describe('site closure FNF: outstanding / deduction heads', () => {
     masterErr(await api().post(`${P}/site-closures/${id}/fnf`).set(auth(fin)).send(body(out.b.value, ded.a.value)))
     // the reserved 'ALF outstanding' head always works
     expect((await api().post(`${P}/site-closures/${id}/fnf`).set(auth(fin)).send(body('ALF outstanding', ded.a.value))).status).toBe(200)
+  })
+})
+
+describe('KYC case › entity type (kycEntityTypes, separate from franchiseEntityTypes)', () => {
+  it('HUF / added values accepted, inactive rejected on open and on change, stored value kept on edit', async () => {
+    const free = async () => (await Franchise.findOne({ tier: 'Franchise', frId: { $nin: await KycCase.distinct('franchiseId') } }).lean())!.frId
+    const fields = (entityType: string) => ({ pan: 'PQRSX6789L', entityType, nameOnPan: 'Test Owner', dob: '1980-01-01', aadhaarLast4: '4321', address: 'Main Road, Pune' })
+    const open = async (entityType: string) => api().post(`${P}/onboarding/kyc`).set(auth(admin)).send({ franchiseId: await free(), fields: fields(entityType) })
+    const huf = await open('HUF')
+    expect(huf.status, JSON.stringify(huf.body)).toBe(201)
+    const t = await pair('kycEntityTypes', 'entity')
+    const c = await open(t.a.value)
+    expect(c.status, JSON.stringify(c.body)).toBe(201)
+    masterErr(await open(t.b.value))
+    await deactivate('kycEntityTypes', t.a.code)
+    const id = c.body.caseId as string
+    const same = await api().patch(`${P}/onboarding/kyc/${id}`).set(auth(admin)).send({ fields: { entityType: t.a.value, address: '12 MG Road, Pune' } })
+    expect(same.status, JSON.stringify(same.body)).toBe(200)
+    masterErr(await api().patch(`${P}/onboarding/kyc/${id}`).set(auth(admin)).send({ fields: { entityType: t.b.value } }))
+    expect((await api().patch(`${P}/onboarding/kyc/${id}`).set(auth(admin)).send({ fields: { entityType: 'Other' } })).body.fields.entityType).toBe('Other')
   })
 })

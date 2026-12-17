@@ -135,7 +135,9 @@ export const OPERATIONS_DEFS: MasterDef[] = [
     module: 'Chargeback',
     description: 'Nature of incident of a chargeback. Self Funding cases are always saved as "Chargeback Raised".',
     lockedCodes: ['Chargeback Raised'],
-    seed: ['Pre-Arbitration Raise', 'Good Faith Claim', 'Chargeback Representation', { value: 'Chargeback Raised', locked: true }, 'Representment Filed', 'Arbitration Accepted'],
+    // seedRev 2: 'Chargeback Raised' carries meta.hideOnForm (the system writes it for Self Funding cases; not offered on the FFM form)
+    seed: ['Pre-Arbitration Raise', 'Good Faith Claim', 'Chargeback Representation', { value: 'Chargeback Raised', locked: true, meta: { hideOnForm: true } }, 'Representment Filed', 'Arbitration Accepted'],
+    seedRev: 2,
     usage: [{ collection: 'disputes_chargeback', field: 'natureOfIncident', label: 'Chargebacks' }],
     fields: ['service/disputes/CbForm.tsx:204 Chargeback › Nature of incident', 'mobile/screens/chargeback/EvidenceForm.tsx:133 Evidence › Nature of incident'],
   },
@@ -339,6 +341,17 @@ export const OPERATIONS_DEFS: MasterDef[] = [
     seed: ['ATM', 'CRM'],
     usage: [{ collection: 'hamp_rows', field: 'type', label: 'HAMP rows' }],
     fields: ['operations/hamp/HampReport.tsx:151 HAMP › ATM / CRM tab'],
+  },
+  {
+    key: 'rpMachineTypes',
+    title: 'RP roll / SF machine types',
+    section: 'operations',
+    module: 'RP rolls',
+    description: `Machine type of an RP roll dispatch and of the SF checklist (NCR / CRM / Perto). The server maps the Site Master machine onto these codes (opsintel siteMachine). ${FIXED}`,
+    codesLocked: true,
+    seed: ['NCR', 'CRM', 'Perto'],
+    usage: [{ collection: 'rp_rolls', field: 'machineType', label: 'RP roll dispatches' }],
+    fields: ['operations/rprolls/RpRollsEntry.tsx:263 RP roll › Machine type', 'operations/rprolls/RpRollsList.tsx:611 RP roll list › Machine type', 'operations/cash/CashOverview.tsx:441 SF checklist › Machine type'],
   },
   {
     key: 'rpDeliveryStatuses',

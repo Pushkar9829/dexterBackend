@@ -219,3 +219,60 @@ describe('dak masters façade', () => {
     expect(m.body.added).toEqual(['Shree Maruti Courier'])
   })
 })
+
+describe('per-list filter (MasterDef.tags) and hideOnForm', () => {
+  it('masterOptions / assertMaster filter by the meta tag; an untagged value applies to every list', async () => {
+    const f = { field: 'lists', value: 'acChange' }
+    const vals = (await masterOptions('financeDocTypes', { filter: f })).map((o) => o.value)
+    expect(vals).toEqual(['Cancelled Cheque', 'Bank Statement', 'PAN Card Copy', 'Passbook Copy', 'Branch NOC Letter'])
+    expect(await assertMaster('financeDocTypes', 'Passbook Copy', { filter: f })).toBe('Passbook Copy')
+    await expect(assertMaster('financeDocTypes', 'Voter ID', { filter: f })).rejects.toMatchObject({ code: 'MASTER_VALUE' })
+    expect(await assertMaster('financeDocTypes', 'Voter ID', { filter: f, allowStored: 'Voter ID' })).toBe('Voter ID') // stored value on edit
+    const add = await api().post(`${P}/masters/financeDocTypes`).set(auth(t.admin)).send({ label: 'Board Resolution Copy' })
+    expect(add.status).toBe(201)
+    expect(await assertMaster('financeDocTypes', 'Board Resolution Copy', { filter: f })).toBe('Board Resolution Copy') // untagged → every list
+    const tag = await api().patch(`${P}/masters/financeDocTypes/${add.body.code}`).set(auth(t.admin)).send({ meta: { lists: ['accountOpening'] } })
+    expect(tag.body.meta).toMatchObject({ lists: ['accountOpening'] })
+    await expect(assertMaster('financeDocTypes', 'Board Resolution Copy', { filter: f })).rejects.toMatchObject({ code: 'MASTER_VALUE' })
+    expect(await assertMaster('financeDocTypes', 'Board Resolution Copy', { filter: { field: 'lists', value: 'accountOpening' } })).toBe('Board Resolution Copy')
+    const reg = await api().get(`${P}/masters/financeDocTypes`).set(auth(t.ops))
+    expect(reg.body.tags.field).toBe('lists')
+    expect(reg.body.tags.options.map((o: any) => o.value)).toContain('vendorKyc')
+  })
+  it('hideOnForm is a meta flag the admin toggles; the value stays active and valid on the server', async () => {
+    const opts = await masterOptions('legalOtherCategories')
+    expect(opts.filter((o) => o.meta?.hideOnForm).map((o) => o.value).sort()).toEqual(['Bank Mandate', 'Board Resolution', 'Legal Notice', 'MF Agreement', 'Power of Attorney', 'SMF Agreement'])
+    expect((await masterOptions('cbNatureOfIncident')).find((o) => o.value === 'Chargeback Raised')!.meta).toMatchObject({ hideOnForm: true })
+    const c = await code('legalOtherCategories', 'Indemnity Bond')
+    const r = await api().patch(`${P}/masters/legalOtherCategories/${c}`).set(auth(t.admin)).send({ meta: { hideOnForm: true } })
+    expect(r.status).toBe(200)
+    expect(r.body).toMatchObject({ active: true, meta: { hideOnForm: true } })
+    expect(await assertMaster('legalOtherCategories', 'Indemnity Bond')).toBe('Indemnity Bond')
+    expect((await api().patch(`${P}/masters/legalOtherCategories/${c}`).set(auth(t.admin)).send({ meta: { hideOnForm: false } })).body.meta.hideOnForm).toBe(false)
+  })
+  it('seedRev fills seed meta flags an existing row lacks, never one the admin set', async () => {
+    const key = 'legalOtherCategories'
+    const def = masterDef(key)!
+    await Category.updateOne({ key, value: 'Bank Mandate' }, { $unset: { meta: 1 } })
+    await Category.updateOne({ key, value: 'Power of Attorney' }, { $set: { meta: { hideOnForm: false } } })
+    await SetupSeedMark.deleteOne({ _id: seedMarkId(key, def.seedRev) })
+    resetMasterSeedMemo()
+    await seedMasters()
+    invalidateMasters()
+    const opts = await masterOptions(key)
+    expect(opts.find((o) => o.value === 'Bank Mandate')!.meta).toMatchObject({ hideOnForm: true })
+    expect(opts.find((o) => o.value === 'Power of Attorney')!.meta).toMatchObject({ hideOnForm: false })
+    expect(opts.filter((o) => o.value === 'Bank Mandate')).toHaveLength(1)
+  })
+  it('new keys: craAgencies codes with names, rpMachineTypes fixed, kycEntityTypes, applicationCategories form tags', async () => {
+    const cra = await masterOptions('craAgencies')
+    expect(cra.find((o) => o.value === 'CMS')).toMatchObject({ label: 'CMS Info Systems', locked: true, active: true })
+    expect(cra.filter((o) => ['CMS', 'SIS', 'Writer', 'Brinks', 'Other'].includes(o.value))).toHaveLength(5)
+    expect((await masterOptions('rpMachineTypes')).map((o) => o.value)).toEqual(['NCR', 'CRM', 'Perto'])
+    expect(masterDef('rpMachineTypes')!.codesLocked).toBe(true)
+    expect((await masterOptions('kycEntityTypes')).map((o) => o.value)).toEqual(['Proprietorship', 'Individual', 'Partnership', 'Private Limited', 'LLP', 'Public Limited', 'HUF', 'Firm', 'Other'])
+    expect((await masterOptions('kycEntityTypes', { filter: { field: 'lists', value: 'upload' } })).map((o) => o.value)).toEqual(['Proprietorship', 'Individual', 'Partnership', 'Private Limited', 'LLP'])
+    expect((await masterOptions('franchiseEntityTypes')).map((o) => o.value)).not.toContain('HUF')
+    expect((await masterOptions('applicationCategories', { filter: { field: 'forms', value: 'masterForm' } })).map((o) => o.value)).toEqual(['Master Franchise', 'Super Master Franchise'])
+  })
+})

@@ -101,6 +101,19 @@ const financeDocTypes: MasterDef = {
   description:
     'Document type picked when uploading finance documents (stored as the file purpose) and on the vendor KYC table. meta.lists = the form lists that offered the value today. PAN Card and Aadhaar No. are reserved: the vendor KYC table pre-fills them.',
   lockedCodes: ['PAN Card', 'Aadhaar No.'],
+  tags: {
+    field: 'lists',
+    title: 'Offered on',
+    options: [
+      { value: 'vendorKyc', label: 'Settlement mapping › Vendor KYC' },
+      { value: 'settlementWla', label: 'Settlement mapping › Documents (WLA)' },
+      { value: 'settlementAxisIcici', label: 'Settlement mapping › Documents (Axis Indent / ICICI)' },
+      { value: 'acChange', label: 'A/C change request › Documents' },
+      { value: 'accountOpening', label: 'Account opening › Documents' },
+      { value: 'payoutAccount', label: 'Payout account mapping › Documents' },
+      { value: 'beneficiary', label: 'Payout beneficiary › Document type' },
+    ],
+  },
   // FE only (no BE const): RecordForm.tsx:457/478 KYC; registers.tsx:974, :975, :1084, :1164, :1286; @/pages/payout/accounts/model.ts:26
   seed: [
     { value: 'PAN Card', meta: { lists: ['vendorKyc', 'settlementWla', 'accountOpening', 'payoutAccount'] } },

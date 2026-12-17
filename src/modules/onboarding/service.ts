@@ -3,6 +3,7 @@ import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { logger } from '../../lib/logger.js'
+import { assertMaster } from '../../lib/masters.js'
 import { kycProvider } from '../../providers/kyc.js'
 import { audit } from '../audit/service.js'
 import { Employee } from '../employees/model.js'
@@ -693,6 +694,8 @@ export async function openKycCase(input: { franchiseId: string; applicant?: stri
     const fr = await Franchise.findOne({ frId: input.franchiseId }, null, sess())
     if (!fr) throw badRequest(`Franchise ${input.franchiseId} not found`, undefined, 'FRANCHISE_NOT_FOUND')
     if (await KycCase.exists({ franchiseId: fr.frId, status: 'Under Verification' }).session(sess().session ?? null)) throw conflict('A KYC case for this franchise is already under verification', 'DUPLICATE')
+    // Masters: entity type from 'kycEntityTypes' (admin-editable; HUF / Other exist only there)
+    input.fields.entityType = (await assertMaster('kycEntityTypes', input.fields.entityType, { field: 'fields.entityType' })) ?? input.fields.entityType
     const caseId = await bizId('KYCCASE', 'FR-APP', 4, 2418)
     const a = currentActor()
     const [k] = await KycCase.create(
@@ -752,8 +755,9 @@ export async function updateKycReview(caseId: string, patch: { note?: string; ch
       for (const key of KYC_FIELD_KEYS) {
         const raw = patch.fields[key]
         if (raw === undefined) continue
-        const v = key === 'pan' ? raw.trim().toUpperCase() : raw.trim()
+        let v = key === 'pan' ? raw.trim().toUpperCase() : raw.trim()
         if ((cur[key] ?? '') === v) continue
+        if (key === 'entityType') v = (await assertMaster('kycEntityTypes', v, { allowStored: cur.entityType, field: 'fields.entityType' })) ?? v
         next[key] = key === 'fatherName' && !v ? undefined : v
         changed.push(key)
       }

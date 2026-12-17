@@ -27,6 +27,7 @@ const defOut = (d: MasterDef) => ({
   key: d.key, title: d.title, section: d.section, module: d.module, description: d.description ?? '', codesLocked: !!d.codesLocked,
   lockedCodes: d.lockedCodes ?? [], allowInlineAdd: !!d.allowInlineAdd, parentKey: d.parentKey, hasUsage: !!d.usage?.length,
   usage: (d.usage ?? []).map((u) => ({ collection: u.collection, field: u.field, label: u.label })), fields: d.fields ?? [],
+  tags: d.tags,
 })
 
 /**

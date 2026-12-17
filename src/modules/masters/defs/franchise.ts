@@ -369,7 +369,13 @@ export const FRANCHISE_DEFS: MasterDef[] = [
     module: 'Application wizard',
     description: `Application category / franchise tier of an application (wizard branching). ${C_NOTE}`,
     codesLocked: true,
-    seed: [{ value: 'Franchise', label: 'Unit Franchise (ATM Site)' }, 'Master Franchise', 'Super Master Franchise'],
+    // seedRev 2: meta.forms = where each code is offered (the Master form's "Franchise category" shows Master / Super Master only)
+    seed: [
+      { value: 'Franchise', label: 'Unit Franchise (ATM Site)', meta: { forms: ['wizard'] } },
+      { value: 'Master Franchise', meta: { forms: ['wizard', 'masterForm'] } },
+      { value: 'Super Master Franchise', meta: { forms: ['wizard', 'masterForm'] } },
+    ],
+    seedRev: 2,
     usage: [
       { collection: APPS, field: 'type', label: 'Applications' },
       { collection: APPS, field: 'form.franchiseCategory', label: 'Applications (form)' },
@@ -404,6 +410,28 @@ export const FRANCHISE_DEFS: MasterDef[] = [
       'franchise/Kyc.tsx:912 KYC details › Entity type',
       'franchise/KycUpload.tsx:216 KYC upload › Entity type',
     ],
+  },
+  {
+    key: 'kycEntityTypes',
+    title: 'KYC entity types',
+    section: 'franchise',
+    module: 'KYC',
+    description: 'Entity type on a KYC case (review screen and KYC upload). Separate from Entity Types (franchise record): HUF and Other exist only here. meta.lists = the KYC form lists the value is offered on.',
+    tags: { field: 'lists', title: 'Offered on', options: [{ value: 'review', label: 'KYC review (edit details)' }, { value: 'upload', label: 'KYC upload' }] },
+    // FE only today: franchise/Kyc.tsx:841 ENTITY_TYPES (review) ⊇ franchise/KycUpload.tsx:20 ENTITY_TYPES (upload)
+    seed: [
+      { value: 'Proprietorship', meta: { lists: ['review', 'upload'] } },
+      { value: 'Individual', meta: { lists: ['review', 'upload'] } },
+      { value: 'Partnership', meta: { lists: ['review', 'upload'] } },
+      { value: 'Private Limited', meta: { lists: ['review', 'upload'] } },
+      { value: 'LLP', meta: { lists: ['review', 'upload'] } },
+      { value: 'Public Limited', meta: { lists: ['review'] } },
+      { value: 'HUF', meta: { lists: ['review'] } },
+      { value: 'Firm', meta: { lists: ['review'] } },
+      { value: 'Other', meta: { lists: ['review'] } },
+    ],
+    usage: [{ collection: 'kyc_cases', field: 'fields.entityType', label: 'KYC cases' }],
+    fields: ['franchise/Kyc.tsx:912 KYC review › Entity type', 'franchise/KycUpload.tsx:216 KYC upload › Entity type'],
   },
   {
     key: 'applicantTypes',

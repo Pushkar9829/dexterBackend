@@ -196,3 +196,30 @@ describe('list options read the masters (FE-only fields)', () => {
     expect(o.body.defaultWla).toBe('HPY')
   })
 })
+
+describe('cash forecast CRA feasibility (craAgencies: stored code, full name as label)', () => {
+  it('codes accepted with the CMS default, admin value accepted, inactive rejected, stored value kept on edit', async () => {
+    const meta = await api().get(`${P}/forecast/meta`).set(auth(t.finance))
+    expect(meta.body.cra).toEqual(expect.arrayContaining(['CMS', 'SIS', 'Writer', 'Brinks', 'Other']))
+    expect(meta.body.craOptions.find((o: any) => o.value === 'SIS').label).toBe('SIS Prosegur')
+    const body = (date: string, over: Record<string, unknown> = {}) => ({ kind: 'SF', date, atmId: s.sf, morningBalancePaise: 1_000_00, dispensedPaise: 1_000_00, todaysIndentPaise: 5_000_000, requiredIndentPaise: 5_000_000, ...over })
+    const def = await api().post(`${P}/forecast/cash`).set(auth(t.finance)).send(body(daysAgo(20)))
+    expect(def.status, JSON.stringify(def.body)).toBe(201)
+    expect(def.body.craFeasibility).toBe('CMS')
+    const v = await add('craAgencies', 'Radiant Cash Management')
+    const r = await api().post(`${P}/forecast/cash`).set(auth(t.finance)).send(body(daysAgo(21), { craFeasibility: v }))
+    expect(r.status, JSON.stringify(r.body)).toBe(201)
+    expect(r.body.craFeasibility).toBe('Radiant Cash Management')
+    await setActive('craAgencies', v, false)
+    await setActive('craAgencies', 'Writer', false)
+    masterErr(await api().post(`${P}/forecast/cash`).set(auth(t.finance)).send(body(daysAgo(22), { craFeasibility: v })))
+    const same = await api().patch(`${P}/forecast/cash/${r.body.forecastId}`).set(auth(t.finance)).send({ craFeasibility: v, reason: 'kept' })
+    expect(same.status, JSON.stringify(same.body)).toBe(200)
+    masterErr(await api().patch(`${P}/forecast/cash/${r.body.forecastId}`).set(auth(t.finance)).send({ craFeasibility: 'Writer' }))
+    expect((await api().patch(`${P}/forecast/cash/${r.body.forecastId}`).set(auth(t.finance)).send({ craFeasibility: 'Brinks' })).body.craFeasibility).toBe('Brinks')
+    // the reserved default cannot be deactivated
+    const cms = (await masterOptions('craAgencies')).find((o) => o.value === 'CMS')!.code
+    expect((await api().patch(`${P}/masters/craAgencies/${cms}`).set(auth(t.admin)).send({ active: false })).status).toBe(409)
+    await setActive('craAgencies', 'Writer', true)
+  })
+})

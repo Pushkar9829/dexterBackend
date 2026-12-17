@@ -35,6 +35,7 @@ export async function createForecast(i: ForecastInput) {
   return withTransaction(async () => {
     const actor = currentActor()
     checkIndent(i)
+    i.craFeasibility = (await assertMaster('craAgencies', i.craFeasibility, { field: 'craFeasibility' })) ?? 'CMS'
     const site = await eligibleSite(i.kind, i.atmId)
     if (await CashForecast.exists({ kind: i.kind, date: i.date, atmId: site.atmId }).session(sess().session ?? null)) throw conflict(`${site.atmId} already has a ${i.kind} forecast for ${i.date} — edit it in the list`, 'DUPLICATE_FORECAST')
     const [doc] = await CashForecast.create(
@@ -57,6 +58,7 @@ export async function updateForecast(id: string, patch: Partial<Omit<ForecastInp
     if (!f) throw notFound('Forecast')
     if (f.status === 'Submitted' || f.status === 'Approved') throw conflict(`${f.status} forecasts cannot be edited`, 'NOT_EDITABLE')
     const before = f.toObject()
+    if (patch.craFeasibility !== undefined) patch.craFeasibility = (await assertMaster('craAgencies', patch.craFeasibility, { allowStored: f.craFeasibility, field: 'craFeasibility' }))!
     Object.assign(f, patch)
     checkIndent(f)
     f.status = 'Draft'

@@ -5,6 +5,8 @@
 //   3. editable keys with declared usage sources back-fill distinct values already stored in records that are not in
 //      the list, as INACTIVE rows (meta.legacy) so history stays visible; admin can activate them;
 //   4. the marker is written. Never again after that: deactivated / renamed rows are never touched or re-inserted.
+// A `seedRev` bump runs it once more: new seed values are inserted and existing rows only get the seed meta flags they
+// do not have yet (never overwritten).
 import mongoose from 'mongoose'
 import { logger } from '../../lib/logger.js'
 import { Category, type CategoryDoc } from '../categories/model.js'
@@ -52,7 +54,7 @@ async function seedKey(def: MasterDef): Promise<number> {
     done.add(def.key)
     return 0
   }
-  const existing = await Category.find({ key: def.key }, { code: 1, name: 1, value: 1, category: 1 }).lean<CategoryDoc[]>()
+  const existing = await Category.find({ key: def.key }, { code: 1, name: 1, value: 1, category: 1, meta: 1 }).lean<CategoryDoc[]>()
   const vf = def.legacy?.valueField ?? 'name'
   const valOf = (r: CategoryDoc) => r.value || (vf === 'code' ? r.code : r.name)
   const have = new Set(existing.map((r) => `${valOf(r).toLowerCase()}|${(r.category ?? '').toLowerCase()}`))
@@ -67,6 +69,20 @@ async function seedKey(def: MasterDef): Promise<number> {
       active: o.active ?? true, locked: o.locked || undefined, sort: o.sort, meta: o.meta, seeded: true, createdBy,
     })
   }
+
+  // seedRev top-up of behaviour flags: a seed value whose row already exists gets the seed meta keys that row lacks
+  // (e.g. hideOnForm added to the seed later). Keys the row already has — set by the admin, even to false — stay.
+  const metaFills: { code: string; set: Record<string, unknown> }[] = []
+  for (const o of seedOptions(def)) {
+    if (!o.meta) continue
+    const k = `${o.value.toLowerCase()}|${(o.parent ?? '').toLowerCase()}`
+    const row = existing.find((r) => `${valOf(r).toLowerCase()}|${(r.category ?? '').toLowerCase()}` === k)
+    if (!row) continue
+    const cur = (row.meta ?? {}) as Record<string, unknown>
+    const missing = Object.entries(o.meta).filter(([mk]) => !(mk in cur))
+    if (missing.length) metaFills.push({ code: row.code, set: { ...cur, ...Object.fromEntries(missing) } })
+  }
+  if (metaFills.length) await Category.bulkWrite(metaFills.map((m) => ({ updateOne: { filter: { key: def.key, code: m.code }, update: { $set: { meta: m.set } } } })))
 
   seedOptions(def).forEach((o, i) => add({ ...o, sort: (i + 1) * 10 }, 'System'))
 

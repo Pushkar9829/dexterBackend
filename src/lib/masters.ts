@@ -1,7 +1,7 @@
 // Dynamic masters — server-side read + validation helpers (docs/masters-design.md).
 //
-//   masterOptions(key)          cached options of a key (all rows incl. inactive), sorted
-//   masterValues(key)           active stored values (for /meta endpoints)
+//   masterOptions(key, {filter}) cached options of a key (all rows incl. inactive), sorted; filter = per-list meta tag
+//   masterValues(key, {filter})  active stored values (for /meta endpoints)
 //   zMaster(key)                zod string for a body field that takes a master value (replaces z.enum(CONST))
 //   assertMaster(key, v, opts)  service-side check: an ACTIVE value on create; on edit the unchanged stored value
 //                               (opts.allowStored) is accepted even when it was deactivated; locked values always pass
@@ -59,21 +59,36 @@ export function toOption(def: MasterDef, r: CategoryDoc): MasterOption {
 export const byOrder = (a: { sort?: number; label: string }, b: { sort?: number; label: string }) =>
   (a.sort ?? Number.MAX_SAFE_INTEGER) - (b.sort ?? Number.MAX_SAFE_INTEGER) || a.label.localeCompare(b.label)
 
+/**
+ * Per-list filter of a shared master (MasterDef.tags): keeps the options whose `meta[field]` is / contains `value`.
+ * An option without the tag applies to every list (so a value the admin adds shows until it is tagged).
+ */
+export type MasterFilter = { field: string; value: string }
+export function matchesFilter(o: { meta?: Record<string, unknown> }, f?: MasterFilter | null): boolean {
+  if (!f) return true
+  const t = o.meta?.[f.field]
+  if (t === undefined || t === null) return true
+  return Array.isArray(t) ? t.includes(f.value) : t === f.value
+}
+
 /** All options of a key (active + inactive), cached. Seeds the key first if it never was (insert-only). */
-export async function masterOptions(key: string): Promise<MasterOption[]> {
+export async function masterOptions(key: string, opts: { filter?: MasterFilter } = {}): Promise<MasterOption[]> {
   const def = defOrThrow(key)
   const hit = cache.get(key)
-  if (hit && Date.now() - hit.at < TTL) return hit.rows
-  await ensureMasterSeeded(def)
-  const rows = await Category.find({ key }).lean<CategoryDoc[]>()
-  const out = rows.map((r) => toOption(def, r)).sort(byOrder)
-  cache.set(key, { at: Date.now(), rows: out })
-  return out
+  let out: MasterOption[]
+  if (hit && Date.now() - hit.at < TTL) out = hit.rows
+  else {
+    await ensureMasterSeeded(def)
+    const rows = await Category.find({ key }).lean<CategoryDoc[]>()
+    out = rows.map((r) => toOption(def, r)).sort(byOrder)
+    cache.set(key, { at: Date.now(), rows: out })
+  }
+  return opts.filter ? out.filter((o) => matchesFilter(o, opts.filter)) : out
 }
 
 /** Active stored values of a key, in display order (what a /meta endpoint returns instead of a const). */
-export async function masterValues(key: string): Promise<string[]> {
-  return (await masterOptions(key)).filter((o) => o.active).map((o) => o.value)
+export async function masterValues(key: string, opts: { filter?: MasterFilter } = {}): Promise<string[]> {
+  return (await masterOptions(key, opts)).filter((o) => o.active).map((o) => o.value)
 }
 
 /**
@@ -90,6 +105,8 @@ export type AssertMasterOpts = {
   allowStored?: string | readonly string[] | null
   /** field name for the 400 error details */
   field?: string
+  /** shared master: the value must apply to this list (meta tag, see MasterFilter); the unchanged stored value still passes */
+  filter?: MasterFilter
 }
 
 /**
@@ -104,6 +121,8 @@ export async function assertMaster(key: string, value: string | undefined | null
   if (stored.includes(value)) return value
   const rows = await masterOptions(key)
   const row = rows.find((o) => o.value === value) ?? rows.find((o) => o.value.toLowerCase() === value.toLowerCase())
+  if (row && opts.filter && !matchesFilter(row, opts.filter))
+    throw badRequest(`"${value}" is not an option of ${def.title} for this form`, { fields: [opts.field ?? key], master: key, value, list: opts.filter.value }, 'MASTER_VALUE')
   if (row && (row.active || row.locked)) return row.value
   if (!row && isLockedValue(def, value) && seedOptions(def).some((s) => s.value === value)) return value
   throw badRequest(

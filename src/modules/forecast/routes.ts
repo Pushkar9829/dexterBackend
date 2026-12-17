@@ -1,7 +1,7 @@
 import { Router, type Request } from 'express'
 import { z } from 'zod'
 import { badRequest, notFound } from '../../lib/errors.js'
-import { masterValues, zMaster } from '../../lib/masters.js'
+import { masterOptions, masterValues, zMaster } from '../../lib/masters.js'
 import { validate } from '../../lib/validate.js'
 import { blockFranchisee } from '../../middleware/rbac.js'
 import { zDate, zPaise, zPosPaise } from '../cbr/shared.js'
@@ -9,11 +9,11 @@ import { opsLegacyAny, requireOps } from '../opsperm/middleware.js'
 import { requireAppAccess } from '../access/enforce.js'
 import { chainGuard } from '../access/chains.js'
 import { Site } from '../sites/model.js'
-import { ALF_EMAIL_STATUSES, ALF_FC_STATUSES, ALF_FC_TYPES, CRA_OPTIONS, CashForecast, FORECAST_KINDS, FORECAST_STATUSES } from './model.js'
+import { ALF_EMAIL_STATUSES, ALF_FC_STATUSES, ALF_FC_TYPES, CashForecast, FORECAST_KINDS, FORECAST_STATUSES } from './model.js'
 import * as svc from './service.js'
 
 const fcBody = z.object({
-  kind: z.enum(FORECAST_KINDS), date: zDate, atmId: z.string().trim().min(1).max(40), craFeasibility: z.enum(CRA_OPTIONS).default('CMS'),
+  kind: z.enum(FORECAST_KINDS), date: zDate, atmId: z.string().trim().min(1).max(40), craFeasibility: zMaster('craAgencies', 120).default('CMS'), // master 'craAgencies' (seeded with CRA_OPTIONS codes); checked in the service
   morningBalancePaise: zPaise, dispensedPaise: zPaise, todaysIndentPaise: zPaise.default(0), requiredIndentPaise: zPosPaise, reason: z.string().trim().max(500).optional(),
 }).strict()
 const fcPatch = fcBody.omit({ kind: true, date: true, atmId: true }).partial().strict()
@@ -34,7 +34,7 @@ const own = (req: Request) => ({ frId: req.auth!.franchiseId ?? '__none__' })
 export const forecastRouter = Router()
 forecastRouter.use(blockFranchisee)
 forecastRouter.get('/meta', async (_req, res) =>
-  res.json({ kinds: FORECAST_KINDS, statuses: FORECAST_STATUSES, cra: CRA_OPTIONS, alf: { types: ALF_FC_TYPES, statuses: ALF_FC_STATUSES, requestedTo: await masterValues('alfRequestedTo'), emailStatuses: ALF_EMAIL_STATUSES } }),
+  res.json({ kinds: FORECAST_KINDS, statuses: FORECAST_STATUSES, cra: await masterValues('craAgencies'), craOptions: (await masterOptions('craAgencies')).filter((o) => o.active).map((o) => ({ value: o.value, label: o.label })), alf: { types: ALF_FC_TYPES, statuses: ALF_FC_STATUSES, requestedTo: await masterValues('alfRequestedTo'), emailStatuses: ALF_EMAIL_STATUSES } }),
 )
 forecastRouter.get('/cash', requireOps('Forecasting', 'View'), validate({ query: fcQuery }), async (req, res) => res.json(await svc.listForecasts(req.valid.query, {})))
 forecastRouter.get('/cash/suggest', requireOps('Forecasting', 'View'), validate({ query: z.object({ kind: z.enum(FORECAST_KINDS), atmId: z.string().min(1).max(40), date: zDate, morningBalancePaise: z.coerce.number().int().nonnegative().optional() }) }), async (req, res) => {

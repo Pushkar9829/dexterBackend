@@ -175,3 +175,42 @@ describe('security deposit: deposit category', () => {
     expect((await api().patch(`${P}/masters/depositCategories/${await code('depositCategories', 'Security Deposit')}`).set(auth(adm)).send({ active: false })).status).toBe(409)
   })
 })
+
+describe('finance document types (financeDocTypes, per-register meta.lists filter)', () => {
+  const PDF = Buffer.from('%PDF-1.4\n% finance doc\n')
+  const up = async (purpose: string) => {
+    const r = await api().post(`${P}/files`).set(auth(fin)).field('purpose', purpose).field('entity', 'FinanceRecord').attach('file', PDF, 'doc.pdf')
+    expect(r.status, JSON.stringify(r.body)).toBe(201)
+    return r.body.fileId as string
+  }
+  const wla = (over: Record<string, unknown> = {}) => ({
+    atmId: site.atmId, mappingType: 'WLA', aadhaarLinkedMobile: '9876543210', emailId: 'owner@example.test', nameAsPerBank: 'Doc Type Holder', bankName: 'Axis Bank',
+    accountNumber: '917020099887766', ifscCode: 'UTIB0000123', effectiveDate: '2026-12-02', ...over,
+  })
+  it('vendor KYC + document uploads: list values accepted, other lists / inactive rejected, stored values kept on edit', async () => {
+    const kycNew = await addValue('financeDocTypes', 'Driving Licence')
+    await api().patch(`${P}/masters/financeDocTypes/${await code('financeDocTypes', kycNew)}`).set(auth(adm)).send({ meta: { lists: ['vendorKyc'] } })
+    const kyc = [{ person: 'First Person', vendorName: 'Ravi Traders', docType: kycNew, docRefNo: 'DL-1234' }]
+    const doc = await up('Manager Verification Letter') // WLA list
+    const r = await api().post(`${P}/finance/settlement-mappings`).set(auth(fin)).send(wla({ vendorKyc: kyc, documentFileIds: [doc] }))
+    expect(r.status, JSON.stringify(r.body)).toBe(201)
+    expect(r.body.data.vendorKyc[0].docType).toBe('Driving Licence')
+    // a value of another list is refused for the KYC table and for the register's documents
+    expectMasterError(await api().post(`${P}/finance/settlement-mappings`).set(auth(fin)).send(wla({ effectiveDate: '2026-12-03', vendorKyc: [{ ...kyc[0], docType: 'Bank Statement' }] })))
+    expectMasterError(await api().post(`${P}/finance/settlement-mappings`).set(auth(fin)).send(wla({ effectiveDate: '2026-12-04', documentFileIds: [await up('Passbook Copy')] })))
+    // the account opening list has its own values
+    const ao = await api().post(`${P}/finance/account-openings`).set(auth(fin)).send({ atmId: site.atmId, accountType: 'Firm Name', bankName: 'HDFC Bank', documentFileIds: [await up('Application Form')] })
+    expect(ao.status, JSON.stringify(ao.body)).toBe(201)
+    expectMasterError(await api().post(`${P}/finance/account-openings`).set(auth(fin)).send({ atmId: site.atmId, accountType: 'Firm Name', bankName: 'HDFC Bank', documentFileIds: [await up('Passbook Copy')] }))
+    // deactivated: refused on a new record, the record's stored KYC row and file stay valid on edit
+    await deactivate('financeDocTypes', kycNew)
+    await deactivate('financeDocTypes', 'Manager Verification Letter')
+    expectMasterError(await api().post(`${P}/finance/settlement-mappings`).set(auth(fin)).send(wla({ effectiveDate: '2026-12-05', vendorKyc: kyc })))
+    expectMasterError(await api().post(`${P}/finance/settlement-mappings`).set(auth(fin)).send(wla({ effectiveDate: '2026-12-06', documentFileIds: [await up('Manager Verification Letter')] })))
+    const e = await api().patch(`${P}/finance/settlement-mappings/${r.body.recordId}`).set(auth(fin)).send({ remarks: 'edited later', vendorKyc: kyc, documentFileIds: [doc] })
+    expect(e.status, JSON.stringify(e.body)).toBe(200)
+    // uploads without a document type purpose pass as before
+    const plain = await api().post(`${P}/files`).set(auth(fin)).attach('file', PDF, 'x.pdf')
+    expect((await api().patch(`${P}/finance/settlement-mappings/${r.body.recordId}`).set(auth(fin)).send({ documentFileIds: [doc, plain.body.fileId] })).status).toBe(200)
+  })
+})

@@ -20,7 +20,7 @@ Masters live in the existing `categories` collection (`src/modules/categories/mo
 | `name` | The **label** users see. The admin can rename it. |
 | `locked` | Reserved value: it cannot be deactivated and its value never changes. |
 | `sort` | Display order, ascending. |
-| `meta` | Behaviour flags read by code, for example `{ dispatch: true }`, `{ legacy: true }` (back-filled) or `icon` / `hint`. |
+| `meta` | Behaviour flags read by code, for example `{ dispatch: true }`, `{ legacy: true }` (back-filled), `icon` / `hint`, `hideOnForm` (§6.1) or a per-list tag such as `lists` (§6.1). |
 | `category` | Parent option (dependent lists, for example a district's state). |
 | `active` | Soft on/off. Rows are **never hard-deleted**. |
 | `seeded` | `true` = inserted by the registry seed. |
@@ -46,8 +46,9 @@ Rows created before the registry have no `value`. For them, records store `name`
 | `usage` | `[{ collection, field }]`: where records store the value. Drives "used by N records" and the back-fill. |
 | `legacy` | A pre-registry Category key: `valueField` and the auto code prefix. |
 | `fields` | Inventory references: the form fields that should read this master. |
+| `tags` | Shared master: `{ field, title, options }`. Each value carries `meta[field]` = the form lists it is offered on; forms read one list with a filter (§6.1). |
 
-Counts: **265 keys**, of which 112 are editable and 153 are fixed (`codesLocked`). 15 are pre-existing Category keys. The seeds hold 1,255 values. The full table is in §9.
+Counts: **267 keys**, of which 113 are editable and 154 are fixed (`codesLocked`). 15 are pre-existing Category keys. The full table is in §9 (step 1 counts; the finishing step added `rpMachineTypes` and `kycEntityTypes`, see §6.1).
 
 The registry throws at import time on a duplicate or malformed key.
 
@@ -74,13 +75,16 @@ When a key has no marker:
 
 After that the key is never seeded again. Deactivated, renamed or deleted rows are never touched or re-inserted, and existing rows are never modified.
 
+**`seedRev` top-up.** Bumping a def's `seedRev` gives it a new marker (`master:<key>@<rev>`), so the seed runs once more: values new to the seed are inserted (insert-only), and an existing row of a seed value gets the seed `meta` keys it does **not** have yet (for example `hideOnForm` added later). A meta key already on the row, set by the admin even to `false`, is never overwritten. Labels, order and active flags of existing rows are untouched.
+
 ## 4. Server helpers: `src/lib/masters.ts`
 
 ```ts
-masterOptions(key)          // all rows (active + inactive) as { value, label, code, active, locked, sort, parent, meta }; cached 60 s
-masterValues(key)           // active stored values, in order — use in /meta endpoints instead of a const
+masterOptions(key, { filter? })  // all rows (active + inactive) as { value, label, code, active, locked, sort, parent, meta }; cached 60 s
+masterValues(key, { filter? })   // active stored values, in order — use in /meta endpoints instead of a const
+matchesFilter(option, filter)    // per-list filter of a shared master: meta[field] is / contains value; untagged = every list
 zMaster(key, max = 120)     // zod: trimmed non-empty string (throws at import for an unknown key)
-assertMaster(key, value, { allowStored, field })  // returns the canonical value or throws 400 MASTER_VALUE
+assertMaster(key, value, { allowStored, field, filter })  // returns the canonical value or throws 400 MASTER_VALUE
 assertMasterList(key, values, opts)               // same for arrays
 masterUsage(key, value)     // { total, sources[] } over the def's usage sources
 invalidateMasters(key?)     // called by every write (masters + categories + dak façade)
@@ -91,6 +95,8 @@ invalidateMasters(key?)     // called by every write (masters + categories + dak
 - An **active** value passes. A case-only difference is accepted, and the stored spelling is returned.
 - A **locked** value always passes.
 - The record's **unchanged stored value** (`allowStored`) passes even when it has been deactivated. On edit, pass the record's current value.
+- With `filter`, a value tagged for other lists only fails (`400 MASTER_VALUE`, details carry `list`); the unchanged stored value still passes.
+- `meta.hideOnForm` is **not** checked on the server: a hidden value stays active and valid (the system may still write it, e.g. 'Chargeback Raised' for Self Funding cases).
 - Anything else fails with `400 MASTER_VALUE`, and the error details name the field.
 
 ## 5. API: `/api/v1/masters`
@@ -122,6 +128,23 @@ The dak routes `/courier/meta`, `/courier/masters/:kind` and `POST /courier/mast
 | Select | `dd-fe/v2/src/lib/MasterSelect.tsx` → `<MasterSelect masterKey value onChange current? fallback? parent? allowAdd? />` | Wraps ds `Select`. Shows the current inactive value marked "(inactive)". With `allowAdd`, a master with `allowInlineAdd`, and a user with Masters Create rights, it shows "+ Add". |
 | Admin screen | `dd-fe/v2/src/modules/setup/config/Masters.tsx` at `/setup/masters` (System Configuration › Masters; also a Setup tile and a Master Data overview tile) | Lists are grouped by section and module, with search and active/total counts. Per key: add, rename the label, reorder (▲▼), activate / deactivate (usage count shown before deactivating), CSV import / export, lock icons. Read-only without rights. The 15 Category keys open the existing Categories editor (vendor details, plan SD amounts, location CSV). `/master-data/categories` redirects here. |
 | Mobile | `v2/src/mobile` | Uses the same hook: `import { useMasterOptions } from '~/lib/masters'`. |
+
+### 6.1 Per-list filter, hide-on-form flag (finishing step, 2026-12-17)
+
+- **Per-list filter.** One master can serve several form lists. The def declares `tags: { field, title, options }`; each value carries `meta[field]` (an array of list ids). `useMasterOptions(key, { filter: { field, value } })` / `<MasterSelect filter>` / server `masterOptions(key, { filter })` and `assertMaster(..., { filter })` keep the values of that list. **A value without the tag applies to every list**, so a value the admin adds shows everywhere until it is tagged; `MasterSelect`'s "+ Add" tags the new value with the list it was added from. The Masters screen shows a column with the def's `tags.title` and an Edit (checkboxes) per value.
+- **`meta.hideOnForm`.** A value flagged hidden is not offered for **new** entries: `useMasterOptions` leaves it out unless `includeHidden: true` (list filters and read-only views pass it). The record's stored value (`current`) is always kept, with its label (not "(inactive)", because it is still active). The Masters screen has "Hide on forms" / "Show on forms" per active value and a "Hidden on forms" badge. Fallback objects may carry `meta` too, so mock mode behaves the same.
+- **Wired in this step:**
+
+| Item | Master | FE | BE |
+|---|---|---|---|
+| Finance document types | `financeDocTypes` (`tags.field = 'lists'`: vendorKyc, settlementWla, settlementAxisIcici, acChange, accountOpening, payoutAccount, beneficiary — already seeded as `meta.lists`, no seed change) | finance `registers.tsx` field `docList` on every `files` field with `docTypes` (`docTypes` = offline fallback); `RecordForm.tsx` Upload + KYC table (both layouts) + DocumentTable labels; `payouts/AccountRecord.tsx` beneficiary document type | `finance/shared.ts` `requireDocTypes(fileIds, list, storedIds)` (purpose of each **newly attached** file must be in the register's list; kept files and uploads without a purpose pass) in settlement mappings (WLA / Axis-ICICI), account openings, A/C change requests, payout account mappings; `assertKycDocTypes` for settlement vendor KYC rows (vendorKyc list, stored row types kept on edit) |
+| CRA agencies | `craAgencies` (legacy key) seedRev 2: rows **value = code** CMS / SIS / Writer / Brinks / Other, **label** = CMS Info Systems / SIS Prosegur / Writer Safeguard / Brinks India / Other; CMS reserved (forecast default); usage `cash_forecasts.craFeasibility`. Rows the admin added earlier keep storing their name. | `BmCashForecast.tsx` (select + table label), mobile `SfForecast.tsx` | `forecast/routes.ts` `zMaster('craAgencies').default('CMS')`; `forecast/service.ts` `assertMaster` on create / edit (`allowStored`); `/forecast/meta` `cra` = active values + `craOptions` {value,label} |
+| RP roll / SF machine types | new `rpMachineTypes` (codesLocked NCR / CRM / Perto, usage `rp_rolls.machineType`) | `RpRollsEntry.tsx`, `RpRollsList.tsx` (filter, edit modal, table label), `cash/CashOverview.tsx` SF checklist filter + add row | unchanged and strict (`z.enum(RP_MACHINE_TYPES)`, mongoose enum, `siteMachine()`) |
+| Hide on form | `legalOtherCategories` seedRev 2: `hideOnForm` on Bank Mandate, Power of Attorney, Board Resolution, Legal Notice, MF Agreement, SMF Agreement; `cbNatureOfIncident` seedRev 2: `hideOnForm` on Chargeback Raised | `OtherForm.tsx` (hard-coded filter removed), `OtherList.tsx` filter `includeHidden`; `CbForm.tsx` FFM nature list (fallback carries the flag) | none (values stay valid) |
+| KYC entity type | new `kycEntityTypes` (editable; seed = Kyc.tsx list Proprietorship, Individual, Partnership, Private Limited, LLP, Public Limited, HUF, Firm, Other; `meta.lists` review / upload, upload = KycUpload.tsx's five); `franchiseEntityTypes` unchanged | `Kyc.tsx` details modal (review list), `KycUpload.tsx` (upload list) | `onboarding/service.ts` `openKycCase` + `updateKycReview` `assertMaster('kycEntityTypes')` (stored value kept on edit) |
+| Master form › Franchise category | `applicationCategories` seedRev 2: `meta.forms` — Franchise ['wizard'], Master / Super Master ['wizard', 'masterForm'] (a per-list tag, not hideOnForm, because the wizard header still offers Franchise) | `wizard/masterSteps.tsx` `SelectF master="applicationCategories" masterFilter={{ field: 'forms', value: 'masterForm' }}`; `wizard/fields.tsx` `SelectF` / `useMasterField` take `masterFilter` | none (form is free) |
+
+Not changed: mobile `chargeback/EvidenceForm.tsx` keeps its own `!== SF_NATURE_OF_INCIDENT` filter (same result; mobile screens are owned by another work stream) — it can drop it for the default hideOnForm behaviour later. The wizard header category select (`ApplicationWizard.tsx:417`) still hard-codes its three options.
 
 ## 7. WIRING GUIDE (per field, mechanical)
 
@@ -285,6 +308,7 @@ Kind: *editable* = admin adds / renames / reorders / deactivates; *fixed (labels
 | `franchiseUploadCategories` | Franchise Upload Categories | Franchise uploads | editable | 5 |  | franchise_uploads.category |
 | `mobileUploadCategories` | Franchise upload categories (app) | Franchise uploads | editable | 5 |  | franchise_uploads.category |
 | `kycDocTypes` | KYC Document Types | KYC | editable | 13 | Other Document | franchise_uploads.docType |
+| `kycEntityTypes` | KYC entity types | KYC | editable (lists: review / upload) | 9 |  | kyc_cases.fields.entityType |
 | `crmTeams` | CRM Teams | Network registration | editable | 4 |  | franchises.assignedTeam, network_registrations.form.assignedTeam |
 | `franchiseEntityTypes` | Entity Types | Network registration | fixed (labels only) | 7 | all | franchises.entity, network_registrations.form.entity, franchise_change_requests.toEntity, onboarding_applications.form.businessType, franchises.dossier.businessType, kyc_cases.fields.entityType |
 | `networkParentKinds` | Parent Types | Network registration | fixed (labels only) | 4 | all | franchises.parent.kind, network_registrations.form.parentKind, transfers.next.kind, exits.networkTo.kind, franchise_change_requests.toParent.kind |
@@ -323,7 +347,7 @@ Kind: *editable* = admin adds / renames / reorders / deactivates; *fixed (labels
 | `alfRequestedTo` | ALF requested to | ALF | editable | 2 |  | alf_forecasts.requestedTo |
 | `callPurposes` | Call purposes / topics | Calling | editable | 22 |  | calling_records.purpose |
 | `callStatuses` | Call statuses | Calling | fixed (labels only) | 2 | all | calling_records.callStatus |
-| `craAgencies` | CRA agencies | Cash | existing category | (existing rows) |  |  |
+| `craAgencies` | CRA agencies | Cash | existing category | 5 (seedRev 2) | CMS | cash_forecasts.craFeasibility |
 | `cashBoxTypes` | Cash form box types | Cash / CBR | fixed (labels only) | 2 | all | cbr_records.boxType, cash_loading_records.boxType |
 | `cashKinds` | Cash record kinds | Cash / CBR | fixed (labels only) | 2 | all | cbr_records.kind, cash_loading_records.kind |
 | `opsAckLanguages` | Acknowledgement languages | Cash / CBR | fixed (labels only) | 2 | all | cbr_records.trail.acknowledgement.lang, cash_loading_records.trail.acknowledgement.lang |
@@ -360,6 +384,7 @@ Kind: *editable* = admin adds / renames / reorders / deactivates; *fixed (labels
 | `hampMachineTypes` | HAMP machine types | HAMP | fixed (labels only) | 2 | all | hamp_rows.type |
 | `opsChecklistStatuses` | HAMP / SF checklist statuses | HAMP | editable | 8 | Hamp Updated | hamp_rows.status |
 | `hubLocations` | RP roll hub locations | RP rolls | editable | 10 |  | rp_rolls.hubLocation |
+| `rpMachineTypes` | RP roll / SF machine types | RP rolls | fixed (labels only) | 3 | all | rp_rolls.machineType |
 | `rpDeliveryStatuses` | RP roll delivery statuses | RP rolls | fixed (labels only) | 7 | all | rp_rolls.deliveryStatus |
 | `wlaOperators` | WLA operators | WLA indent | editable | 1 | HPY | wla_indents.wla |
 | `workflowPriorities` | Workflow task priorities | Workflow | fixed (labels only) | 4 | all | tasks.priority |
@@ -421,7 +446,7 @@ Kind: *editable* = admin adds / renames / reorders / deactivates; *fixed (labels
 | `tlProfitShareTypes` | TL profit sharing types | Payouts | fixed (labels only) | 2 | all | payout_tl_rules.type |
 | `accountOpeningStatuses` | Account opening statuses | Registers | fixed (labels only) | 3 | all | finance_account_openings.data.accountStatus |
 | `accountOpeningTypes` | Account opening types | Registers | editable | 2 |  | finance_account_openings.data.accountType |
-| `financeDocTypes` | Finance document types | Registers | editable | 20 | PAN Card, Aadhaar No. | finance_settlement_mappings.data.vendorKyc.docType, files.purpose |
+| `financeDocTypes` | Finance document types | Registers | editable (lists: 7 registers) | 20 | PAN Card, Aadhaar No. | finance_settlement_mappings.data.vendorKyc.docType, files.purpose |
 | `financePanGroupStatuses` | PAN group statuses | Registers | fixed (labels only) | 3 | all |  |
 | `financeRecordStatuses` | Finance record approval statuses | Registers | fixed (labels only) | 5 | all | finance_security_deposits.status, finance_clf.status, finance_gst_invoices.status, finance_gst_mappings.status, finance_settlement_mappings.status, finance_settlement_banks.status, finance_ac_change_requests.status, finance_account_openings.status, finance_payout_accounts.status, finance_tds_compliance.status, finance_salaries.status, finance_staff_expenses.status, finance_overage_payments.status, finance_icici_sr.status |
 | `iciciSrStatuses` | ICICI SR statuses | Registers | fixed (labels only) | 3 | all | finance_icici_sr.data.srStatus |

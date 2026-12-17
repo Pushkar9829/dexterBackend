@@ -7,7 +7,7 @@ import { Site } from '../../sites/model.js'
 import { setAccount } from '../../sites/service.js'
 import { financeModule } from '../engine.js'
 import { assertMaster, zMaster } from '../../../lib/masters.js'
-import { requireFiles, zAcc, zIfsc, zMobile, zPan, zText } from '../shared.js'
+import { assertKycDocTypes, requireDocTypes, requireFiles, zAcc, zIfsc, zMobile, zPan, zText } from '../shared.js'
 
 const bankBody = z.object({
   bankName: zText(80).min(2),
@@ -84,7 +84,7 @@ export const settlementMappings = financeModule({
   filterFields: ['mappingType'],
   unique: [{ fields: ['mappingType', 'accountNumber', 'effectiveDate'], message: 'This account is already mapped for this type from that date' }],
   hooks: {
-    async prepare(d0, { site }) {
+    async prepare(d0, { site, existing }) {
       const indent = d0.mappingType !== 'WLA'
       const need = (keys: (keyof typeof d0)[], code: string, what: string) => {
         const miss = keys.filter((k) => d0[k] === undefined || d0[k] === null || d0[k] === '')
@@ -96,9 +96,11 @@ export const settlementMappings = financeModule({
       const d = {
         ...d0,
         contact: d0.contact ?? d0.aadhaarLinkedMobile,
-        vendorKyc: (d0.vendorKyc ?? []).filter((k) => k.vendorName?.trim() || k.docRefNo?.trim()),
+        // Masters: document types read 'financeDocTypes' (vendorKyc / settlementWla / settlementAxisIcici lists)
+        vendorKyc: await assertKycDocTypes((d0.vendorKyc ?? []).filter((k) => k.vendorName?.trim() || k.docRefNo?.trim()), existing?.data.vendorKyc),
       }
       await requireFiles(d.documentFileIds)
+      await requireDocTypes(d.documentFileIds, indent ? 'settlementAxisIcici' : 'settlementWla', existing?.data.documentFileIds)
       const fr = site ? await requireFranchise(site.frId) : null
       // Axis Indent / ICICI: FR Name is typed on the form (Sumit's form); WLA takes the franchise's name
       return { ...d, franchiseeName: d.mappingType !== 'WLA' && d.franchiseeName?.trim() ? d.franchiseeName.trim() : fr?.name ?? d.franchiseeName }

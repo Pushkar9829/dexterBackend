@@ -38,7 +38,16 @@ const LEGACY: MasterDef[] = [
   { key: 'tisCreatedBy', title: 'TIS created by', section: 'projects', module: 'TIS', seed: [], legacy: { valueField: 'code' }, lockedCodes: ['OTHER'] },
   { key: 'banks', title: 'Banks', section: 'finance', module: 'Banks & accounts', seed: BANK_SEED, seedRev: 2, legacy: { valueField: 'name', autoPrefix: 'BNK' } },
   { key: 'bankBranches', title: 'Bank branches', section: 'finance', module: 'Banks & accounts', parentKey: 'banks', seed: [], legacy: { valueField: 'name', autoPrefix: 'BR' } },
-  { key: 'craAgencies', title: 'CRA agencies', section: 'operations', module: 'Cash', seed: [], legacy: { valueField: 'name', autoPrefix: 'CRA' } },
+  {
+    key: 'craAgencies', title: 'CRA agencies', section: 'operations', module: 'Cash', legacy: { valueField: 'name', autoPrefix: 'CRA' },
+    description: 'Cash replenishment agencies. Seeded rows store the short code the cash forecast keeps (CMS / SIS / Writer / Brinks / Other) with the full name as the label; rows added by the admin store their name. CMS is the forecast default.',
+    lockedCodes: ['CMS'],
+    // seedRev 2: forecast/model.ts CRA_OPTIONS (stored codes) with the names of cash/extras.ts CRA_OPTIONS as labels
+    seed: [{ value: 'CMS', label: 'CMS Info Systems' }, { value: 'SIS', label: 'SIS Prosegur' }, { value: 'Writer', label: 'Writer Safeguard' }, { value: 'Brinks', label: 'Brinks India' }, 'Other'],
+    seedRev: 2,
+    usage: [{ collection: 'cash_forecasts', field: 'craFeasibility', label: 'Cash forecasts' }],
+    fields: ['operations/business/BmCashForecast.tsx CRA feasibility', 'mobile/screens/SfForecast.tsx CRA feasibility', 'franchise/wizard/unitSteps.tsx:209 Unit › CRA agency'],
+  },
   { key: 'vendors', title: 'Registered vendors', section: 'franchise', module: 'Sourcing', seed: [], legacy: { valueField: 'name', autoPrefix: 'VEN' } },
   { key: 'states', title: 'States / UTs', section: 'system', module: 'Locations', seed: STATE_SEED, seedRev: 2, legacy: { valueField: 'name', autoPrefix: 'ST' } },
   { key: 'districts', title: 'Districts', section: 'system', module: 'Locations', parentKey: 'states', seed: [], legacy: { valueField: 'name', autoPrefix: 'DT' } },
