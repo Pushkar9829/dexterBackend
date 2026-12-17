@@ -1,15 +1,16 @@
 // Setup configuration (/setup-config): SLA rules, escalation contacts, organisation units and notification schedules.
-// Seeded from the current app's sample values on first read; read by any staff user; changed by Super Admin / Admin
-// only with validation + audit; and read back by the server jobs (workflow task due time, escalation recipients,
-// chargeback reminder plan).
+// Seeded from the current app's sample values on first read; read by any staff user; read back by the server jobs
+// (workflow task due time, escalation recipients, chargeback reminder plan).
+// client 17.12.2026: Setup settings are final — no write API. The behaviour tests put a setting in place through the
+// service functions (what the jobs read from) instead of the removed routes.
 import { beforeAll, describe, expect, it } from 'vitest'
 import { HOUR } from '../src/lib/misc.js'
 import { AuditLog } from '../src/modules/audit/model.js'
 import { sendChargebackReminders } from '../src/modules/disputes/jobs.js'
 import { Chargeback } from '../src/modules/disputes/model.js'
-import { storedReminderPlan } from '../src/modules/setupcfg/service.js'
+import { createContact, createSlaRule, storedReminderPlan, updateSchedule, updateSlaRule, type ContactInput, type SlaInput } from '../src/modules/setupcfg/service.js'
 import { EmailLog, Task } from '../src/modules/workflow/model.js'
-import { runEscalations } from '../src/modules/workflow/service.js'
+import { getConfig, runEscalations, updateConfig } from '../src/modules/workflow/service.js'
 import { EMAIL, P, api, auth, login, useSeededDb } from './helpers.js'
 
 useSeededDb()
@@ -66,63 +67,31 @@ describe('setup config: read (seeded on first read)', () => {
   })
 })
 
+/** Every listed write route is gone (Express falls through to the central 404 handler). */
+async function expectNoWriteRoute(calls: (() => Promise<{ status: number; body: any }>)[]) {
+  for (const call of calls) {
+    const r = await call()
+    expect(r.status, JSON.stringify(r.body)).toBe(404)
+    expect(r.body.error.code).toBe('ROUTE_NOT_FOUND')
+  }
+}
+
 describe('setup config: SLA rules', () => {
-  const rule = (over: Record<string, unknown> = {}) => ({ ruleCode: 'sla-prj-101', ruleName: 'Project handover', category: 'Operations & CBR', severity: 'High', targetHours: 6, warningHours: 4, ...over })
+  const rule = (over: Partial<SlaInput> = {}): SlaInput => ({ ruleCode: 'SLA-PRJ-101', ruleName: 'Project handover', category: 'Operations & CBR', severity: 'High', targetHours: 6, warningHours: 4, escalationTier: '', breachAction: '', description: '', status: 'Active', ...over })
 
-  it('only Super Admin / Admin may change them', async () => {
-    for (const t of [ops, fin, mis]) {
-      const r = await api().post(`${S}/sla-rules`).set(auth(t)).send(rule())
-      expect(r.status).toBe(403)
-      expect(r.body.error.code).toBe('ROLE_REQUIRED')
-    }
-    expect((await api().patch(`${S}/sla-rules/SLA-CBR-001`).set(auth(ops)).send({ ruleName: 'x y z' })).status).toBe(403)
-    expect((await api().delete(`${S}/sla-rules/SLA-CBR-001`).set(auth(ops))).status).toBe(403)
-  })
-
-  it('validates required fields, unique + immutable codes and the warning threshold; audits every change', async () => {
-    expect((await api().post(`${S}/sla-rules`).set(auth(admin)).send(rule({ ruleName: '' }))).status).toBe(400)
-    expect((await api().post(`${S}/sla-rules`).set(auth(admin)).send(rule({ targetHours: 0 }))).status).toBe(400)
-    expect((await api().post(`${S}/sla-rules`).set(auth(admin)).send(rule({ ruleCode: 'bad code!' }))).status).toBe(400)
-    const w = await api().post(`${S}/sla-rules`).set(auth(admin)).send(rule({ warningHours: 6 }))
-    expect(w.status).toBe(400)
-    expect(w.body.error.message).toMatch(/warning threshold/i)
-
-    const c = await api().post(`${S}/sla-rules`).set(auth(admin)).send(rule())
-    expect(c.status).toBe(201)
-    expect(c.body).toMatchObject({ ruleCode: 'SLA-PRJ-101', status: 'Active', escalationTier: '', updatedBy: expect.any(String) })
-    expect(c.body._id).toBeUndefined()
-    expect((await api().post(`${S}/sla-rules`).set(auth(sa)).send(rule({ ruleName: 'Other' }))).status).toBe(409)
-
-    const imm = await api().patch(`${S}/sla-rules/SLA-PRJ-101`).set(auth(admin)).send({ ruleCode: 'SLA-PRJ-999' })
-    expect(imm.status).toBe(400)
-    expect(imm.body.error.code).toBe('CODE_IMMUTABLE')
-    expect((await api().patch(`${S}/sla-rules/SLA-PRJ-101`).set(auth(admin)).send({ ruleCode: 'sla-prj-101', breachAction: 'Alert PH' })).status).toBe(200)
-    expect((await api().patch(`${S}/sla-rules/SLA-PRJ-101`).set(auth(admin)).send({ targetHours: 3 })).status).toBe(400) // warning 4 ≥ target 3
-    expect((await api().patch(`${S}/sla-rules/SLA-PRJ-101`).set(auth(admin)).send({ unknown: 1 })).status).toBe(400)
-    expect((await api().patch(`${S}/sla-rules/NOPE-1`).set(auth(admin)).send({ ruleName: 'Abc' })).status).toBe(404)
-
-    const off = await api().patch(`${S}/sla-rules/SLA-PRJ-101`).set(auth(admin)).send({ status: 'Inactive' })
-    expect(off.body.status).toBe('Inactive')
-    const logs = await AuditLog.find({ entity: 'SlaRule', ref: 'SLA-PRJ-101' }).sort({ at: 1 }).lean()
-    expect(logs.map((l) => l.action)).toEqual(['SLA rule created', 'SLA rule updated', 'SLA rule deactivated'])
-    expect(logs[1]!.diff?.some((d: any) => d.path === 'breachAction' || d.field === 'breachAction')).toBe(true)
-  })
-
-  it('deleting is audited and the samples are not re-seeded afterwards', async () => {
-    const d = await api().delete(`${S}/sla-rules/SLA-AUD-008`).set(auth(admin))
-    expect(d.status).toBe(200)
-    expect(await AuditLog.countDocuments({ entity: 'SlaRule', ref: 'SLA-AUD-008', action: 'SLA rule deleted' })).toBe(1)
-    const list = await api().get(`${S}/sla-rules`).set(auth(ops))
-    expect(list.body.items.some((x: any) => x.ruleCode === 'SLA-AUD-008')).toBe(false)
-    expect((await api().delete(`${S}/sla-rules/SLA-AUD-008`).set(auth(admin))).status).toBe(404)
+  it('create / edit / delete routes are gone', async () => {
+    // client 17.12.2026: Setup settings are final — no write API
+    await expectNoWriteRoute([
+      () => api().post(`${S}/sla-rules`).set(auth(admin)).send(rule()),
+      () => api().patch(`${S}/sla-rules/SLA-CBR-001`).set(auth(sa)).send({ ruleName: 'x y z' }),
+      () => api().delete(`${S}/sla-rules/SLA-AUD-008`).set(auth(admin)),
+    ])
+    expect((await api().get(`${S}/sla-rules/SLA-AUD-008`).set(auth(ops))).status).toBe(200) // still there
   })
 
   it('a rule linked to a workflow module sets the due time of that module’s new tasks; one active rule per module', async () => {
-    const r = await api().post(`${S}/sla-rules`).set(auth(admin)).send(rule({ ruleCode: 'SLA-PRJ-102', targetHours: 6, warningHours: 5, module: 'Projects' }))
-    expect(r.status).toBe(201)
-    const dup = await api().post(`${S}/sla-rules`).set(auth(admin)).send(rule({ ruleCode: 'SLA-PRJ-103', module: 'Projects' }))
-    expect(dup.status).toBe(409)
-    expect(dup.body.error.code).toBe('SLA_MODULE_TAKEN')
+    await createSlaRule(rule({ ruleCode: 'SLA-PRJ-102', targetHours: 6, warningHours: 5, module: 'Projects' }))
+    await expect(createSlaRule(rule({ ruleCode: 'SLA-PRJ-103', module: 'Projects' }))).rejects.toMatchObject({ status: 409, code: 'SLA_MODULE_TAKEN' })
 
     const ph = await login(EMAIL.projectHead)
     const t0 = Date.now()
@@ -138,38 +107,29 @@ describe('setup config: SLA rules', () => {
     expect(new Date(other.body.task.dueAt).getTime() - Date.now()).toBeGreaterThan(23.9 * HOUR)
 
     // unlink → back to the default
-    expect((await api().patch(`${S}/sla-rules/SLA-PRJ-102`).set(auth(admin)).send({ module: null })).body.module).toBeUndefined()
+    expect((await updateSlaRule('SLA-PRJ-102', { module: null })).module).toBeUndefined()
     const after = await api().post(`${P}/workflow/events`).set(auth(ph.token)).send({ module: 'Projects', event: 'Return', refId: 'PRJ-SLA-3', nextAction: { title: 'Fix' } })
     expect(new Date(after.body.task.dueAt).getTime() - Date.now()).toBeGreaterThan(23.9 * HOUR)
   })
 })
 
 describe('setup config: escalation contacts', () => {
-  const contact = (over: Record<string, unknown> = {}) => ({ level: 3, category: 'Cash Exhaustion & CBR', role: 'CBR Escalation Desk', contactName: 'Asha Kulkarni', email: 'asha.k@dexter.in', phone: '+91 98111 22334', channels: ['Email'], ...over })
+  const contact = (over: Partial<ContactInput> = {}): ContactInput => ({ level: 3, category: 'Cash Exhaustion & CBR', role: 'CBR Escalation Desk', contactName: 'Asha Kulkarni', email: 'asha.k@dexter.in', phone: '+91 98111 22334', triggerTime: '', channels: ['Email'], status: 'Active', backupContact: '', modules: [], ...over })
 
-  it('create / update / delete with validation, rights and audit', async () => {
-    expect((await api().post(`${S}/escalation-contacts`).set(auth(ops)).send(contact())).status).toBe(403)
-    expect((await api().post(`${S}/escalation-contacts`).set(auth(admin)).send(contact({ role: '' }))).status).toBe(400)
-    expect((await api().post(`${S}/escalation-contacts`).set(auth(admin)).send(contact({ level: 6 }))).status).toBe(400)
-    expect((await api().post(`${S}/escalation-contacts`).set(auth(admin)).send(contact({ email: 'not-an-email' }))).status).toBe(400)
-    const c = await api().post(`${S}/escalation-contacts`).set(auth(admin)).send(contact())
-    expect(c.status).toBe(201)
-    expect(c.body.contactId).toBe('ESCC-010') // continues after the 9 seeded contacts
-    expect((await api().post(`${S}/escalation-contacts`).set(auth(admin)).send(contact({ contactName: 'asha kulkarni' }))).status).toBe(409)
-    expect((await api().patch(`${S}/escalation-contacts/ESCC-010`).set(auth(admin)).send({ contactId: 'ESCC-999' })).body.error.code).toBe('CODE_IMMUTABLE')
-    const u = await api().patch(`${S}/escalation-contacts/ESCC-010`).set(auth(admin)).send({ status: 'Under Review' })
-    expect(u.body.status).toBe('Under Review')
-    const d = await api().delete(`${S}/escalation-contacts/ESCC-010`).set(auth(sa))
-    expect(d.status).toBe(200)
-    expect((await AuditLog.find({ entity: 'EscalationContact', ref: 'ESCC-010' }).lean()).map((l) => l.action).sort()).toEqual(['Escalation contact added', 'Escalation contact removed', 'Escalation contact updated'])
+  it('create / edit / delete routes are gone', async () => {
+    // client 17.12.2026: Setup settings are final — no write API
+    await expectNoWriteRoute([
+      () => api().post(`${S}/escalation-contacts`).set(auth(admin)).send(contact()),
+      () => api().patch(`${S}/escalation-contacts/ESCC-001`).set(auth(admin)).send({ status: 'Under Review' }),
+      () => api().delete(`${S}/escalation-contacts/ESCC-001`).set(auth(sa)),
+    ])
   })
 
   it('the escalation job notifies active contacts linked to the task’s module at the level reached', async () => {
-    const linked = await api().post(`${S}/escalation-contacts`).set(auth(admin)).send(contact({ contactName: 'Rita Dsouza', email: 'rita.cbr@dexter.in', modules: ['CBR'] }))
-    expect(linked.status).toBe(201)
-    await api().post(`${S}/escalation-contacts`).set(auth(admin)).send(contact({ contactName: 'Off Level', email: 'l2.cbr@dexter.in', level: 2, modules: ['CBR'] }))
-    await api().post(`${S}/escalation-contacts`).set(auth(admin)).send(contact({ contactName: 'Paused Person', email: 'paused.cbr@dexter.in', modules: ['CBR'], status: 'Under Review' }))
-    await api().post(`${S}/escalation-contacts`).set(auth(admin)).send(contact({ contactName: 'Other Module', email: 'legal.l3@dexter.in', modules: ['Legal'] }))
+    await createContact(contact({ contactName: 'Rita Dsouza', email: 'rita.cbr@dexter.in', modules: ['CBR'] }))
+    await createContact(contact({ contactName: 'Off Level', email: 'l2.cbr@dexter.in', level: 2, modules: ['CBR'] }))
+    await createContact(contact({ contactName: 'Paused Person', email: 'paused.cbr@dexter.in', modules: ['CBR'], status: 'Under Review' }))
+    await createContact(contact({ contactName: 'Other Module', email: 'legal.l3@dexter.in', modules: ['Legal'] }))
 
     const ph = await login(EMAIL.projectHead)
     await api().post(`${P}/workflow/events`).set(auth(ph.token)).send({ module: 'CBR', event: 'Submit', refId: 'CBR-ESC-1', nextAction: { title: 'Verify CBR', dueHours: 1 } })
@@ -181,11 +141,12 @@ describe('setup config: escalation contacts', () => {
     expect(t!.history.at(-1)!.text).toMatch(/\+ 1 escalation contact/)
   })
 
-  it('the escalation job follows the stored ladder (PATCH /workflow/config), not hard-coded hours', async () => {
-    const cfg = await api().get(`${P}/workflow/config`).set(auth(admin))
-    const others = cfg.body.escalation.filter((r: any) => r.module !== 'EOD')
-    const eod = [[1, 'Assigned Executive', 0], [2, 'Team Leader / Manager', 24], [3, 'Department Head', 200], [4, 'Admin', 300], [5, 'Management', 400]].map(([level, designation, afterHours]) => ({ module: 'EOD', level, designation, afterHours }))
-    expect((await api().patch(`${P}/workflow/config`).set(auth(admin)).send({ escalation: [...others, ...eod] })).status).toBe(200)
+  it('the escalation job follows the stored ladder, not hard-coded hours', async () => {
+    // client 17.12.2026: Setup settings are final — no write API (PATCH /workflow/config removed); the ladder is stored via the service
+    await expectNoWriteRoute([() => api().patch(`${P}/workflow/config`).set(auth(admin)).send({ escalation: [] })])
+    const others = (await getConfig()).escalation.filter((r: any) => r.module !== 'EOD')
+    const eod = ([[1, 'Assigned Executive', 0], [2, 'Team Leader / Manager', 24], [3, 'Department Head', 200], [4, 'Admin', 300], [5, 'Management', 400]] as const).map(([level, designation, afterHours]) => ({ module: 'EOD', level, designation, afterHours }))
+    await updateConfig({ escalation: [...others, ...eod] })
     const ph = await login(EMAIL.projectHead)
     await api().post(`${P}/workflow/events`).set(auth(ph.token)).send({ module: 'EOD', event: 'Submit', refId: 'EOD-ESC-1', nextAction: { title: 'Verify EOD', dueHours: 1 } })
     await runEscalations(Date.now() + 27 * HOUR) // 26 h late: L3 by the seeded ladder, but L3 is now at 200 h
@@ -194,52 +155,23 @@ describe('setup config: escalation contacts', () => {
 })
 
 describe('setup config: organisation units', () => {
-  const unit = (over: Record<string, unknown> = {}) => ({ code: 'org-rj-011', name: 'Rajasthan Regional Division', type: 'Regional Division', parentUnit: 'North Zone Operations Hub', headOfUnit: 'Vivek Rathi', location: 'Jaipur', staffCount: 9, managedAtms: 80, ...over })
-
-  it('validates parent, unique code / name, required fields; rename moves children; delete blocked while children exist', async () => {
-    expect((await api().post(`${S}/org-units`).set(auth(fin)).send(unit())).status).toBe(403)
-    expect((await api().post(`${S}/org-units`).set(auth(admin)).send(unit({ headOfUnit: '' }))).status).toBe(400)
-    expect((await api().post(`${S}/org-units`).set(auth(admin)).send(unit({ staffCount: -1 }))).status).toBe(400)
-    const badParent = await api().post(`${S}/org-units`).set(auth(admin)).send(unit({ parentUnit: 'Atlantis Hub' }))
-    expect(badParent.status).toBe(400)
-    expect(badParent.body.error.code).toBe('INVALID_PARENT')
-    expect((await api().post(`${S}/org-units`).set(auth(admin)).send(unit({ code: 'ORG-WZ-002' }))).status).toBe(409)
-    expect((await api().post(`${S}/org-units`).set(auth(admin)).send(unit({ name: 'gujarat regional division' }))).body.error.code).toBe('DUPLICATE_NAME')
-
-    const c = await api().post(`${S}/org-units`).set(auth(admin)).send(unit())
-    expect(c.status).toBe(201)
-    expect(c.body.code).toBe('ORG-RJ-011')
-    expect((await api().post(`${S}/org-units`).set(auth(admin)).send(unit({ code: 'ORG-JP-012', name: 'Jaipur City Desk', parentUnit: 'Rajasthan Regional Division', type: 'Functional Department' }))).status).toBe(201)
-
-    // no loops: North Zone cannot sit under its own grandchild
-    const loop = await api().patch(`${S}/org-units/ORG-NZ-003`).set(auth(admin)).send({ parentUnit: 'Jaipur City Desk' })
-    expect(loop.status).toBe(400)
-    expect(loop.body.error.code).toBe('INVALID_PARENT')
-    expect((await api().patch(`${S}/org-units/ORG-RJ-011`).set(auth(admin)).send({ code: 'ORG-RJ-099' })).body.error.code).toBe('CODE_IMMUTABLE')
-
-    const del = await api().delete(`${S}/org-units/ORG-RJ-011`).set(auth(admin))
-    expect(del.status).toBe(409)
-    expect(del.body.error.code).toBe('HAS_CHILDREN')
-
-    const ren = await api().patch(`${S}/org-units/ORG-RJ-011`).set(auth(admin)).send({ name: 'Rajasthan Division' })
-    expect(ren.status).toBe(200)
-    expect((await api().get(`${S}/org-units/ORG-JP-012`).set(auth(ops))).body.parentUnit).toBe('Rajasthan Division')
-    expect((await api().delete(`${S}/org-units/ORG-JP-012`).set(auth(admin))).status).toBe(200)
-    expect((await api().delete(`${S}/org-units/ORG-RJ-011`).set(auth(admin))).status).toBe(200)
-    expect(await AuditLog.countDocuments({ entity: 'OrgUnit', ref: 'ORG-RJ-011' })).toBe(3)
+  it('create / edit / delete routes are gone', async () => {
+    // client 17.12.2026: Setup settings are final — no write API
+    const unit = { code: 'ORG-RJ-011', name: 'Rajasthan Regional Division', type: 'Regional Division', parentUnit: 'North Zone Operations Hub', headOfUnit: 'Vivek Rathi', location: 'Jaipur' }
+    await expectNoWriteRoute([
+      () => api().post(`${S}/org-units`).set(auth(admin)).send(unit),
+      () => api().patch(`${S}/org-units/ORG-NZ-003`).set(auth(admin)).send({ location: 'Delhi' }),
+      () => api().delete(`${S}/org-units/ORG-NZ-003`).set(auth(admin)),
+    ])
   })
 })
 
 describe('setup config: notification schedules drive the chargeback reminder job', () => {
-  it('validates and audits; the reminder job uses the stored per-day count', async () => {
+  it('the reminder job uses the stored per-day count', async () => {
     expect(await storedReminderPlan()).toEqual({ franchise: 7, crm: 2 }) // seeded from env
-    expect((await api().patch(`${S}/notification-schedules/chargeback_franchise`).set(auth(ops)).send({ perDay: 1, times: ['12:00'] })).status).toBe(403)
-    expect((await api().patch(`${S}/notification-schedules/chargeback_franchise`).set(auth(admin)).send({ perDay: 2, times: ['12:00'] })).status).toBe(400)
-    expect((await api().patch(`${S}/notification-schedules/chargeback_franchise`).set(auth(admin)).send({ perDay: 2, times: ['12:00', '12:00'] })).status).toBe(400)
-    expect((await api().patch(`${S}/notification-schedules/chargeback_franchise`).set(auth(admin)).send({ perDay: 1, times: ['25:00'] })).status).toBe(400)
-    expect((await api().patch(`${S}/notification-schedules/nope`).set(auth(admin)).send({ perDay: 1, times: ['12:00'] })).status).toBe(404)
-    const ok = await api().patch(`${S}/notification-schedules/chargeback_franchise`).set(auth(admin)).send({ perDay: 1, times: ['12:00'] })
-    expect(ok.status).toBe(200)
+    // client 17.12.2026: Setup settings are final — no write API
+    await expectNoWriteRoute([() => api().patch(`${S}/notification-schedules/chargeback_franchise`).set(auth(admin)).send({ perDay: 1, times: ['12:00'] })])
+    await updateSchedule('chargeback_franchise', { perDay: 1, times: ['12:00'] })
     expect(await AuditLog.countDocuments({ entity: 'NotificationSchedule', ref: 'chargeback_franchise' })).toBe(1)
     expect(await storedReminderPlan()).toEqual({ franchise: 1, crm: 2 })
 

@@ -139,20 +139,7 @@ workflowRouter.get('/emails', requireRight('Email', 'View'), validate({ query: p
 workflowRouter.get('/config', requireRight('Setup', 'View'), async (_req, res) => {
   res.json(await svc.getConfig())
 })
-workflowRouter.patch(
-  '/config',
-  requireAccess('system.setup-config', 'Edit', limitedTo(['Super Admin', 'Admin'])),
-  validate({
-    body: z.object({
-      moduleOwners: z.record(z.enum(WF_MODULES), z.string()).optional(),
-      approverEmployeeId: z.string().optional(),
-      escalation: z.array(z.object({ module: z.enum(WF_MODULES), level: z.number().int().min(1).max(5), designation: z.string().max(80), afterHours: z.number().min(0).max(24 * 60) })).optional(),
-    }).strict(),
-  }),
-  async (req, res) => {
-    res.json(await svc.updateConfig(req.valid.body))
-  },
-)
+// client 17.12.2026: escalation ladder, module owners and approver are final — no PATCH /workflow/config.
 workflowRouter.post('/escalations/run', requireAccess('system.setup-config', 'Edit', limitedTo(['Super Admin', 'Admin'])), async (_req, res) => {
   res.json(await svc.runEscalations())
 })

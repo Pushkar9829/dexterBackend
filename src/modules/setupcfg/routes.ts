@@ -68,7 +68,8 @@ const slaPatch = slaBody.partial().extend({ ruleCode: z.string().optional(), war
 const slaQ = listQ.extend({ category: z.string().trim().max(120).optional(), severity: z.enum(SLA_SEVERITIES).optional(), status: z.enum(CFG_STATUSES).optional(), module: z.enum(WF_MODULES).optional() })
 const slaFilter = (q: z.infer<typeof slaQ>) => ({ ...pickFilters(q, ['category', 'severity', 'status', 'module']), ...textFilter(q.q, ['ruleCode', 'ruleName', 'category', 'breachAction']) })
 
-// client 17.12.2026: SLA rules and the Complaint Type Master are final — read only (no create / edit / delete routes).
+// client 17.12.2026: Setup is removed and its settings are final — SLA rules, Complaint Type Master, escalation contacts,
+// org units, notification schedules and recipients are read only (no create / edit / delete routes).
 setupConfigRouter.get('/sla-rules', validate({ query: slaQ }), async (req, res) => {
   await svc.ready.sla()
   const q = req.valid.query
@@ -122,15 +123,6 @@ setupConfigRouter.get('/escalation-contacts/:id', async (req, res) => {
   if (!d) throw notFound('Escalation contact')
   res.json(d)
 })
-setupConfigRouter.post('/escalation-contacts', WRITE, validate({ body: contactBody }), async (req, res) => {
-  res.status(201).json(await svc.createContact(req.valid.body))
-})
-setupConfigRouter.patch('/escalation-contacts/:id', WRITE, validate({ body: contactPatch }), async (req, res) => {
-  res.json(await svc.updateContact(p(req.params.id), req.valid.body))
-})
-setupConfigRouter.delete('/escalation-contacts/:id', WRITE, async (req, res) => {
-  res.json(await svc.deleteContact(p(req.params.id)))
-})
 
 // ── Organisation units ──────────────────────────────────────────────────
 const count = z.number().int().min(0).max(1_000_000)
@@ -169,15 +161,6 @@ setupConfigRouter.get('/org-units/:code', async (req, res) => {
   if (!d) throw notFound('Organisation unit')
   res.json(d)
 })
-setupConfigRouter.post('/org-units', WRITE, validate({ body: unitBody }), async (req, res) => {
-  res.status(201).json(await svc.createUnit(req.valid.body))
-})
-setupConfigRouter.patch('/org-units/:code', WRITE, validate({ body: unitPatch }), async (req, res) => {
-  res.json(await svc.updateUnit(p(req.params.code), req.valid.body))
-})
-setupConfigRouter.delete('/org-units/:code', WRITE, async (req, res) => {
-  res.json(await svc.deleteUnit(p(req.params.code)))
-})
 
 // ── Notification schedules (fixed keys read by the reminder jobs; per-day count + reference times) ──
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
@@ -197,17 +180,11 @@ setupConfigRouter.get('/notification-schedules/export.csv', async (_req, res) =>
   const cols: Col[] = [{ key: 'n', label: '#' }, { key: 'key', label: 'Key' }, { key: 'label', label: 'Schedule' }, { key: 'perDay', label: 'Per day' }, { key: 'times', label: 'Times' }]
   await exportCsv(res, 'notification-schedules', NotificationSchedule, {}, 'key', cols, (d) => ({ ...d, times: d.times.join(' / ') }))
 })
-setupConfigRouter.patch('/notification-schedules/:key', WRITE, validate({ body: scheduleBody }), async (req, res) => {
-  res.json(await svc.updateSchedule(p(req.params.key), req.valid.body))
-})
 
 // ── Notification recipients (designated e-mail IDs of system mails, e.g. the daily approved-CBR digest) ──
 const recipientsBody = z.object({ emails: z.array(z.string().trim().toLowerCase().email('Enter valid e-mail addresses').max(200)).max(50) }).strict()
 setupConfigRouter.get('/notification-recipients', async (_req, res) => {
   res.json({ items: await svc.listRecipients() })
-})
-setupConfigRouter.put('/notification-recipients/:key', WRITE, validate({ body: recipientsBody }), async (req, res) => {
-  res.json(await svc.updateRecipients(p(req.params.key), req.valid.body.emails))
 })
 
 // ── Complaint Type Master (client Complaint_Type_Master.xlsx) ───────────

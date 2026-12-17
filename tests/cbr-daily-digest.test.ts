@@ -5,6 +5,7 @@ import { AuditLog } from '../src/modules/audit/model.js'
 import { CashLoadingRecord } from '../src/modules/cashloading/model.js'
 import { CashDigestRun, runCashDailyDigest } from '../src/modules/cbr/dailyDigest.js'
 import { CbrRecord } from '../src/modules/cbr/model.js'
+import { updateRecipients } from '../src/modules/setupcfg/service.js'
 import { EmailLog } from '../src/modules/workflow/model.js'
 import { EMAIL, P, api, auth, useSeededDb } from './helpers.js'
 import { ACK, FR, daysAgo, loginAll, prepareSites, uploadPdf, type Tokens } from './operations-a.fixtures.js'
@@ -36,17 +37,18 @@ async function approved(kind: 'cbr' | 'cash-loading', body: Record<string, unkno
 describe('daily approved CBR / Cash Loading digest', () => {
   let cbrId = ''
   let clId = ''
-  it('designated recipients are kept in Setup › Notifications (Admin only, validated, audited)', async () => {
+  it('designated recipients are kept in Setup › Notifications (read only over the API; stored + audited by the service)', async () => {
     const list = await api().get(`${P}/setup-config/notification-recipients`).set(auth(t.ops))
     expect(list.status).toBe(200)
     expect(list.body.items).toEqual([expect.objectContaining({ key: 'cbr_daily_recipients', emails: [] })])
-    const url = `${P}/setup-config/notification-recipients/cbr_daily_recipients`
-    expect((await api().put(url).set(auth(t.crm)).send({ emails: DESIGNATED })).status).toBe(403)
-    expect((await api().put(url).set(auth(t.admin)).send({ emails: ['not-an-email'] })).status).toBe(400)
-    expect((await api().put(`${P}/setup-config/notification-recipients/nope`).set(auth(t.admin)).send({ emails: DESIGNATED })).status).toBe(404)
-    const ok = await api().put(url).set(auth(t.admin)).send({ emails: [...DESIGNATED, ' WLA.OPS@example.com '] })
-    expect(ok.status).toBe(200)
-    expect(ok.body.emails).toEqual(DESIGNATED)
+    // client 17.12.2026: Setup settings are final — no write API
+    const put = await api().put(`${P}/setup-config/notification-recipients/cbr_daily_recipients`).set(auth(t.admin)).send({ emails: DESIGNATED })
+    expect(put.status).toBe(404)
+    expect(put.body.error.code).toBe('ROUTE_NOT_FOUND')
+    // the designated IDs the digest job reads are put in place through the service
+    await expect(updateRecipients('cbr_daily_recipients', ['not-an-email'])).rejects.toMatchObject({ status: 400, code: 'INVALID_ADDRESS' })
+    const ok = await updateRecipients('cbr_daily_recipients', [...DESIGNATED, ' WLA.OPS@example.com '])
+    expect(ok.emails).toEqual(DESIGNATED)
     expect(await AuditLog.countDocuments({ entity: 'NotificationRecipients', ref: 'cbr_daily_recipients' })).toBe(1)
   })
 
