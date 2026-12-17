@@ -6,7 +6,8 @@ import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pa
 import { validate, zIsoDate, zIstDateTime } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { sendCsv } from '../projects/common.js'
-import { APPROVAL_STAGES, ATTENDANCE_STATUSES, CLAIM_STATUSES, EXPENSE_SEGMENTS, EXPENSE_SOURCES, HrmsAttendance, HrmsExpenseClaim, PAYMENT_MODES } from './model.js'
+import { APPROVAL_STAGES, ATTENDANCE_STATUSES, CLAIM_STATUSES, EXPENSE_SEGMENTS, EXPENSE_SOURCES, HrmsAttendance, HrmsExpenseClaim } from './model.js'
+import { zMaster } from '../../lib/masters.js'
 import * as heads from './heads.js'
 import * as leave from './leave.js'
 import * as svc from './service.js'
@@ -48,7 +49,7 @@ hrmsRouter.post('/attendance/mark', requireRight('HRMS', 'Edit'), validate({ bod
 })
 
 // ── Expense claims ──
-const item = z.object({ date: z.string().max(10), category: z.string().trim().min(2).max(80), purpose: z.string().trim().min(2).max(300), vendorRef: z.string().max(60).default('N/A'), amountPaise: z.number().int().positive().max(100_000_000), paymentMode: z.enum(PAYMENT_MODES).default('UPI'), receiptName: z.string().max(200).default(''), receiptFileId: z.string().max(40).optional(), remarks: z.string().max(300).default(''), route: z.string().max(200).optional(), travelMode: z.string().max(40).optional(), km: z.number().min(0).max(10_000).optional() })
+const item = z.object({ date: z.string().max(10), category: z.string().trim().min(2).max(80), purpose: z.string().trim().min(2).max(300), vendorRef: z.string().max(60).default('N/A'), amountPaise: z.number().int().positive().max(100_000_000), paymentMode: zMaster('paymentModes').default('UPI'), receiptName: z.string().max(200).default(''), receiptFileId: z.string().max(40).optional(), remarks: z.string().max(300).default(''), route: z.string().max(200).optional(), travelMode: z.string().max(40).optional(), km: z.number().min(0).max(10_000).optional() })
 const claimQ = paginationQuery.extend({ status: z.enum(CLAIM_STATUSES).optional(), stage: z.enum(APPROVAL_STAGES).optional(), segment: z.enum(EXPENSE_SEGMENTS).optional(), source: z.enum(EXPENSE_SOURCES).optional(), month: z.string().regex(/^\d{4}-\d{2}$/).optional(), mine: z.enum(['true', 'false']).optional() })
 async function claimFilter(req: Request) {
   const q = req.valid.query
@@ -89,8 +90,8 @@ hrmsRouter.post('/expenses/:claimNo/decision', requireRight('HRMS', 'Approve'), 
 
 // ── Expense heads master ── read: every HRMS user (claim form); write: HRMS Edit (HR / Admin).
 const zMoney = z.number().int().positive().max(100_000_000).nullable()
-const headBody = z.object({ name: z.string().trim().min(2).max(80), category: z.enum(heads.HEAD_CATEGORIES), singleLimitPaise: zMoney, monthlyCapPaise: zMoney, receiptMandatory: z.boolean(), active: z.boolean(), applicableTo: z.enum(heads.APPLICABLE_TO), notes: z.string().trim().max(300) })
-hrmsRouter.get('/expense-heads', requireRight('HRMS', 'View'), validate({ query: z.object({ active: z.enum(['true', 'false']).optional(), category: z.enum(heads.HEAD_CATEGORIES).optional(), q: z.string().trim().max(80).optional() }) }), async (req, res) => {
+const headBody = z.object({ name: z.string().trim().min(2).max(80), category: zMaster('expenseHeadCategories'), singleLimitPaise: zMoney, monthlyCapPaise: zMoney, receiptMandatory: z.boolean(), active: z.boolean(), applicableTo: z.enum(heads.APPLICABLE_TO), notes: z.string().trim().max(300) })
+hrmsRouter.get('/expense-heads', requireRight('HRMS', 'View'), validate({ query: z.object({ active: z.enum(['true', 'false']).optional(), category: z.string().trim().max(120).optional(), q: z.string().trim().max(80).optional() }) }), async (req, res) => {
   const q = req.valid.query
   res.json({ items: await heads.listHeads({ active: q.active === undefined ? undefined : q.active === 'true', category: q.category, q: q.q }) })
 })

@@ -17,7 +17,8 @@ export type WorkTaskDoc = {
   expectedOutcome: string
   priority: (typeof TASK_PRIORITIES)[number]
   status: TaskStatus
-  department: (typeof DEPTS)[number]
+  /** Masters: 'departments' (admin-editable; DEPTS is part of its seed). */
+  department: string
   region: (typeof REGIONS)[number]
   kind: (typeof TASK_KINDS)[number]
   source: string
@@ -50,7 +51,7 @@ const WorkTaskSchema = new Schema<WorkTaskDoc>(
     expectedOutcome: String,
     priority: { type: String, enum: TASK_PRIORITIES, default: 'Medium', index: true },
     status: { type: String, enum: TASK_STATUSES, required: true, index: true },
-    department: { type: String, enum: DEPTS, index: true },
+    department: { type: String, index: true },
     region: { type: String, enum: REGIONS, index: true },
     kind: { type: String, enum: TASK_KINDS, default: 'Ad-hoc' },
     source: { type: String, default: 'Manual' },

@@ -4,6 +4,7 @@ import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
+import { assertMaster } from '../../lib/masters.js'
 import { HrmsExpenseClaim, type ExpenseItem } from './model.js'
 
 // Expense heads master (v2 people/hrms/ExpenseMaster): name, category, per-line limit, monthly cap, receipt rule and
@@ -16,7 +17,8 @@ export type HeadDoc = {
   headId: string
   name: string
   nameKey: string
-  category: (typeof HEAD_CATEGORIES)[number]
+  /** Masters: 'expenseHeadCategories' (admin-editable; HEAD_CATEGORIES is its seed, 'Other' reserved). */
+  category: string
   /** Per-line limit in paise; null = no limit. */
   singleLimitPaise: number | null
   /** Monthly cap per employee in paise; null = no cap. Enforced on submit (checkMonthlyCaps), drafts may exceed it. */
@@ -36,7 +38,7 @@ const HeadSchema = new Schema<HeadDoc>(
     headId: { type: String, required: true, unique: true },
     name: { type: String, required: true },
     nameKey: { type: String, required: true, unique: true },
-    category: { type: String, enum: HEAD_CATEGORIES, default: 'Other' },
+    category: { type: String, default: 'Other' },
     singleLimitPaise: { type: Number, default: null, validate: (v: number | null) => v === null || (Number.isInteger(v) && v > 0) },
     monthlyCapPaise: { type: Number, default: null, validate: (v: number | null) => v === null || (Number.isInteger(v) && v > 0) },
     receiptMandatory: { type: Boolean, default: false },
@@ -128,6 +130,7 @@ export async function createHead(input: HeadInput & { name: string }) {
   return withTransaction(async () => {
     const name = input.name.trim().replace(/\s+/g, ' ')
     if (await HrmsExpenseHead.findOne({ nameKey: key(name) }, { _id: 1 }, sess()).lean()) throw conflict(`Expense head "${name}" already exists`, 'DUPLICATE_HEAD')
+    if (input.category !== undefined) input = { ...input, category: await assertMaster('expenseHeadCategories', input.category, { field: 'category' }) }
     const doc = { singleLimitPaise: null, monthlyCapPaise: null, receiptMandatory: false, active: true, applicableTo: 'All employees' as const, category: 'Other' as const, ...input, name, nameKey: key(name), headId: await nextId('EXH', 4), standard: false, createdBy: currentActor().userId }
     checkLimits(doc)
     const [h] = await HrmsExpenseHead.create([doc], sess())
@@ -141,6 +144,7 @@ export async function updateHead(headId: string, patch: HeadInput) {
     const h = await HrmsExpenseHead.findOne({ headId }, null, sess())
     if (!h) throw notFound('Expense head')
     const before = h.toObject()
+    if (patch.category !== undefined) patch = { ...patch, category: await assertMaster('expenseHeadCategories', patch.category, { allowStored: before.category, field: 'category' }) }
     if (patch.name !== undefined) {
       const name = patch.name.trim().replace(/\s+/g, ' ')
       const dup = await HrmsExpenseHead.findOne({ nameKey: key(name), headId: { $ne: headId } }, { _id: 1 }, sess()).lean()

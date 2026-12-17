@@ -8,7 +8,8 @@ import { Employee } from '../employees/model.js'
 import { bizId, notifyRecipients } from '../projects/common.js'
 import { assertPvcCompliance } from '../legal/pvcService.js'
 import { activeEmployee, getConfig, emitWorkflow } from '../workflow/service.js'
-import { DEPTS, REGIONS, WorkTask, type PersonRef, type TaskStatus, type WorkTaskDoc } from './model.js'
+import { masterValues } from '../../lib/masters.js'
+import { REGIONS, WorkTask, type PersonRef, type TaskStatus, type WorkTaskDoc } from './model.js'
 
 // ── SLA (never pauses) ──
 export function slaOf(t: Pick<WorkTaskDoc, 'createdAt' | 'closedAt' | 'tatHours' | 'status'>, now = Date.now()) {
@@ -364,7 +365,9 @@ export async function commandCenter(period: 'today' | 'week' | 'month', depts?: 
   if (depts?.length) filter.department = { $in: depts }
   if (regions?.length) filter.region = { $in: regions }
   const tasks = await WorkTask.find(filter, { evidence: 0, comments: 0, audit: 0 }).lean<WorkTaskDoc[]>()
-  const cells = DEPTS.flatMap((dept) => REGIONS.map((region) => ({ dept, region, total: 0, closed: 0, breaches: 0, tatSumHours: 0 })))
+  // rows: the requested departments, else the active 'departments' master values (plus any department a task still holds)
+  const deptRows = depts?.length ? depts : [...new Set([...(await masterValues('departments')), ...tasks.map((t) => t.department).filter(Boolean)])]
+  const cells = deptRows.flatMap((dept) => REGIONS.map((region) => ({ dept, region, total: 0, closed: 0, breaches: 0, tatSumHours: 0 })))
   let total = 0, closed = 0, breaches = 0, overdueOpen = 0, pendingApproval = 0, blocked = 0, tatSum = 0
   for (const t of tasks) {
     const s = slaOf(t, now)

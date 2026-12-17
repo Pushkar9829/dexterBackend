@@ -5,7 +5,8 @@ import { paginationQuery } from '../../lib/pagination.js'
 import { validate } from '../../lib/validate.js'
 import { requireRight } from '../../middleware/rbac.js'
 import { sendCsv } from '../projects/common.js'
-import { DEPTS, REGIONS, TASK_KINDS, TASK_PRIORITIES, TASK_STATUSES, WorkTask, type WorkTaskDoc } from './model.js'
+import { assertMaster, zMaster } from '../../lib/masters.js'
+import { REGIONS, TASK_KINDS, TASK_PRIORITIES, TASK_STATUSES, WorkTask, type WorkTaskDoc } from './model.js'
 import * as svc from './service.js'
 
 /** Work Management (tasks + command center). Rights: right(Tasks, …). */
@@ -14,7 +15,7 @@ const p = (v: unknown) => String(v)
 
 const listQ = paginationQuery.extend({
   view: z.enum(['all', 'mine', 'approvals', 'created']).default('all'),
-  status: z.enum(TASK_STATUSES).optional(), priority: z.enum(TASK_PRIORITIES).optional(), department: z.enum(DEPTS).optional(), region: z.enum(REGIONS).optional(), kind: z.enum(TASK_KINDS).optional(),
+  status: z.enum(TASK_STATUSES).optional(), priority: z.enum(TASK_PRIORITIES).optional(), department: z.string().trim().max(120).optional(), region: z.enum(REGIONS).optional(), kind: z.enum(TASK_KINDS).optional(),
   entityId: z.string().optional(), parentId: z.string().optional(), overdue: z.enum(['true', 'false']).optional(), open: z.enum(['true', 'false']).optional(),
   /** true = SLA risk: open, not yet overdue, under 120 minutes to due */
   slaRisk: z.enum(['true', 'false']).optional(),
@@ -50,12 +51,14 @@ tasksRouter.get('/:id', requireRight('Tasks', 'View'), async (req, res) => {
   res.json({ ...svc.withSla(t), subtasks, blockers, blocks })
 })
 const createBody = z.object({
-  title: z.string().trim().min(3).max(200), description: z.string().max(4000).optional(), expectedOutcome: z.string().max(1000).optional(), priority: z.enum(TASK_PRIORITIES), department: z.enum(DEPTS),
+  title: z.string().trim().min(3).max(200), description: z.string().max(4000).optional(), expectedOutcome: z.string().max(1000).optional(), priority: z.enum(TASK_PRIORITIES), department: zMaster('departments'),
   assigneeId: z.string().max(40).optional(), approverId: z.string().max(40).optional(), reviewerId: z.string().max(40).optional(), dueAt: z.string().datetime({ offset: true }),
   parentId: z.string().max(40).optional(), entityId: z.string().max(60).optional(), entityLabel: z.string().max(200).optional(), source: z.string().max(60).optional(), kind: z.enum(TASK_KINDS).optional(), blockedBy: z.array(z.string().max(40)).max(20).optional(), depLabel: z.string().max(80).optional(),
 })
 tasksRouter.post('/', requireRight('Tasks', 'Create'), validate({ body: createBody }), async (req, res) => {
-  res.status(201).json(svc.withSla(await svc.createTask(req.valid.body)))
+  // Masters: the department is an active value of the admin-editable 'departments' list
+  const department = (await assertMaster('departments', req.valid.body.department, { field: 'department' }))!
+  res.status(201).json(svc.withSla(await svc.createTask({ ...req.valid.body, department })))
 })
 tasksRouter.post('/:id/reassign', requireRight('Tasks', 'Assign'), validate({ body: z.object({ assigneeId: z.string().max(40).optional(), reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {
   res.json(svc.withSla(await svc.reassign(p(req.params.id), req.valid.body.assigneeId, req.valid.body.reason)))

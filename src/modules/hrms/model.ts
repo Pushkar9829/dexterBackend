@@ -53,7 +53,7 @@ export const APPROVAL_STAGES = ['Senior', 'HR', 'Admin', 'Finance'] as const
 export type ApprovalStage = (typeof APPROVAL_STAGES)[number]
 export const CLAIM_STATUSES = ['Draft', 'Pending', 'Approved', 'Rejected'] as const
 export const PAYMENT_MODES = ['UPI', 'Cash', 'Card', 'Net Banking'] as const
-export type ExpenseItem = { itemId: string; date: string; category: string; purpose: string; vendorRef: string; amountPaise: number; paymentMode: (typeof PAYMENT_MODES)[number]; receiptName: string; receiptFileId?: string; remarks: string; route?: string; travelMode?: string; km?: number }
+export type ExpenseItem = { itemId: string; date: string; category: string; purpose: string; vendorRef: string; amountPaise: number; /** Masters: 'paymentModes' (admin-editable; PAYMENT_MODES is part of its seed, 'UPI' reserved) */ paymentMode: string; receiptName: string; receiptFileId?: string; remarks: string; route?: string; travelMode?: string; km?: number }
 export type ClaimDoc = {
   claimNo: string
   segment: (typeof EXPENSE_SEGMENTS)[number]
@@ -89,7 +89,7 @@ const ClaimSchema = new Schema<ClaimDoc>(
     claimantUserId: { type: String, index: true },
     department: String,
     month: { type: String, index: true },
-    items: [{ _id: false, itemId: String, date: String, category: String, purpose: String, vendorRef: String, amountPaise: { type: Number, validate: Number.isInteger }, paymentMode: { type: String, enum: PAYMENT_MODES }, receiptName: String, receiptFileId: String, remarks: String, route: String, travelMode: String, km: Number }],
+    items: [{ _id: false, itemId: String, date: String, category: String, purpose: String, vendorRef: String, amountPaise: { type: Number, validate: Number.isInteger }, paymentMode: String, receiptName: String, receiptFileId: String, remarks: String, route: String, travelMode: String, km: Number }],
     amountPaise: { type: Number, required: true, validate: Number.isInteger },
     stage: { type: String, enum: APPROVAL_STAGES, default: 'Senior' },
     status: { type: String, enum: CLAIM_STATUSES, default: 'Draft', index: true },

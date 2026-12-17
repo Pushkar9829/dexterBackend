@@ -7,6 +7,7 @@ import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js'
 import { audit } from '../audit/service.js'
+import { assertMaster } from '../../lib/masters.js'
 import { Employee } from '../employees/model.js'
 import { isoDay } from '../projects/common.js'
 import { User } from '../users/model.js'
@@ -109,12 +110,20 @@ async function claimantOf(userId: string) {
 }
 
 export type ClaimInput = { segment: ClaimDoc['segment']; items: Omit<ExpenseItem, 'itemId'>[]; submit?: boolean }
+/** Masters: each line's payment mode is an active 'paymentModes' value; on edit the claim's stored modes stay valid. */
+async function claimPaymentModes<T extends Pick<ExpenseItem, 'paymentMode'>>(items: T[], stored: Pick<ExpenseItem, 'paymentMode'>[] = []): Promise<T[]> {
+  const was = stored.map((i) => i.paymentMode)
+  const out: T[] = []
+  for (const i of items) out.push({ ...i, paymentMode: (await assertMaster('paymentModes', i.paymentMode, { allowStored: was, field: 'paymentMode' }))! })
+  return out
+}
+
 export async function createClaim(input: ClaimInput) {
   await ensureHeads()
   return withTransaction(async () => {
     const a = currentActor()
     if (!input.items.length) throw badRequest('Add at least one expense line', undefined, 'NO_ITEMS')
-    const lines = await checkClaimItems(input.items, { submit: !!input.submit })
+    const lines = await checkClaimItems(await claimPaymentModes(input.items), { submit: !!input.submit })
     const who = await claimantOf(a.userId)
     if (input.submit) await checkMonthlyCaps(lines, { claimantUserId: a.userId, employeeId: who.employeeId, claimMonth: isoDay().slice(0, 7) })
     const claimNo = await nextClaimNo()
@@ -148,7 +157,7 @@ export async function updateClaim(claimNo: string, patch: { items?: Omit<Expense
     const before = c.toObject()
     if (patch.items) {
       if (!patch.items.length) throw badRequest('Add at least one expense line', undefined, 'NO_ITEMS')
-      c.items = (await checkClaimItems(patch.items, { submit: !!patch.submit })).map((i, n) => ({ ...i, itemId: `${claimNo}-${n + 1}` }))
+      c.items = (await checkClaimItems(await claimPaymentModes(patch.items, before.items), { submit: !!patch.submit })).map((i, n) => ({ ...i, itemId: `${claimNo}-${n + 1}` }))
       await bindFiles(c.items.map((i) => i.receiptFileId), 'HrmsExpense', claimNo)
       c.amountPaise = total(c.items)
     } else if (patch.submit && c.source === 'Self') {
