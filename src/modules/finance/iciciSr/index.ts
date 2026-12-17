@@ -4,7 +4,8 @@
 // versions, correction). Business status of the SR itself: Raised → Credited | Rejected.
 // The ATM ID fills the FR name and the ICICI bank / account / SOL-ID / HPY code from the site's ICICI account mapping
 // (approved mapping first, else the Site Master account when its type is ICICI); the mapping record id is kept as the link.
-// Extra routes (mounted before the engine router, finance/index.ts): /options, /lookup/:atm, /export.
+// Extra routes (mounted before the engine router, finance/index.ts): /options, /lookup/:atm, /export, /:id/mail (the
+// "<ATM ID>_ICICI SR_<DD.Mon.YYYY>" e-mail of the client's sample, editable template ICICI_SR_MAIL — mail.ts).
 import { Router } from 'express'
 import { z } from 'zod'
 import { sess } from '../../../db/transaction.js'
@@ -21,6 +22,7 @@ import { financeModel, financeModule, FIN_STATUSES } from '../engine.js'
 import { scopeOfReq } from '../scope.js'
 import { requireFiles, zFileIds, zIfsc, zText, zUtr } from '../shared.js'
 import { rupeesOf, sendSheet } from '../sheet.js'
+import { ensureIciciSrTemplate, ICICI_SR_TEMPLATE_CODE, ICICI_SR_VARS, sendSrMail, srMailPreview } from './mail.js'
 
 export const SR_STATUSES = ['Raised', 'Credited', 'Rejected'] as const
 
@@ -126,8 +128,18 @@ const exportQuery = z.object({
 
 export function iciciSrExtras() {
   const r = Router()
-  r.get('/options', requireRight('Finance', 'View'), (_req, res) => {
-    res.json({ srStatuses: SR_STATUSES, columns: ICICI_SR_COLS })
+  r.get('/options', requireRight('Finance', 'View'), async (_req, res) => {
+    await ensureIciciSrTemplate()
+    res.json({ srStatuses: SR_STATUSES, columns: ICICI_SR_COLS, mailTemplate: { code: ICICI_SR_TEMPLATE_CODE, vars: ICICI_SR_VARS } })
+  })
+  /** SR e-mail preview (template filled for this SR) + the e-mails already sent for it. */
+  r.get('/:id/mail', requireRight('Finance', 'View'), async (req, res) => {
+    res.json(await srMailPreview(String(req.params.id)))
+  })
+  /** Send the SR e-mail (To defaults to the franchise contact e-mail). */
+  const mailBody = z.object({ to: z.array(z.string().trim().max(160)).max(10).optional(), cc: z.array(z.string().trim().max(160)).max(10).optional() }).strict()
+  r.post('/:id/mail', requireRight('Finance', 'Edit'), validate({ body: mailBody }), async (req, res) => {
+    res.status(201).json(await sendSrMail(String(req.params.id), req.valid.body as z.infer<typeof mailBody>))
   })
   /** ATM ID → site, FR name and the ICICI account mapping (for the form). */
   r.get('/lookup/:atm', requireRight('Finance', 'View'), async (req, res) => {
