@@ -4,7 +4,8 @@ import { badRequest, notFound } from '../../lib/errors.js'
 import { validate } from '../../lib/validate.js'
 import { blockFranchisee } from '../../middleware/rbac.js'
 import { zDate, zPaise, zPosPaise } from '../cbr/shared.js'
-import { requireOps } from '../opsperm/middleware.js'
+import { opsLegacyAny, requireOps } from '../opsperm/middleware.js'
+import { requireAppAccess } from '../access/enforce.js'
 import { chainGuard } from '../access/chains.js'
 import { Site } from '../sites/model.js'
 import { ALF_EMAIL_STATUSES, ALF_FC_STATUSES, ALF_FC_TYPES, ALF_REQUESTED_TO, CRA_OPTIONS, CashForecast, FORECAST_KINDS, FORECAST_STATUSES } from './model.js'
@@ -71,8 +72,13 @@ forecastSelfRouter.get('/alf', requireOps('Forecasting', 'View Own'), validate({
  * daily cash forecast of its own Self Funding ATMs in the app. Saved to the same cash_forecasts record the CRM page
  * (/operations/sf-cash-forecast) shows, kind forced to SF; Finance / Admin still approve (maker-checker unchanged).
  * Franchise users need Forecasting Create or View Own (same rule as the franchise TXN entry).
+ * RBAC: the writes check the key · action the app shows the button on (ops.forecasting · Create) through the flag —
+ * legacy / shadow = today's rule (matrix Create or View Own), new = the Super Admin's grant of ops.forecasting · Create.
  */
 const FR_FC = requireOps('Forecasting', 'Create', 'View Own')
+const FR_FC_WRITE = requireAppAccess('ops.forecasting', 'Create', (req) => opsLegacyAny(req.auth!, 'Forecasting', 'Create', 'View Own'), {
+  message: 'Your Operations role cannot create / view own in Forecasting.', code: 'OPS_FORBIDDEN', details: { module: 'Forecasting', actions: ['Create', 'View Own'] },
+})
 const myFcBody = fcBody.omit({ kind: true }).extend({ submit: z.boolean().optional() }).strict()
 const myFcPatch = fcPatch.extend({ submit: z.boolean().optional() }).strict()
 async function ownSfSite(req: Request, atmId: string) {
@@ -87,7 +93,7 @@ forecastSelfRouter.get('/cash/suggest', FR_FC, validate({ query: z.object({ atmI
   const site = await ownSfSite(req, q.atmId)
   res.json(await svc.suggestIndent('SF', site.atmId, q.date, q.morningBalancePaise))
 })
-forecastSelfRouter.post('/cash', FR_FC, validate({ body: myFcBody }), async (req, res) => {
+forecastSelfRouter.post('/cash', FR_FC_WRITE, validate({ body: myFcBody }), async (req, res) => {
   const { submit, ...b } = req.valid.body
   await ownSfSite(req, b.atmId)
   const doc = await svc.createForecast({ ...b, kind: 'SF' })
@@ -96,7 +102,7 @@ forecastSelfRouter.post('/cash', FR_FC, validate({ body: myFcBody }), async (req
   res.status(201).json(await CashForecast.findOne({ forecastId: doc.forecastId }).lean())
 })
 /** Fix a Draft / Rejected forecast of an own SF ATM (Submitted / Approved stay locked, as on the web). */
-forecastSelfRouter.patch('/cash/:id', FR_FC, validate({ body: myFcPatch }), async (req, res) => {
+forecastSelfRouter.patch('/cash/:id', FR_FC_WRITE, validate({ body: myFcPatch }), async (req, res) => {
   const id = String(req.params.id)
   const cur = await CashForecast.findOne({ forecastId: id }, { frId: 1, kind: 1 }).lean()
   if (!cur || cur.frId !== own(req).frId || cur.kind !== 'SF') throw notFound('Forecast')

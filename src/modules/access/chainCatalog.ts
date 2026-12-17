@@ -36,6 +36,13 @@ export type ChainDef = {
   /** Users with the own-franchise data scope never act on staff steps (data-scope rule, unchanged). */
   staffOnly: boolean
   bindings: ChainBinding[]
+  /**
+   * Today's rule is a login-role list stored as data with its own editor (Finance approval chain, PVC policy —
+   * approval-chains.md §6). The default steps take their role lists from that store at run time (default = exactly
+   * today's data, no copy): the chain is NOT seeded and follows the store until the Super Admin saves it. Eligibility
+   * is the role list (∪ alternatively) only — the Super Admin acts only when listed, as today.
+   */
+  legacyRoles?: { store: 'finance.approval-chain'; register: string } | { store: 'legal.pvc-policy' }
 }
 
 const A = (key: string, ...actions: string[]): ChainAlt[] => actions.map((action) => ({ key, action }))
@@ -66,6 +73,22 @@ const eod = (kind: 'routine-eod' | 'cash-audit-eod', label: string): ChainDef =>
   bindings: [
     b('Verify', 'CRM verify (docket)', `assertOps('${label}', Verify); maker ≠ verifier`, A(`ops.${kind}`, 'Verify'), true),
     b('Approve', 'Admin approval', `assertOps('${label}', Approve); approver ≠ maker / verifier`, A(`ops.${kind}`, 'Approve'), true),
+  ],
+})
+
+/** Finance two-stage registers (finance_approval_chain): Submitted → Finance verification → final approval. */
+const financeApproval = (register: string, module: string, label: string, extra = ''): ChainDef => ({
+  key: `finance.approval.${register}`,
+  section: 'finance',
+  module,
+  label: `${label} — Finance approval chain`,
+  description: `Submitted → Finance verification → final approval${extra}. Maker, verifier and approver are three different people.`,
+  amount: null,
+  staffOnly: true,
+  legacyRoles: { store: 'finance.approval-chain', register },
+  bindings: [
+    b('Verify', 'Finance verification', `finance_approval_chain ${register}.verify (stored login roles; default Finance Team); verifier ≠ maker`, [], true),
+    b('Approve', 'Final approval', `finance_approval_chain ${register}.approve (stored login roles; default Super Admin, Admin); approver ≠ maker / verifier`, [], true),
   ],
 })
 
@@ -229,21 +252,43 @@ export const CHAIN_DEFS: ChainDef[] = [
       b('Release', 'Release (bank file)', 'finance.payouts · Approve + baseline Approve; releaser ≠ maker / submitter', A('finance.payouts', 'Approve'), true, { ceiling: 'Approve' }),
     ],
   },
+  financeApproval('security-deposits', 'finance.sd', 'Security Deposit', ' (also the SD refund approval)'),
+  financeApproval('clf', 'finance.clf', 'Cash Loading Funds (CLF)'),
+  financeApproval('gst-invoices', 'finance.gst', 'GST invoices'),
+  {
+    key: 'legal.pvc.policy',
+    section: 'legal',
+    module: 'legal.pvc',
+    label: 'PVC certificate — PVC policy roles',
+    description: 'Submitted → verify (or reject) → final approval → locked. Modification requests: verifier or approver. Overrides / waivers: override roles.',
+    amount: null,
+    staffOnly: true,
+    legacyRoles: { store: 'legal.pvc-policy' },
+    bindings: [
+      b('Verify', 'Verify (start / verify / reject)', 'PVC policy verifierRoles (stored login roles; default Legal Team); verifier ≠ submitter', [], true),
+      b('Approve', 'Final approval', 'PVC policy approverRoles (default Super Admin, Admin, Project Head); approver ≠ submitter / verifier', [], true),
+      b('Override', 'Override / waiver (grant, revoke)', 'PVC policy overrideRoles (default Super Admin, Admin)', [], false),
+    ],
+  },
 ]
 
 export const chainDef = (key: string) => CHAIN_DEFS.find((c) => c.key === key)
 
-/** Exactly today's behaviour: one step per binding, today's guard as `alternatively`, today's maker-checker. */
-export function defaultSteps(def: ChainDef): ChainStep[] {
+/**
+ * Exactly today's behaviour: one step per binding, today's guard as `alternatively`, today's maker-checker. Chains
+ * with `legacyRoles` pass the stored role lists per binding (chains.ts defaultStepsOf reads them).
+ */
+export function defaultSteps(def: ChainDef, roleLists?: Record<string, string[]>): ChainStep[] {
   return def.bindings.map((x) => ({
     id: `${def.key}:${x.step}`.replace(/[^a-z0-9]+/gi, '-').toLowerCase(),
     step: x.step,
     label: x.label,
-    roleKeys: [],
+    roleKeys: [...new Set(roleLists?.[x.step] ?? [])],
     alternatively: x.alternatively.map((a) => ({ ...a })),
     minDistinctFromPrevious: x.builtInMakerChecker,
     minAmountPaise: null,
     notify: { roles: [], levels: [] },
   }))
 }
-export const defaultChains = (): Record<string, ChainStep[]> => Object.fromEntries(CHAIN_DEFS.map((d) => [d.key, defaultSteps(d)]))
+/** Static defaults of the seeded chains (the `legacyRoles` chains are not seeded: their default is read at run time). */
+export const defaultChains = (): Record<string, ChainStep[]> => Object.fromEntries(CHAIN_DEFS.filter((d) => !d.legacyRoles).map((d) => [d.key, defaultSteps(d)]))

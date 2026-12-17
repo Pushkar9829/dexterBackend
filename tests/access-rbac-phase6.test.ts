@@ -63,7 +63,11 @@ describe('GET /access/me chains', () => {
     const mis = await api().get(`${P}/access/me`).set(auth(t.mis))
     expect(mis.body.chains['ops.cbr.record'].Approve).toBe(false)
     const root = await api().get(`${P}/access/me`).set(auth(sa))
-    for (const d of CHAIN_DEFS) expect(Object.values(root.body.chains[d.key]).every(Boolean), d.key).toBe(true)
+    // the Super Admin passes every chain — except the Finance approval chain / PVC policy stages, which (as today) need
+    // the role in the stored list: Finance verification = Finance Team, PVC verify = Legal Team (approval-chains.md §6)
+    for (const d of CHAIN_DEFS.filter((x) => !x.legacyRoles)) expect(Object.values(root.body.chains[d.key]).every(Boolean), d.key).toBe(true)
+    expect(root.body.chains['finance.approval.clf']).toEqual({ Verify: false, Approve: true })
+    expect(root.body.chains['legal.pvc.policy']).toEqual({ Verify: false, Approve: true, Override: true })
   })
 
   it('with the default chains every seeded user gets the same answer in legacy, shadow and new mode', async () => {

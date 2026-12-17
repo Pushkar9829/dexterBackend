@@ -42,10 +42,18 @@ export async function getPvcPolicy(): Promise<PvcPolicyDoc> {
 export type PolicyPatch = Partial<Omit<PvcPolicyDoc, '_id' | 'updatedAt' | 'updatedBy' | 'reminders' | 'levels'>> & { reminders?: Partial<PvcPolicyDoc['reminders']>; levels?: Partial<PvcPolicyDoc['levels']> }
 export async function updatePvcPolicy(patch: PolicyPatch) {
   const before = await getPvcPolicy()
+  // engine 'new': the role lists are the approval chain legal.pvc.policy (Access control › Approval chains)
+  const roleFields = (['verifierRoles', 'approverRoles', 'overrideRoles'] as const).filter((k) => patch[k] && [...patch[k]!].sort().join('|') !== [...before[k]].sort().join('|'))
+  if (roleFields.length) {
+    const { engineMode } = await import('../access/engine.js')
+    if ((await engineMode().catch(() => 'legacy' as const)) === 'new')
+      throw conflict('Managed in Access control › Approval chains: with the new access engine the PVC verifier / approver / override roles are edited there (Super Admin).', 'CHAIN_MANAGED', { chain: PVC_CHAIN, fields: roleFields })
+  }
   const next = { ...before, ...patch, reminders: { ...before.reminders, ...(patch.reminders ?? {}) }, levels: { ...before.levels, ...(patch.levels ?? {}) }, updatedBy: currentActor().name }
   if (!next.verifierRoles.length || !next.approverRoles.length) throw badRequest('At least one verifier role and one approver role are needed', undefined, 'POLICY_ROLES')
   const { _id, updatedAt: _u, ...set } = next
   await PvcPolicy.updateOne({ _id: 'default' }, { $set: set }, { upsert: true })
+  ;(await import('../access/chains.js')).invalidateChainCache() // legal.pvc.policy follows these lists until saved in Access control
   const changed = Object.keys(patch)
   await logEvent({ ref: 'PVC-POLICY', event: 'PVC_POLICY_UPDATED', outcome: next.active ? 'Active' : 'Inactive', context: `Policy changed: ${changed.join(', ')}` })
   await audit({ entity: 'PvcPolicy', ref: 'default', action: 'PVC compliance policy updated', before, after: next })
@@ -426,14 +434,27 @@ export async function submitDraft(certId: string) {
   })
 }
 
+/** Approval chain of the PVC policy roles (access_chains, approval-chains.md §6). */
+export const PVC_CHAIN = 'legal.pvc.policy'
+/**
+ * Flag-aware role check of a PVC step. legacy / shadow → the PVC policy role lists decide (today's rule, verbatim;
+ * shadow logs a disagreement with the chain); new → the approval chain legal.pvc.policy decides (Verify / Approve /
+ * Override; a modification request = Verify or Approve, as today). Until the Super Admin saves that chain its
+ * default IS the policy's role lists (read live).
+ */
 async function assertRole(kind: 'verify' | 'approve' | 'override' | 'modify') {
   const policy = await getPvcPolicy()
   const role = roleOf()
-  const allowed = kind === 'verify' ? policy.verifierRoles : kind === 'approve' ? policy.approverRoles : kind === 'override' ? policy.overrideRoles : [...policy.verifierRoles, ...policy.approverRoles]
-  if (!allowed.includes(role)) {
-    const what = { verify: 'verify PVCs', approve: 'give the final PVC approval', override: 'override PVC compliance', modify: 'request a PVC modification' }[kind]
-    throw forbidden(`Your role (${role}) cannot ${what}. Allowed by the PVC policy: ${allowed.join(', ')}.`, 'PVC_ROLE')
+  const legacy = async () => {
+    const allowed = kind === 'verify' ? policy.verifierRoles : kind === 'approve' ? policy.approverRoles : kind === 'override' ? policy.overrideRoles : [...policy.verifierRoles, ...policy.approverRoles]
+    if (!allowed.includes(role)) {
+      const what = { verify: 'verify PVCs', approve: 'give the final PVC approval', override: 'override PVC compliance', modify: 'request a PVC modification' }[kind]
+      throw forbidden(`Your role (${role}) cannot ${what}. Allowed by the PVC policy: ${allowed.join(', ')}.`, 'PVC_ROLE')
+    }
   }
+  const binding = kind === 'verify' ? 'Verify' : kind === 'approve' ? 'Approve' : kind === 'override' ? 'Override' : ['Verify', 'Approve']
+  const { assertChainStep } = await import('../access/chains.js')
+  await assertChainStep(currentActor(), PVC_CHAIN, binding, legacy, undefined, `pvc ${kind}`)
   return policy
 }
 /** Maker-checker across submitter, verifier and approver (three different people). */

@@ -4,6 +4,8 @@ import { badRequest, notFound } from '../../lib/errors.js'
 import { paginate, paginationQuery, pickFilters, textFilter } from '../../lib/pagination.js'
 import { validate, zIsoDate } from '../../lib/validate.js'
 import { assertVisible, frScope, isFranchisee, opsGuard, parseTable, sendCsv, tableUpload } from '../opsintel/shared.js'
+import { requireAppAccess } from '../access/enforce.js'
+import { opsLegacyAny } from '../opsperm/middleware.js'
 import { TxnImportBatch, TxnRecord, TXN_VERIFICATION } from './model.js'
 import { commitImport, createTxn, editTxn, hasSplit, IMPORT_HEADERS, returnTxn, TXN_SPLIT, validateImport, verifyTxns } from './service.js'
 
@@ -15,8 +17,12 @@ const WRITE = opsGuard('Transaction Data', ['Create']) // CRM Executive / Admin;
  * franchise in the mobile app (own mapped sites only, enforced in createTxn) or by a CRM Executive on its behalf.
  * A franchise user needs Create or View Own on Transaction Data; everyone else needs Create. Edit / verify / return /
  * import stay CRM / Admin.
+ * RBAC: the franchise entry checks the key · action the app shows the button on (ops.txn-data · Create) through the
+ * flag — legacy / shadow = today's rule (matrix Create or View Own), new = the Super Admin's grant of ops.txn-data · Create.
  */
-const FR_ENTRY = opsGuard('Transaction Data', ['Create', 'View Own'])
+const FR_ENTRY = requireAppAccess('ops.txn-data', 'Create', (req) => opsLegacyAny(req.auth!, 'Transaction Data', 'Create', 'View Own'), (req) => ({
+  message: `Your role (${req.auth!.role}) cannot create / view own in Transaction Data.`, code: 'OPS_FORBIDDEN', details: { module: 'Transaction Data', actions: ['Create', 'View Own'] },
+}))
 const ENTRY = (req: any, res: any, next: any) => (isFranchisee(req) ? FR_ENTRY(req, res, next) : WRITE(req, res, next))
 
 const listQuery = paginationQuery.extend({

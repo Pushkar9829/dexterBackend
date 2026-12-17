@@ -40,7 +40,9 @@ async function loadChains() {
   if (cache && Date.now() - cache.at < 10_000) return cache.chains
   const docs = await AccessChain.find().lean()
   const m = new Map<string, ChainStep[]>()
-  for (const d of CHAIN_DEFS) m.set(d.key, defaultSteps(d))
+  const stored = new Set(docs.filter((d) => chainDef(d.key) && d.steps?.length).map((d) => d.key))
+  // a legacyRoles chain without a stored document follows its own store (finance_approval_chain / PVC policy)
+  for (const d of CHAIN_DEFS) if (!stored.has(d.key)) m.set(d.key, d.legacyRoles ? await defaultStepsOf(d) : defaultSteps(d))
   for (const d of docs) if (chainDef(d.key) && d.steps?.length) m.set(d.key, d.steps)
   cache = { chains: m, at: Date.now() }
   return m
@@ -50,6 +52,33 @@ export async function getChain(key: string): Promise<ChainStep[]> {
   if (!def) throw new Error(`access: unknown approval chain ${key}`)
   return (await loadChains()).get(key) ?? defaultSteps(def)
 }
+/**
+ * Today's stored login-role lists of a `legacyRoles` chain, per binding (null for the other chains): the Finance
+ * approval chain of the register (Verify = verify, Approve = approve) or the PVC policy (Verify = verifierRoles,
+ * Approve = approverRoles, Override = overrideRoles). Read live — these stores keep their own editors.
+ */
+export async function legacyRoleLists(def: ChainDef): Promise<Record<string, string[]> | null> {
+  const src = def.legacyRoles
+  if (!src) return null
+  if (src.store === 'finance.approval-chain') {
+    const { getChain: financeChain } = await import('../finance/approvalChain.js')
+    const c = await financeChain(src.register)
+    return { Verify: [...c.verify], Approve: [...c.approve] }
+  }
+  const { getPvcPolicy } = await import('../legal/pvcService.js')
+  const p = await getPvcPolicy()
+  return { Verify: [...p.verifierRoles], Approve: [...p.approverRoles], Override: [...p.overrideRoles] }
+}
+/** Default steps; for a `legacyRoles` chain the role lists come from its store (default = exactly today's data). */
+export async function defaultStepsOf(def: ChainDef): Promise<ChainStep[]> {
+  return defaultSteps(def, (await legacyRoleLists(def)) ?? undefined)
+}
+/** Steps equal ignoring ids (a save of the unchanged default of a legacyRoles chain = "follow the store again"). */
+export const sameSteps = (a: ChainStep[], b: ChainStep[]) => {
+  const norm = (x: ChainStep[]) => JSON.stringify(x.map(({ id: _id, ...r }) => ({ ...r, roleKeys: [...r.roleKeys].sort(), alternatively: [...r.alternatively].map((y) => `${y.key}|${y.action}`).sort(), notify: { roles: [...r.notify.roles].sort(), levels: [...r.notify.levels].sort() }, minAmountPaise: r.minAmountPaise ?? null })))
+  return norm(a) === norm(b)
+}
+
 function defOf(key: string): ChainDef {
   const d = chainDef(key)
   if (!d) throw new Error(`access: unknown approval chain ${key}`)
@@ -90,6 +119,8 @@ export async function chainsSnapshot(): Promise<Record<string, ChainStep[]>> {
 export async function restoreChains(chains: Record<string, ChainStep[]> | undefined, by: string) {
   const target = { ...defaultChains(), ...(chains ?? {}) }
   for (const [key, steps] of Object.entries(target)) if (chainDef(key)) await AccessChain.updateOne({ key }, { $set: { steps, updatedBy: by } }, { upsert: true, ...sess() })
+  // a legacyRoles chain that was not saved in that version follows its own store again
+  for (const d of CHAIN_DEFS) if (d.legacyRoles && !chains?.[d.key]) await AccessChain.deleteOne({ key: d.key }, sess())
   invalidateChainCache()
 }
 
@@ -151,7 +182,8 @@ export async function stepEligible(w: ChainWho, def: ChainDef, s: ChainStep): Pr
     const { assignedComplaintsOnly } = await import('./enforce.js')
     if (await assignedComplaintsOnly(w)) return false
   }
-  if (w.role === 'Super Admin') return true
+  // legacyRoles chains: the stored role list decides, the Super Admin included (today's rule)
+  if (w.role === 'Super Admin' && !def.legacyRoles) return true
   const sj = subj(w)
   if (s.roleKeys.length) {
     const keys = activeRoleKeys(await loadState(), sj, await userAccessOf(sj))
@@ -203,7 +235,7 @@ export async function assertChainActor(user: ChainWho, chainKey: string, stepInd
 }
 
 /** Eligible for ANY step bound to one of `bindings` (route-level check, before the record is loaded). */
-async function eligibleForBindings(w: ChainWho, chainKey: string, bindings: string[]) {
+export async function eligibleForBindings(w: ChainWho, chainKey: string, bindings: string[]) {
   const def = defOf(chainKey)
   for (const s of await getChain(chainKey)) if (bindings.includes(s.step) && (await stepEligible(w, def, s))) return true
   return false
@@ -349,6 +381,10 @@ export async function chainsOf(w: ChainWho): Promise<Record<string, Record<strin
     const row: Record<string, boolean> = Object.fromEntries(def.bindings.map((x) => [x.step, false]))
     if (mode === 'new') {
       for (const st of await getChain(def.key)) if (!row[st.step] && (await stepEligible(who, def, st))) row[st.step] = true
+    } else if (def.legacyRoles) {
+      // today: the stored login-role list of the stage (Super Admin only when listed; never a franchise user)
+      const lists = (await legacyRoleLists(def)) ?? {}
+      if (!(def.staffOnly && w.role === 'Franchisee')) for (const x of def.bindings) row[x.step] = (lists[x.step] ?? []).includes(String(w.role))
     } else if (w.role === 'Super Admin') {
       for (const x of def.bindings) row[x.step] = true
     } else if (!(def.staffOnly && w.role === 'Franchisee') && !(def.key === 'ops.complaints.crm-check' && w.role === 'Engineer')) {

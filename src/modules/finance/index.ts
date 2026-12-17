@@ -10,7 +10,7 @@ import { sd } from './sd/index.js'
 import { settlementBanks, settlementMappings } from './settlement/index.js'
 import { staffExpenses } from './staffexpense/index.js'
 import { tdsCompliance } from './tdscompliance/index.js'
-import { approvalChainRouter, getChain } from './approvalChain.js'
+import { approvalChainRouter, getChain, stageAllowed } from './approvalChain.js'
 import { clfLimitRouter, dynamicLimits } from './clfLimit.js'
 import { groupsRouter } from './groups.js'
 import { periodLockRouter } from './periodLock.js'
@@ -75,7 +75,7 @@ export function financeRouter() {
       for (const r0 of rows as any[]) {
         const stage = r0.status === 'Submitted' ? 'verify' : 'approve'
         const mine = [r0.createdBy, r0.submittedBy, r0.verifiedBy].includes(req.auth?.userId)
-        items.push({ register: m.key, label: m.label, recordId: r0.recordId, stage, siteId: r0.siteId, atmId: r0.atmId, frId: r0.frId, amount: r0.data.amount ?? r0.data.clfAmount ?? r0.data.netAmount ?? r0.data.invoiceAmount, createdByName: r0.createdByName, verifiedByName: r0.verifiedByName, waitingSince: r0.updatedAt, canAct: !mine && !!role && (chain[stage] as string[]).includes(role) })
+        items.push({ register: m.key, label: m.label, recordId: r0.recordId, stage, siteId: r0.siteId, atmId: r0.atmId, frId: r0.frId, amount: r0.data.amount ?? r0.data.clfAmount ?? r0.data.netAmount ?? r0.data.invoiceAmount, createdByName: r0.createdByName, verifiedByName: r0.verifiedByName, waitingSince: r0.updatedAt, canAct: !mine && !!role && (await stageAllowed(req.auth!, m.key, stage, chain)) })
       }
     }
     res.json({ items, atFinance: items.filter((i) => i.stage === 'verify').length, atAdmin: items.filter((i) => i.stage === 'approve').length })
