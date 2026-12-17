@@ -1,3 +1,4 @@
+import { zMaster } from '../../lib/masters.js'
 import { Router, type NextFunction, type Request, type Response } from 'express'
 import { limitedTo, requireAccess } from '../access/enforce.js'
 import { z } from 'zod'
@@ -13,7 +14,7 @@ import { fillTemplate, queueEmail } from '../workflow/service.js'
 import { ProjectAiLog, addAiFeedback, logAiRun } from './aiLog.js'
 import { franchiseeOnly, sendCsv } from './common.js'
 import { projectInsights } from './insights.js'
-import { ENTRY_STAGES, INSTALL_STATUSES, LIFECYCLES, PHOTO_STAGES, SITE_CATEGORIES, SiteInstallation, type InstallDoc } from './model.js'
+import { ENTRY_STAGES, INSTALL_STATUSES, LIFECYCLES, PHOTO_STAGES, SiteInstallation, type InstallDoc } from './model.js'
 import { PHOTO_RULE_VERSION } from './photoChecks.js'
 import { accessSummary, inScope, requireInstall, requireInstallAny, scopeFilter, scopeOf } from './roles.js'
 import * as svc from './service.js'
@@ -95,7 +96,7 @@ projectsRouter.get('/export.csv', requireAction('Export'), validate({ query: lis
 projectsRouter.get('/:siteId', requireAction('View'), async (req, res) => {
   res.json(await svc.projectDetail(p(req.params.siteId)))
 })
-projectsRouter.patch('/:siteId', requireAccess('projects.crm-desk', 'Edit', crmDeny), requireAction('Edit'), validate({ body: z.object({ loiNumber: z.string().trim().max(40).optional(), siteName: z.string().trim().min(2).max(150).optional(), siteCategory: z.enum(SITE_CATEGORIES).optional(), startDate: zIsoDate.optional(), targetDate: zIsoDate.optional() }).strict() }), async (req, res) => {
+projectsRouter.patch('/:siteId', requireAccess('projects.crm-desk', 'Edit', crmDeny), requireAction('Edit'), validate({ body: z.object({ loiNumber: z.string().trim().max(40).optional(), siteName: z.string().trim().min(2).max(150).optional(), siteCategory: zMaster('rbiCategories', 60).or(z.literal('')).optional(), startDate: zIsoDate.optional(), targetDate: zIsoDate.optional() }).strict() }), async (req, res) => {
   res.json(await svc.saveProject(p(req.params.siteId), req.valid.body))
 })
 projectsRouter.post('/:siteId/ownership', requireAccess('projects.crm-desk', 'Assign', crmDeny), requireAction('Assign'), validate({ body: z.object({ field: z.enum(['Project Executive', 'Site Owner']), to: z.string().trim().min(2).max(100), reason: z.string().trim().min(3).max(300) }) }), async (req, res) => {

@@ -3,6 +3,7 @@ import { sess, withTransaction } from '../../db/transaction.js'
 import { currentActor } from '../../lib/context.js'
 import { badRequest, conflict, notFound } from '../../lib/errors.js'
 import { DAY } from '../../lib/misc.js'
+import { assertMaster } from '../../lib/masters.js'
 import { audit } from '../audit/service.js'
 import { Employee, type EmployeeDoc } from '../employees/model.js'
 import { Franchise } from '../franchises/model.js'
@@ -204,6 +205,8 @@ export async function saveProject(siteId: string, next: EditableFields) {
   return withTransaction(async () => {
     const p = await ensureProject(siteId)
     if (next.loiNumber !== undefined) next.loiNumber = await assertLoiFree(next.loiNumber, siteId)
+    // Site category = the admin-editable 'rbiCategories' master; the project's unchanged stored value stays valid
+    if (next.siteCategory) next.siteCategory = (await assertMaster('rbiCategories', next.siteCategory, { allowStored: p.siteCategory, field: 'siteCategory' }))!
     const before = p.toObject()
     const changed = (Object.keys(next) as (keyof EditableFields)[]).filter((k) => (p[k] ?? '') !== (next[k] ?? ''))
     if (!changed.length) return before
