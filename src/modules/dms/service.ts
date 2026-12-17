@@ -33,6 +33,27 @@ const HEADER_FIELD: Record<string, string> = {
 }
 const REQUIRED_FIELDS = ['atmId', 'transDate', ...DMS_MONEY, 'indentIssuedDate']
 
+// ── Structure (WhatsApp UAT 17.12.2026) ─────────────────────────────────
+// "DMS has two types FFM and SF; each has two types CRM and ATM; for CRM, Deposit TXN data is excluded."
+// Type = the Site Master funding model (siteType FFM / SF); machine = CRM when the Site Master machineType is CRM, else ATM
+// (same rule as the Monthly EOD, eod/monthly.ts machineTypeOf). Deposit TXN = the Customer Deposit (ICD) column: it is
+// stored as entered but left out of every CRM output (list cells, totals, export, summary, e-mail, franchise app, EOD prefill).
+export const DMS_TYPES = [
+  { key: 'FFM', label: 'Field Force Management' },
+  { key: 'SF', label: 'Support Function' },
+] as const
+export const DMS_MACHINES = ['CRM', 'ATM'] as const
+export type DmsMachine = (typeof DMS_MACHINES)[number]
+export const dmsMachineOf = (machineType?: string | null): DmsMachine => (String(machineType ?? '').trim().toUpperCase() === 'CRM' ? 'CRM' : 'ATM')
+/** Money columns excluded per machine (CRM: Deposit TXN). */
+export const DMS_EXCLUDED: Record<DmsMachine, readonly DmsMoneyKey[]> = { CRM: ['icdPaise'], ATM: [] }
+/** Export / e-mail columns of one machine (the excluded columns dropped; order unchanged). */
+export const colsFor = (machine?: DmsMachine) => (machine ? DMS_COLS.filter((c) => !DMS_EXCLUDED[machine].some((k) => RUPEE_KEY[k] === c.key)) : DMS_COLS)
+/** ATM IDs whose Site Master machine is CRM (optionally limited to the given ATMs). */
+export async function crmAtmSet(atms?: string[]): Promise<Set<string>> {
+  return new Set((await Site.distinct('atmId', { machineType: { $regex: /^\s*crm\s*$/i }, ...(atms ? { atmId: { $in: atms } } : {}) })) as string[])
+}
+
 // ── Values ──────────────────────────────────────────────────────────────
 const isoAdd = (iso: string, d: number) => {
   const x = new Date(`${iso}T00:00:00Z`)
@@ -67,28 +88,43 @@ export function signedPaise(v: unknown): number {
   const out = Number(r) * 100 + Number(p.padEnd(2, '0'))
   return neg ? -out : out
 }
-/** Row with rupee figures (exports, e-mail, app). */
-export function rupeeRow(r: Pick<DmsRowDoc, 'atmId' | 'transDate' | 'indentIssuedDate' | DmsMoneyKey>) {
+/** Row with rupee figures (exports, e-mail, app). A CRM row leaves the excluded (Deposit TXN) cells blank. */
+export function rupeeRow(r: Pick<DmsRowDoc, 'atmId' | 'transDate' | 'indentIssuedDate' | DmsMoneyKey>, machine?: DmsMachine) {
   const out: Record<string, unknown> = { atmId: r.atmId, transDate: r.transDate, indentIssuedDate: r.indentIssuedDate || '' }
-  for (const k of DMS_MONEY) out[RUPEE_KEY[k]] = rupees(r[k])
+  for (const k of DMS_MONEY) out[RUPEE_KEY[k]] = machine && DMS_EXCLUDED[machine].includes(k) ? '' : rupees(r[k])
+  return out
+}
+/** API row: the excluded (Deposit TXN) amounts of a CRM row are null, plus its machine. */
+export function apiRow<T extends Partial<Record<DmsMoneyKey, number | null>>>(r: T, machine: DmsMachine): T & { machine: DmsMachine } {
+  const out = { ...r, machine } as T & { machine: DmsMachine }
+  for (const k of DMS_EXCLUDED[machine]) (out as Record<string, unknown>)[k] = null
   return out
 }
 
-/** Totals of a set of rows (paise): sums of the movement columns; Cash Balance = the last Trans Date's balance. */
-export function totalsOf(rows: Pick<DmsRowDoc, 'transDate' | DmsMoneyKey>[]) {
+/**
+ * Totals of a set of rows (paise): sums of the movement columns; Cash Balance = the last Trans Date's balance.
+ * Rows of CRM ATMs (`crm`) do not count in the excluded (Deposit TXN) totals.
+ */
+export function totalsOf(rows: (Pick<DmsRowDoc, 'transDate' | DmsMoneyKey> & { atmId?: string })[], crm: ReadonlySet<string> | boolean = false) {
+  const isCrm = (r: { atmId?: string }) => (typeof crm === 'boolean' ? crm : !!r.atmId && crm.has(r.atmId))
   const t = Object.fromEntries(DMS_MONEY.map((k) => [k, 0])) as Record<DmsMoneyKey, number>
-  for (const r of rows) for (const k of DMS_MONEY) if (k !== 'cashBalancePaise') t[k] += r[k] ?? 0
+  for (const r of rows) for (const k of DMS_MONEY) if (k !== 'cashBalancePaise' && !(isCrm(r) && DMS_EXCLUDED.CRM.includes(k))) t[k] += r[k] ?? 0
   const last = [...rows].sort((a, b) => a.transDate.localeCompare(b.transDate)).at(-1)
   t.cashBalancePaise = last?.cashBalancePaise ?? 0
   return { ...t, days: rows.length }
 }
 
-/** Report-month totals of one ATM (Monthly EOD prefill); null when the DMS database has no row for it. */
+/**
+ * Report-month totals of one ATM (Monthly EOD prefill); null when the DMS database has no row for it. A CRM ATM has no
+ * DMS deposit figure (icdPaise null), so the EOD ICD Deposit is not prefilled from the DMS for it.
+ */
 export async function dmsMonthTotals(atmId: string, month: string) {
-  const rows = await DmsRow.find({ atmId: atmId.toUpperCase(), reportMonth: month, deleted: { $ne: true } }, { transDate: 1, ...Object.fromEntries(DMS_MONEY.map((k) => [k, 1])) }, sess()).lean()
+  const atm = atmId.toUpperCase()
+  const rows = await DmsRow.find({ atmId: atm, reportMonth: month, deleted: { $ne: true } }, { transDate: 1, ...Object.fromEntries(DMS_MONEY.map((k) => [k, 1])) }, sess()).lean()
   if (!rows.length) return null
-  const t = totalsOf(rows)
-  return { days: t.days, dispensePaise: t.dispensePaise, icdPaise: t.icdPaise }
+  const machine = dmsMachineOf((await Site.findOne({ atmId: atm }, { machineType: 1 }, sess()).lean())?.machineType)
+  const t = totalsOf(rows, machine === 'CRM')
+  return { days: t.days, machine, dispensePaise: t.dispensePaise, icdPaise: machine === 'CRM' ? null : t.icdPaise }
 }
 
 // ── Bulk upload validation ──────────────────────────────────────────────
@@ -157,18 +193,19 @@ export const NOTE_LINES = [
 export const reportSubject = (atmId: string, month: string) => `FFMODEL - Franchisee ATM Report for the Month - ${monthWord(month)} For - ${atmId}`
 const esc = (s: unknown) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
 
-/** Plain-text + HTML body exactly as the client's sample: greeting, sentence, "Summary" table, NOTE. */
-export function reportBody(atmId: string, month: string, rows: DmsRowDoc[]) {
+/** Plain-text + HTML body exactly as the client's sample: greeting, sentence, "Summary" table, NOTE. A CRM ATM's table has no Deposit TXN column. */
+export function reportBody(atmId: string, month: string, rows: DmsRowDoc[], machine: DmsMachine = 'ATM') {
   const sentence = `Please find below details of funds transfer and customer deposit for ${atmId} for the Month of ${monthWord(month)}.`
   const data = rows.map((r) => rupeeRow(r))
-  const cells = (r: Record<string, unknown>) => DMS_COLS.map((c) => String(r[c.key] ?? ''))
+  const COLS = colsFor(machine)
+  const cells = (r: Record<string, unknown>) => COLS.map((c) => String(r[c.key] ?? ''))
   const text = [
     'Dear Franchisee,',
     '',
     sentence,
     '',
     'Summary',
-    DMS_COLS.map((c) => c.label).join(' | '),
+    COLS.map((c) => c.label).join(' | '),
     ...data.map((r) => cells(r).join(' | ')),
     '',
     'NOTE:',
@@ -184,7 +221,7 @@ export function reportBody(atmId: string, month: string, rows: DmsRowDoc[]) {
     `<p>${esc(sentence)}</p>`,
     '<p><b>Summary</b></p>',
     '<table style="border-collapse:collapse">',
-    `<tr>${DMS_COLS.map((c) => `<th ${th}>${esc(c.label)}</th>`).join('')}</tr>`,
+    `<tr>${COLS.map((c) => `<th ${th}>${esc(c.label)}</th>`).join('')}</tr>`,
     ...data.map((r) => `<tr>${cells(r).map((v) => `<td ${td}>${esc(v)}</td>`).join('')}</tr>`),
     '</table>',
     `<p><b>NOTE:</b> ${esc(NOTE_LINES[0])}<br>${esc(NOTE_LINES[1])}<br>${esc(NOTE_LINES[2])}</p>`,
@@ -200,11 +237,11 @@ export function reportBody(atmId: string, month: string, rows: DmsRowDoc[]) {
  */
 export async function sendAtmReport(atmId: string, month: string) {
   const rows = await DmsRow.find({ atmId, reportMonth: month, deleted: { $ne: true } }, null, sess()).sort({ transDate: 1 }).lean()
-  const site = await Site.findOne({ atmId }, { siteId: 1, frId: 1 }, sess()).lean()
+  const site = await Site.findOne({ atmId }, { siteId: 1, frId: 1, machineType: 1 }, sess()).lean()
   const fr = site?.frId ? await Franchise.findOne({ frId: site.frId }, { contactEmail: 1 }, sess()).lean() : null
   const to = [fr?.contactEmail?.trim().toLowerCase()].filter((e): e is string => !!e)
   const subject = reportSubject(atmId, month)
-  const { text, html } = reportBody(atmId, month, rows as DmsRowDoc[])
+  const { text, html } = reportBody(atmId, month, rows as DmsRowDoc[], dmsMachineOf(site?.machineType))
   const emailId = await queueEmail({ tpl: { code: 'DMS_FRANCHISEE_ATM_REPORT', version: 1, cc: [], bcc: [], push: false }, module: 'DMS', refId: `${atmId}-${month}`, event: 'Franchisee ATM Report', subject, body: text, html, recipients: to, frId: site?.frId })
   const a = currentActor()
   const status = to.length ? 'Pending' : 'Failed'

@@ -137,7 +137,8 @@ export async function buildMonthly(site: Pick<SiteDoc, 'siteId' | 'atmId' | 'frI
         source: 'DMS database',
         prefill: {
           ...(meta?.balances?.dmsDispense == null ? { dmsDispense: dmsTotals.dispensePaise } : {}),
-          ...(meta?.balances?.icdDeposit == null ? { icdDeposit: dmsTotals.icdPaise } : {}),
+          // CRM machines have no DMS deposit figure (Deposit TXN excluded, 17.12.2026): ICD Deposit is not prefilled
+          ...(meta?.balances?.icdDeposit == null && dmsTotals.icdPaise != null ? { icdDeposit: dmsTotals.icdPaise } : {}),
         },
       }
     : null
@@ -281,7 +282,7 @@ export function saveBalances(siteRef: string, month: string, b: Omit<MonthlyBala
     // DMS database totals fill Dispense Amount (DMS) / ICD Deposit when the form left them empty (never overwrite)
     if ((next.dmsDispense == null || next.icdDeposit == null) && row.dms) {
       if (next.dmsDispense == null) next.dmsDispense = row.dms.dispensePaise
-      if (next.icdDeposit == null) next.icdDeposit = row.dms.icdPaise
+      if (next.icdDeposit == null && row.dms.icdPaise != null) next.icdDeposit = row.dms.icdPaise // CRM: no DMS deposit (17.12.2026)
     }
     if (next.openDms != null && next.openPhys != null) next.openOverage = next.openPhys - next.openDms
     if (next.closeDms != null && next.closePhys != null) next.closeOverage = next.closePhys - next.closeDms

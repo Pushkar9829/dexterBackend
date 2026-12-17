@@ -24,6 +24,9 @@ beforeAll(async () => {
   sa = (await login(EMAIL.superAdmin)).token
   await Franchise.updateOne({ frId: FR }, { contactEmail: FR_EMAIL })
   await DmsRow.deleteMany({})
+  // the fixture makes s.ffm a CRM machine; these tests use it as an FFM ATM machine first (the CRM rules of 17.12.2026
+  // are tested at the end, after switching it back to CRM)
+  await Site.updateOne({ atmId: s.ffm }, { machineType: 'NCR' })
 })
 
 const row = (atmId: string, transDate: string, extra: Record<string, unknown> = {}) => ({
@@ -228,5 +231,54 @@ describe('DMS Database', () => {
     expect(n.status).toBe(200)
     expect(n.body.dms).toBeNull()
     expect(n.body.meta.balances.dmsDispense).toBeUndefined()
+  })
+
+  it('17.12.2026 structure: FFM / SF x CRM / ATM; CRM rows leave out Deposit TXN (ICD) everywhere', async () => {
+    const opt = await api().get(`${P}/dms/options`).set(auth(t.ops))
+    expect(opt.body.types.map((x: any) => x.key)).toEqual(['FFM', 'SF'])
+    expect(opt.body.machines).toEqual(['CRM', 'ATM'])
+    expect(opt.body.excluded).toEqual({ CRM: ['icd'], ATM: [] })
+    // as an ATM machine the deposits count (the upload left the 12-12 row's 1,000)
+    const before = await api().get(`${P}/dms?month=${MONTH}&atmId=${s.ffm}`).set(auth(t.ops))
+    expect(before.body.totals.icdPaise).toBe(rs(1000))
+    expect(before.body.items.every((r: any) => r.machine === 'ATM')).toBe(true)
+    expect(before.body.byType.FFM).toMatchObject({ ATM: before.body.total })
+
+    await Site.updateOne({ atmId: s.ffm }, { machineType: 'CRM' })
+    const l = await api().get(`${P}/dms?month=${MONTH}&atmId=${s.ffm}`).set(auth(t.ops))
+    expect(l.body.totals.icdPaise).toBe(0)
+    expect(l.body.totals.dispensePaise).toBe(before.body.totals.dispensePaise)
+    expect(l.body.items.every((r: any) => r.machine === 'CRM' && r.icdPaise === null)).toBe(true)
+    expect(l.body.byType.FFM).toMatchObject({ CRM: l.body.total, ATM: 0 })
+    // machine filter (with the type filter)
+    expect((await api().get(`${P}/dms?month=${MONTH}&funding=FFM&machine=CRM`).set(auth(t.ops))).body.items.map((r: any) => r.atmId)).toContain(s.ffm)
+    expect((await api().get(`${P}/dms?month=${MONTH}&funding=FFM&machine=ATM`).set(auth(t.ops))).body.items.map((r: any) => r.atmId)).not.toContain(s.ffm)
+    // the stored value is kept (only left out of the outputs)
+    expect((await DmsRow.findOne({ atmId: s.ffm, transDate: '2026-12-12' }).lean())!.icdPaise).toBe(rs(1000))
+
+    // export: mixed keeps the column with a blank CRM cell; a CRM export drops the column
+    const mixed = await api().get(`${P}/dms/export?month=${MONTH}&format=csv`).set(auth(t.crm))
+    expect(mixed.text).toContain(`${s.ffm},2026-12-10,515500,,0,-10500,0,2026-12-11,580000,580000,2212000`)
+    const crmOnly = await api().get(`${P}/dms/export?month=${MONTH}&machine=CRM&format=csv`).set(auth(t.crm))
+    expect(crmOnly.text.split('\r\n')[0]).toBe('ATMID,Trans Date,Actual ATM Dispense,Recon Switch Issue,Customer Dispute,Refund Amount,Indent Issued Date,Indent Issued,Indent Withdrawn,Cash Balance as On 11:00 PM')
+    expect(crmOnly.text).toContain(`${s.ffm},2026-12-10,515500,0,-10500,0,2026-12-11,580000,580000,2212000`)
+
+    // summary + e-mail of a CRM ATM
+    const sum = await api().get(`${P}/dms/summary?atmId=${s.ffm}&month=${MONTH}`).set(auth(t.ops))
+    expect(sum.body).toMatchObject({ machine: 'CRM', totals: { icdPaise: null, machine: 'CRM' } })
+    expect(sum.body.columns.map((c: any) => c.key)).not.toContain('icd')
+    const m = await api().post(`${P}/dms/mail/send`).set(auth(t.admin)).send({ month: MONTH, atmId: s.ffm })
+    const log = await EmailLog.findOne({ emailId: m.body.results[0].emailId }).lean()
+    expect(log!.body).toContain('Summary\nATMID | Trans Date | Actual ATM Dispense | Recon Switch Issue | Customer Dispute | Refund Amount | Indent Issued Date | Indent Issued | Indent Withdrawn | Cash Balance as On 11:00 PM')
+    expect(log!.body).not.toContain('Customer Deposit (ICD)')
+
+    // franchise app + Monthly EOD: no deposit figure for the CRM ATM
+    const my = await api().get(`${P}/my/dms?month=${MONTH}&atmId=${s.ffm}`).set(auth(t.fr))
+    expect(my.body.atms[0]).toMatchObject({ machine: 'CRM', totals: { icdPaise: null } })
+    expect(my.body.atms[0].rows.every((r: any) => r.icdPaise === null)).toBe(true)
+    expect(my.body.totals.icdPaise).toBe(0)
+    const g = await api().get(`${P}/eod/monthly/${s.ffm}/${MONTH}`).set(auth(t.ops))
+    expect(g.body.dms).toMatchObject({ machine: 'CRM', icdPaise: null })
+    expect(g.body.dms.prefill.icdDeposit).toBeUndefined()
   })
 })

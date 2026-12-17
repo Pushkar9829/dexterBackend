@@ -3,6 +3,8 @@
 // (add / edit / delete / bulk upload / send the Franchisee ATM Report e-mail) additionally requires the LOGIN role
 // Super Admin or Admin, whatever the matrix or a per-user override says. Franchise users are refused here
 // (blockFranchisee at the mount) and read their own ATMs through /my/dms (dmsSelfRouter).
+// 17.12.2026 structure: type FFM / SF (Site Master funding) x machine CRM / ATM; CRM rows leave out Deposit TXN (ICD):
+// null in API rows, blank in exports, not counted in totals (service.ts DMS_EXCLUDED). `byType` = row counts per type x machine.
 import { allowed, requireAccess } from '../access/enforce.js'
 import ExcelJS from 'exceljs'
 import { Router, type Response } from 'express'
@@ -21,7 +23,7 @@ import { franchiseName, frScope, hist, isValidIsoDate, opsGuard, parseTable, res
 import { Site } from '../sites/model.js'
 import { EmailLog } from '../workflow/model.js'
 import { DMS_MONEY, DMS_SIGNED, DmsMail, DmsRow, type DmsMoneyKey, type DmsRowDoc } from './model.js'
-import { checkUpload, DMS_COLS, DMS_HEADERS, missingHeaders, monthWord, reportMonthOf, reportSubject, rupeeRow, sendAtmReport, totalsOf } from './service.js'
+import { apiRow, checkUpload, colsFor, crmAtmSet, DMS_COLS, DMS_EXCLUDED, DMS_HEADERS, DMS_MACHINES, DMS_TYPES, dmsMachineOf, missingHeaders, monthWord, RUPEE_KEY, reportMonthOf, reportSubject, rupeeRow, sendAtmReport, totalsOf } from './service.js'
 
 export const dmsRouter = Router()
 export const dmsSelfRouter = Router()
@@ -58,6 +60,7 @@ const listQuery = paginationQuery.extend({
   from: isoDay.optional(),
   to: isoDay.optional(),
   funding: z.enum(['FFM', 'SF']).optional(),
+  machine: z.enum(DMS_MACHINES).optional(), // CRM / ATM (Site Master machine type, live)
 })
 type ListQuery = z.infer<typeof listQuery>
 async function listFilter(q: ListQuery): Promise<FilterQuery<DmsRowDoc>> {
@@ -68,6 +71,10 @@ async function listFilter(q: ListQuery): Promise<FilterQuery<DmsRowDoc>> {
   if (q.from || q.to) f.transDate = { ...(q.from ? { $gte: q.from } : {}), ...(q.to ? { $lte: q.to } : {}) }
   // funding model from the Site Master (live, not the snapshot on the row)
   if (q.funding) and.push({ atmId: { $in: await Site.distinct('atmId', { siteType: q.funding }) } })
+  if (q.machine) {
+    const crm = [...(await crmAtmSet())]
+    and.push({ atmId: q.machine === 'CRM' ? { $in: crm } : { $nin: crm } })
+  }
   if (q.q) {
     const rx = new RegExp(escapeRegex(q.q), 'i')
     and.push({ $or: ['atmId', 'siteId', 'frId', 'transDate', 'indentIssuedDate', 'reportMonth'].map((k) => ({ [k]: rx })) })
@@ -83,42 +90,65 @@ const sumGroup = Object.fromEntries(DMS_MONEY.filter((k) => k !== 'cashBalancePa
 
 dmsRouter.get('/options', VIEW, async (req, res) => {
   const months = ((await DmsRow.distinct('reportMonth', { deleted: { $ne: true } })) as string[]).sort().reverse()
-  res.json({ columns: DMS_COLS, headers: DMS_HEADERS, months, canEdit: await allowed(req.auth!, 'ops.dms-admin', 'Edit') })
+  res.json({
+    columns: DMS_COLS, headers: DMS_HEADERS, months, canEdit: await allowed(req.auth!, 'ops.dms-admin', 'Edit'),
+    // 17.12.2026: FFM / SF x CRM / ATM; per machine the columns left out (CRM: Deposit TXN)
+    types: DMS_TYPES, machines: DMS_MACHINES, excluded: Object.fromEntries(DMS_MACHINES.map((m) => [m, DMS_EXCLUDED[m].map((k) => RUPEE_KEY[k])])),
+  })
 })
 
 dmsRouter.get('/', VIEW, validate({ query: listQuery }), async (req, res) => {
   const q = req.valid.query as ListQuery
   const f = await listFilter(q)
-  const [items, total, agg] = await Promise.all([
+  const crm = [...(await crmAtmSet())]
+  // CRM rows do not count in the excluded (Deposit TXN) totals
+  const group = { ...sumGroup, ...Object.fromEntries(DMS_EXCLUDED.CRM.map((k) => [k, { $sum: { $cond: [{ $in: ['$atmId', crm] }, 0, `$${k}`] } }])) }
+  const [items, total, agg, perAtm] = await Promise.all([
     DmsRow.find(f, { ...HIDE, history: 0 }).sort(sortOf(q.sort)).skip((q.page - 1) * q.limit).limit(q.limit).lean(),
     DmsRow.countDocuments(f),
-    DmsRow.aggregate([{ $match: f }, { $group: { _id: null, ...sumGroup, atms: { $addToSet: '$atmId' } } }]),
+    DmsRow.aggregate([{ $match: f }, { $group: { _id: null, ...group, atms: { $addToSet: '$atmId' } } }]),
+    DmsRow.aggregate<{ _id: string; n: number }>([{ $match: f }, { $group: { _id: '$atmId', n: { $sum: 1 } } }]),
   ])
   const a = agg[0] ?? {}
   const totals = { ...Object.fromEntries(DMS_MONEY.filter((k) => k !== 'cashBalancePaise').map((k) => [k, a[k] ?? 0])), atms: (a.atms ?? []).length, rows: total }
-  res.json({ items, total, page: q.page, limit: q.limit, pages: Math.max(1, Math.ceil(total / q.limit)), totals })
+  // rows per type (FFM / SF / Other) x machine (CRM / ATM), from the live Site Master
+  const crmSet = new Set(crm)
+  const typeBy = new Map((await Site.find({ atmId: { $in: perAtm.map((x) => x._id) } }, { atmId: 1, siteType: 1 }).lean()).map((x) => [x.atmId, x.siteType]))
+  const byType: Record<string, Record<string, number>> = {}
+  for (const x of perAtm) {
+    const st = typeBy.get(x._id) ?? ''
+    const ty = st === 'FFM' || st === 'SF' ? st : 'Other'
+    const m = crmSet.has(x._id) ? 'CRM' : 'ATM'
+    const cur = byType[ty] ?? { CRM: 0, ATM: 0 }
+    cur[m] = (cur[m] ?? 0) + x.n
+    byType[ty] = cur
+  }
+  res.json({ items: items.map((r) => apiRow(r, crmSet.has(r.atmId) ? 'CRM' : 'ATM')), total, page: q.page, limit: q.limit, pages: Math.max(1, Math.ceil(total / q.limit)), totals, byType })
 })
 
 dmsRouter.get('/export', EXPORT, validate({ query: listQuery.extend({ format: z.enum(['csv', 'xlsx']).default('csv') }) }), async (req, res) => {
   const q = req.valid.query as ListQuery & { format: 'csv' | 'xlsx' }
   const items = await DmsRow.find(await listFilter(q), { ...HIDE, history: 0 }).sort(sortOf(q.sort)).limit(EXPORT_CAP).lean()
-  const rows = items.map((r) => rupeeRow(r))
+  const crm = await crmAtmSet([...new Set(items.map((r) => r.atmId))])
+  const rows = items.map((r) => rupeeRow(r, crm.has(r.atmId) ? 'CRM' : 'ATM'))
+  // a CRM-only export drops the Deposit TXN column; a mixed one keeps the column order with blank CRM cells
+  const cols = colsFor(q.machine)
   const scope = q.month ? monthWord(q.month) : [q.from, q.to].filter(Boolean).join('_to_') || 'all'
   await audit({ entity: 'DmsRow', ref: scope, action: `DMS database exported (${q.format.toUpperCase()})`, detail: JSON.stringify({ ...q, rows: rows.length }) })
   const file = `dms-database-${q.atmId ? `${q.atmId}-` : ''}${scope}`
-  if (q.format === 'xlsx') return void (await sendXlsxNumbers(res, file, rows, [`DMS Database — ${q.month ? `report month ${monthWord(q.month)}` : scope}${q.atmId ? ` — ${q.atmId}` : ''}`, `Generated ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC · amounts in ₹`]))
-  sendDmsCsv(res, file, DMS_COLS, rows)
+  if (q.format === 'xlsx') return void (await sendXlsxNumbers(res, file, rows, [`DMS Database — ${q.month ? `report month ${monthWord(q.month)}` : scope}${q.atmId ? ` — ${q.atmId}` : ''}`, `Generated ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC · amounts in ₹`], cols))
+  sendDmsCsv(res, file, cols, rows)
 })
 /** Excel with the money columns as numbers (sendXlsx writes text; negative disputes must stay numeric). */
-async function sendXlsxNumbers(res: Response, file: string, rows: Record<string, unknown>[], meta: string[]) {
+async function sendXlsxNumbers(res: Response, file: string, rows: Record<string, unknown>[], meta: string[], COLS: Col[] = DMS_COLS) {
   const wb = new ExcelJS.Workbook()
   wb.creator = 'Dexter India'
   const ws = wb.addWorksheet('DMS Database')
   // header in row 1 so an export / the template can be uploaded back as is; the scope line goes to the workbook title
   wb.title = meta.join(' · ')
-  ws.addRow(DMS_COLS.map((c) => c.label)).font = { bold: true }
-  for (const r of rows) ws.addRow(DMS_COLS.map((c) => r[c.key] ?? ''))
-  ws.columns.forEach((col, i) => (col.width = Math.max(12, (DMS_COLS[i]?.label.length ?? 10) + 2)))
+  ws.addRow(COLS.map((c) => c.label)).font = { bold: true }
+  for (const r of rows) ws.addRow(COLS.map((c) => r[c.key] ?? ''))
+  ws.columns.forEach((col, i) => (col.width = Math.max(12, (COLS[i]?.label.length ?? 10) + 2)))
   const buf = await wb.xlsx.writeBuffer()
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
   res.setHeader('Content-Disposition', `attachment; filename="${file.replace(/[^\w.-]/g, '_')}.xlsx"`)
@@ -147,9 +177,10 @@ async function summaryOf(atmRef: string, month: string, frId?: string) {
   const s = await resolveSite(atmRef)
   if (frId && s.frId !== frId) throw notFound('ATM')
   const rows = await DmsRow.find({ atmId: s.atmId, reportMonth: month, deleted: { $ne: true } }, { ...HIDE, history: 0 }).sort({ transDate: 1 }).lean()
+  const machine = dmsMachineOf(s.machineType)
   return {
-    atmId: s.atmId, siteId: s.siteId, frId: s.frId, franchiseName: await franchiseName(s.frId), siteType: s.siteType, month, monthLabel: monthWord(month),
-    rows, totals: totalsOf(rows),
+    atmId: s.atmId, siteId: s.siteId, frId: s.frId, franchiseName: await franchiseName(s.frId), siteType: s.siteType, machine, month, monthLabel: monthWord(month),
+    rows: rows.map((r) => apiRow(r, machine)), totals: apiRow(totalsOf(rows, machine === 'CRM'), machine), columns: colsFor(machine),
   }
 }
 dmsRouter.get('/summary', VIEW, validate({ query: z.object({ atmId: z.string().trim().min(1).max(40), month: zMonth }) }), async (req, res) => {
@@ -343,16 +374,18 @@ dmsRouter.delete('/:id', ADMIN_ONLY('Delete'), validate({ body: z.object({ reaso
 dmsSelfRouter.get('/', opsGuard('DMS', ['View']), validate({ query: z.object({ month: zMonth, atmId: z.string().trim().max(40).toUpperCase().optional() }) }), async (req, res) => {
   const { month, atmId } = req.valid.query as { month: string; atmId?: string }
   const scope = frScope(req) as { frId?: string }
-  const sites = await Site.find({ ...scope, ...(atmId ? { atmId } : {}) }, { atmId: 1, siteId: 1, siteType: 1, location: 1 }).sort('atmId').lean()
+  const sites = await Site.find({ ...scope, ...(atmId ? { atmId } : {}) }, { atmId: 1, siteId: 1, siteType: 1, machineType: 1, location: 1 }).sort('atmId').lean()
   const own = sites.map((s) => s.atmId)
   const rows = await DmsRow.find({ atmId: { $in: own }, reportMonth: month, deleted: { $ne: true } }, { _id: 0, history: 0, createdBy: 0, createdByName: 0, updatedByName: 0, deleted: 0, source: 0 }).sort({ atmId: 1, transDate: 1 }).lean()
   const atms = sites
     .map((s) => {
       const mine = rows.filter((r) => r.atmId === s.atmId)
-      return { atmId: s.atmId, siteId: s.siteId, siteType: s.siteType, location: s.location ?? '', rows: mine, totals: totalsOf(mine) }
+      const machine = dmsMachineOf(s.machineType)
+      return { atmId: s.atmId, siteId: s.siteId, siteType: s.siteType, machine, location: s.location ?? '', rows: mine.map((r) => apiRow(r, machine)), totals: apiRow(totalsOf(mine, machine === 'CRM'), machine) }
     })
     .filter((x) => x.rows.length)
-  // all ATMs: movement columns summed; Cash Balance = Σ each ATM's last balance of the month
-  const totals = { ...totalsOf(rows), cashBalancePaise: atms.reduce((t, x) => t + x.totals.cashBalancePaise, 0) }
+  // all ATMs: movement columns summed (CRM ATMs without Deposit TXN); Cash Balance = sum of each ATM's last balance of the month
+  const crm = new Set(sites.filter((x) => dmsMachineOf(x.machineType) === 'CRM').map((x) => x.atmId))
+  const totals = { ...totalsOf(rows, crm), cashBalancePaise: atms.reduce((t, x) => t + (x.totals.cashBalancePaise ?? 0), 0) }
   res.json({ month, monthLabel: monthWord(month), atms, totals, months: ((await DmsRow.distinct('reportMonth', { atmId: { $in: own }, deleted: { $ne: true } })) as string[]).sort().reverse() })
 })
